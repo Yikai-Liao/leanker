@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+name = "local"
+executions = ["serial"]
+pairs = 15
+blocks = 3
+warm_ms = 50
+window_ms = 150
+sample_ms = 10
+
+[[include]]
+operation = "checksum"

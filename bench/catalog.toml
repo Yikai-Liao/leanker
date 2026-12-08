@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+
+[project]
+id = "leanker"
+title = "leanker"
+repo = "Yikai-Liao/leanker"
+primary = "leanker"
+language = "rust"
+library_paths = ["rust/leanker"]
+
+[build]
+type = "cargo"
+worker_relpath = "release/leanker-bench-worker"
+cargo_package = "leanker-bench"
+cargo_bin = "leanker-bench-worker"
+
+[[axes]]
+id = "pattern"
+label = "Input Pattern"
+
+[[axes]]
+id = "length"
+label = "Elements"
+
+[[implementations]]
+id = "leanker"
+label = "leanker"
+role = "primary"
+language = "rust"
+
+[[implementations]]
+id = "std-ref"
+label = "Rust Scalar Reference"
+role = "reference"
+language = "rust"
+
+[[operations]]
+id = "checksum"
+label = "64-bit Checksum"
+reference = "std-ref"
+unit = "bytes"
+primary_display = "throughput"

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+
+[license]
+spdx = "BSD-2-Clause"
+include = ["rust/**/*.rs", "bench/rust/**/*.rs"]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+
+[code]
+core = ["rust/leanker/src/*.rs"]
+exclude = ["rust/leanker/tests/**", "bench/**"]
+
+[code.languages.rust]
+core = ["rust/leanker/src/*.rs"]
+exclude = ["rust/leanker/tests/**"]
+
+[code.languages.rust.subsystems]
+nat = ["rust/leanker/src/nat.rs"]
+level = ["rust/leanker/src/level.rs"]
+expr = ["rust/leanker/src/expr.rs"]
+env = ["rust/leanker/src/env.rs"]
+olean = ["rust/leanker/src/olean.rs"]
+tc = ["rust/leanker/src/tc.rs"]
+induct = ["rust/leanker/src/induct.rs"]
+import = ["rust/leanker/src/import.rs"]
+
+[[boundaries]]
+name = "zero-unsafe-kernel"
+files = ["rust/leanker/src/**/*.rs"]
+forbid_patterns = ["unsafe\\s*\\{", "unsafe\\s+fn", "unsafe\\s+impl"]
+reason = "The Lean 4 verification kernel must remain 100% safe Rust (#![forbid(unsafe_code)])."

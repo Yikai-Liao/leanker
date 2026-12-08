@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause
+[package]
+name = "leanker"
+version = "0.1.0"
+description = "Minimalist, zero-unsafe parallel Lean 4 proof verification kernel powered by dct8, stria, and flexser"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "leanker"
+path = "src/bin/leanker.rs"
+
+[dependencies]
+dct8 = { path = "../../../.worktrees/dct8-rust/rust/dct8" }
+stria = { path = "../../../.worktrees/stria-rust/rust/stria" }
+flexser = { path = "../../../.worktrees/flexser-rust/rust/flexser" }
+unipar = { path = "../../../unipar/rust/unipar" }
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+[workspace]
+resolver = "3"
+members = ["rust/leanker", "bench/rust"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+license = "BSD-2-Clause"
+repository = "https://github.com/Yikai-Liao/leanker"
+authors = ["Yikai Liao <lyk-boya@outlook.com>"]
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"

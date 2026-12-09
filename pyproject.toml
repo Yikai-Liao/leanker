@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause
+[project]
+name = "leanker"
+version = "0.2.0"
+requires-python = ">=3.12"
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "strict"
+extraPaths = ["python", "proofs/grh_compact"]
+include = ["python/leanker", "proofs/grh_compact"]

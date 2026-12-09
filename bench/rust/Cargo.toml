@@ -1,0 +1,12 @@
+[package]
+name = "leanker-bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "leanker-bench-worker"
+path = "src/main.rs"
+
+[dependencies]
+leanker = { path = "../../rust/leanker" }

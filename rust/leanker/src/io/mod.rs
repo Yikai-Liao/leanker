@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Bidirectional `.olean`/NDJSON <-> Python 3.12+ `lk` resugarer, lifter, and equivalence auditor.
+
+pub mod equiv;
+pub mod lift;
+pub mod mangle;
+pub mod resugar;

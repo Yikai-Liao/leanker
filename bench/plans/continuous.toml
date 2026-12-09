@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+name = "continuous"
+executions = ["serial"]
+pairs = 30
+blocks = 9
+warm_ms = 150
+window_ms = 500
+sample_ms = 25
+shards = 2
+
+[[include]]
+operation = "kernel_ndjson_verify"
+
+[[include]]
+operation = "kernel_def_eq_whnf"
+
+[[include]]
+operation = "lk_python_compile"
+
+[[include]]
+operation = "lk_resugar_lift"

@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: BSD-2-Clause
+schema = 1
+
+[license]
+spdx = "BSD-2-Clause"
+include = ["rust/**/*.rs", "bench/rust/**/*.rs", "python/**/*.py", "proofs/**/*.py"]
+
+[symlinks]
+"CLAUDE.md" = "AGENTS.md"
+
+[lint_suppression]
+enabled = true
+exclude = ["bench/rust/src/benchkit_sdk.rs"]
+
+[code]
+core = [
+  "rust/leanker/src/nat.rs",
+  "rust/leanker/src/level.rs",
+  "rust/leanker/src/expr.rs",
+  "rust/leanker/src/env.rs",
+  "rust/leanker/src/induct.rs",
+  "rust/leanker/src/tc.rs",
+  "rust/leanker/src/io/equiv.rs",
+]
+exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**"]
+
+[code.languages.rust]
+core = [
+  "rust/leanker/src/nat.rs",
+  "rust/leanker/src/level.rs",
+  "rust/leanker/src/expr.rs",
+  "rust/leanker/src/env.rs",
+  "rust/leanker/src/induct.rs",
+  "rust/leanker/src/tc.rs",
+  "rust/leanker/src/io/equiv.rs",
+]
+exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**"]
+
+[code.languages.rust.subsystems]
+nat = ["rust/leanker/src/nat.rs"]
+level = ["rust/leanker/src/level.rs"]
+expr = ["rust/leanker/src/expr.rs"]
+env = ["rust/leanker/src/env.rs"]
+induct = ["rust/leanker/src/induct.rs"]
+tc = ["rust/leanker/src/tc.rs"]
+equiv = ["rust/leanker/src/io/equiv.rs"]
+
+[[boundaries]]
+name = "zero-unsafe-kernel"
+files = ["rust/leanker/src/**/*.rs"]
+forbid_patterns = ["unsafe\\s*\\{", "unsafe\\s+fn", "unsafe\\s+impl"]
+reason = "The Lean 4 verification kernel and certifying toolchain in leanker must remain 100% safe Rust (#![forbid(unsafe_code)])."
+
+[[boundaries]]
+name = "kernel-tcb-isolation"
+files = [
+  "rust/leanker/src/nat.rs",
+  "rust/leanker/src/level.rs",
+  "rust/leanker/src/expr.rs",
+  "rust/leanker/src/env.rs",
+  "rust/leanker/src/induct.rs",
+  "rust/leanker/src/tc.rs",
+]
+forbid_imports = [
+  "crate::lang",
+  "crate::solve",
+  "crate::io",
+  "crate::olean",
+  "crate::import",
+  "crate::driver",
+]
+forbid_patterns = [
+  "crate::(?:lang|solve|io|olean|import|driver)\\b",
+]
+reason = "Layer 0 Soundness TCB modules must never depend on Layer 1 frontend, tactics, lifter, binary readers, or driver."
+
+[[boundaries]]
+name = "no-domain-intrinsics-in-compiler"
+files = ["rust/leanker/src/**/*.rs"]
+forbid_patterns = [
+  "riemann_zeta",
+  "riemannZeta",
+  "DirichletCharacter",
+  "LFunction",
+  "IsPrimitive",
+]
+reason = "Mathematical domain constants belong in imported Lean environments and user Python proofs, never hardcoded in the Rust compiler or lifter."
+
+[[boundaries]]
+name = "no-axiom-smuggling-in-solvers-and-proofs"
+files = ["rust/leanker/src/solve/**/*.rs", "proofs/**/*.py"]
+forbid_patterns = ["sorryAx"]
+reason = "Certifying solvers and verified proof suites must construct genuine CIC proof terms without sorryAx."
+
+[[boundaries]]
+name = "no-hardcoded-host-paths"
+files = ["rust/**/*.rs", "bench/rust/**/*.rs", "python/**/*.py", "proofs/**/*.py", ".github/**/*.yml"]
+forbid_patterns = ["/Users/", "/home/runner/work/"]
+reason = "Source code and workflows must remain host-path agnostic."
+
+[[max_loc]]
+name = "layer1-modular-cap"
+files = [
+  "rust/leanker/src/lang/*.rs",
+  "rust/leanker/src/solve/*.rs",
+  "rust/leanker/src/io/*.rs",
+  "rust/leanker/src/driver.rs",
+]
+max_lines = 1500
+reason = "Every Layer 1 compiler, solver, lifter/resugarer, auditor, and driver module must stay modular and under 1,500 Production SLOC."
+
+[[max_loc]]
+name = "layer0-tcb-ceiling"
+files = [
+  "rust/leanker/src/nat.rs",
+  "rust/leanker/src/level.rs",
+  "rust/leanker/src/expr.rs",
+  "rust/leanker/src/env.rs",
+  "rust/leanker/src/induct.rs",
+  "rust/leanker/src/tc.rs",
+]
+max_lines = 4050
+reason = "Layer 0 Soundness TCB modules are frozen against unbudgeted growth."

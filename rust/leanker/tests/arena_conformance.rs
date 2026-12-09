@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: BSD-2-Clause
+//! Integration conformance test target.
+
+use std::fs;
+use std::path::Path;
+
+use leanker::{
+    CheckOptions, check_bytes_auto, check_leanker_frame, check_ndjson, pack_ndjson_to_leanker,
+};
+
+const MINIMAL_GOOD: &[u8] = br#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"u"}}
+{"il":1,"param":1}
+{"ie":0,"sort":1}
+{"in":2,"str":{"pre":0,"str":"idType"}}
+{"in":3,"str":{"pre":0,"str":"a"}}
+{"bvar":0,"ie":1}
+{"il":2,"succ":1}
+{"ie":4,"sort":2}
+{"ie":3,"lam":{"binderInfo":"default","body":1,"name":3,"type":4}}
+{"forallE":{"binderInfo":"default","body":4,"name":3,"type":4},"ie":5}
+{"def":{"all":[2],"hints":"abbrev","levelParams":[1],"name":2,"safety":"safe","type":5,"value":3}}
+"#;
+
+#[test]
+fn pack_and_verify_roundtrip_and_policy_gates() {
+    let mut opts = CheckOptions {
+        jobs: 2,
+        allowed_axioms: Some(Vec::new()),
+        required_constants: vec!["idType".to_owned()],
+        ..CheckOptions::default()
+    };
+    let rep = check_ndjson(MINIMAL_GOOD, &opts).expect("valid minimal export");
+    assert_eq!(rep.constants, 1);
+    assert!(rep.axioms.is_empty());
+
+    let packed = pack_ndjson_to_leanker(MINIMAL_GOOD, &opts).expect("pack .leanker");
+    let rep2 = check_leanker_frame(&packed, &opts).expect("verify .leanker");
+    assert_eq!(rep2.constants, 1);
+    let rep3 = check_bytes_auto(&packed, &opts).expect("auto-detect .leanker");
+    assert_eq!(rep3.declarations, 1);
+
+    opts.required_constants
+        .push("NonExistentTheorem".to_owned());
+    assert!(check_leanker_frame(&packed, &opts).is_err());
+}
+
+#[test]
+fn arena_smoke_if_present() {
+    let arena = Path::new("/tmp/lean-arena-tests");
+    if !arena.exists() {
+        return;
+    }
+    let opts = CheckOptions::default();
+    let good = fs::read(arena.join("good/tutorial/131_quotIndReduction.ndjson")).unwrap();
+    assert!(check_ndjson(&good, &opts).is_ok());
+    let bad = fs::read(arena.join("bad/tutorial/100_ruleKbad.ndjson")).unwrap();
+    assert!(check_ndjson(&bad, &opts).is_err());
+}

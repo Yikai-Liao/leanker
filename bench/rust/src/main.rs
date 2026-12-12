@@ -15,7 +15,7 @@ use leanker::io::lift::{ExtractedDecl, lift_decls_to_python};
 use leanker::lang::compile_module_with_masks;
 use leanker::{
     BinderInfo, CheckOptions, ConstantInfo, DeclKind, EnvMark, Environment, ExprId, LevelArena,
-    Reducibility, Safety, TypeChecker, check_ndjson,
+    Reducibility, Safety, TypeChecker, check_ndjson, check_ndjson_reader,
 };
 
 fn build_ndjson_fixture(num_decls: usize) -> Vec<u8> {
@@ -63,6 +63,7 @@ fn build_ndjson_fixture(num_decls: usize) -> Vec<u8> {
 }
 
 struct NdjsonVerifyKernel {
+    use_reader: bool,
     payload: Vec<u8>,
     last_consts: usize,
 }
@@ -74,7 +75,12 @@ impl Kernel for NdjsonVerifyKernel {
             ..CheckOptions::default()
         };
         for _ in 0..batch {
-            let rep = check_ndjson(black_box(&self.payload), &opts).expect("ndjson verify");
+            let rep = if self.use_reader {
+                check_ndjson_reader(std::io::Cursor::new(black_box(&self.payload)), &opts)
+                    .expect("ndjson reader verify")
+            } else {
+                check_ndjson(black_box(&self.payload), &opts).expect("ndjson verify")
+            };
             self.last_consts = black_box(rep.constants);
         }
     }
@@ -409,9 +415,10 @@ fn main() {
             axes: BTreeMap::from([("scale".to_owned(), "decls_32".to_owned())]),
             work_units: 32,
             unit: "items".to_owned(),
-            columns: vec!["leanker".to_owned()],
-            prepare: Box::new(|_impl_id, _seed| {
+            columns: vec!["leanker".to_owned(), "reader".to_owned()],
+            prepare: Box::new(|impl_id, _seed| {
                 Ok(Box::new(NdjsonVerifyKernel {
+                    use_reader: impl_id == "reader",
                     payload: build_ndjson_fixture(32),
                     last_consts: 0,
                 }))

@@ -25,10 +25,16 @@ label = "leanker"
 role = "primary"
 language = "rust"
 
+[[implementations]]
+id = "reader"
+label = "Streaming NDJSON reader"
+role = "reference"
+language = "rust"
+
 [[operations]]
 id = "kernel_ndjson_verify"
 label = "Layer-0 NDJSON Kernel Typecheck"
-reference = "leanker"
+reference = "reader"
 unit = "items"
 primary_display = "throughput"
 description = "Streaming NDJSON ingestion and full CIC inductive/typechecker verification."

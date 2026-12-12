@@ -38,7 +38,17 @@ dependencies = [
 name = "leanker-bench"
 version = "0.1.0"
 dependencies = [
- "leanker",
+ "dct8",
+ "flexser",
+ "leanker-bench-runtime",
+ "stria",
+]
+
+[[package]]
+name = "leanker-bench-runtime"
+version = "0.1.0"
+dependencies = [
+ "unipar",
 ]
 
 [[package]]

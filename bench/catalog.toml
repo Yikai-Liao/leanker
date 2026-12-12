@@ -7,7 +7,7 @@ title = "leanker"
 repo = "Yikai-Liao/leanker"
 primary = "leanker"
 language = "rust"
-library_paths = ["rust/leanker"]
+library_paths = ["rust/leanker/src"]
 
 [build]
 type = "cargo"
@@ -16,12 +16,8 @@ cargo_package = "leanker-bench"
 cargo_bin = "leanker-bench-worker"
 
 [[axes]]
-id = "pattern"
-label = "Input Pattern"
-
-[[axes]]
-id = "length"
-label = "Elements"
+id = "declarations"
+label = "Theorems"
 
 [[implementations]]
 id = "leanker"
@@ -30,14 +26,14 @@ role = "primary"
 language = "rust"
 
 [[implementations]]
-id = "std-ref"
-label = "Rust Scalar Reference"
+id = "reader"
+label = "Streaming NDJSON reader"
 role = "reference"
 language = "rust"
 
 [[operations]]
-id = "checksum"
-label = "64-bit Checksum"
-reference = "std-ref"
-unit = "bytes"
-primary_display = "throughput"
+id = "check_ndjson"
+label = "Check NDJSON proofs"
+reference = "reader"
+unit = "calls"
+primary_display = "latency"

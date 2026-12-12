@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 [workspace]
 resolver = "3"
-members = ["rust/leanker", "bench/rust"]
+members = ["rust/leanker", "bench/rust", "bench/runtime"]
 
 [workspace.package]
 edition = "2024"
@@ -17,3 +17,9 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+dct8 = { git = "https://github.com/Yikai-Liao/dct8.git", rev = "29641aa697be26f00414cb15a4bf965c45445134" }
+stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "b9e0ece11c7332769991940f27673181ec41df45" }
+flexser = { git = "https://github.com/Yikai-Liao/flexser.git", rev = "826b4fe5abea21cffd1140be7c815203942ac79e" }
+unipar = { git = "https://github.com/Yikai-Liao/unipar.git", rev = "04be13040731f596ecf18207cfabd4c72bd139d8" }

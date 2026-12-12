@@ -115,7 +115,7 @@ fn cone_case(first: usize, width: usize) -> CaseDef {
     let range = format!("{first}-{}", first + width - 1);
     CaseDef {
         id: format!("check_ndjson_cone/{range}@serial"),
-        operation: "check_ndjson".into(),
+        operation: "check_ndjson_cone".into(),
         axes: [("declarations".into(), range)].into(),
         work_units: 1,
         unit: "calls".into(),

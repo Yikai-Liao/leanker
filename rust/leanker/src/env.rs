@@ -492,7 +492,7 @@ pub struct WfCache {
     lp_dict: Vec<Vec<NameId>>,
     visited: Vec<u64>,
     touched: Vec<usize>,
-    post_order: Vec<ExprId>,
+    worklist: Vec<(ExprId, bool)>,
 }
 
 impl WfCache {
@@ -546,7 +546,7 @@ impl WfCache {
         for idx in self.touched.drain(..) {
             self.visited[idx] = 0;
         }
-        self.post_order.clear();
+        self.worklist.clear();
     }
 }
 
@@ -854,7 +854,8 @@ impl Environment {
         cache.clear_visited();
         let can_promote = caller_safety == Safety::Safe && allowed_self.is_empty();
         let lp_bit = cache.intern_lparams(level_params);
-        let mut stack: Vec<(ExprId, bool)> = vec![(e, false)];
+        let stack = &mut cache.worklist;
+        stack.push((e, false));
         let res = (|| -> Result<(), KernelError> {
             while let Some((cur, post)) = stack.pop() {
                 if post {

@@ -801,22 +801,17 @@ impl ImporterSession {
         Ok(out)
     }
 
-    fn validate_decl_header(
-        &self,
-        name: NameId,
-        lparams: &[NameId],
-    ) -> Result<String, KernelError> {
+    fn validate_decl_header(&self, name: NameId, lparams: &[NameId]) -> Result<(), KernelError> {
         if name == 0 {
             return Err(KernelError::new(None, "anonymous declaration name"));
         }
-        let dname = self.env.names.display(name);
         if lparams.contains(&0) || has_dup_names(lparams) {
             return Err(KernelError::new(
-                Some(dname),
+                Some(self.env.names.display(name)),
                 "invalid or duplicate universe parameters",
             ));
         }
-        Ok(dname)
+        Ok(())
     }
 
     fn ingest_axiom(&mut self, c: &mut JsonCursor<'_, '_>) -> Result<(), KernelError> {
@@ -854,7 +849,7 @@ impl ImporterSession {
 
         let n = name.ok_or_else(|| KernelError::new(None, "missing axiom.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing axiom.type"))?;
-        let dname = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         let safety = if unsafe_decl {
             Safety::Unsafe
         } else {
@@ -862,10 +857,10 @@ impl ImporterSession {
         };
         self.env
             .check_expr_wf_monotonic(t, &lparams, safety, u32::MAX, &[], &mut self.wf_cache)
-            .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         self.env
             .with_transient_tc(|tc| tc.ensure_type_sort(t))
-            .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         self.env.insert(ConstantInfo {
             name: n,
             level_params: lparams,
@@ -929,7 +924,7 @@ impl ImporterSession {
         let n = name.ok_or_else(|| KernelError::new(None, "missing opaque.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing opaque.type"))?;
         let v = val.ok_or_else(|| KernelError::new(None, "missing opaque.value"))?;
-        let dname = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         let safety = if unsafe_decl {
             Safety::Unsafe
         } else {
@@ -938,7 +933,7 @@ impl ImporterSession {
 
         self.env
             .check_expr_wf_monotonic(t, &lparams, safety, u32::MAX, &[], &mut self.wf_cache)
-            .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         let pre_ceiling = self.env.len() as u32;
         let allowed_self = if unsafe_decl {
             if all.is_empty() { vec![n] } else { all }
@@ -967,7 +962,7 @@ impl ImporterSession {
                 &allowed_self,
                 &mut self.wf_cache,
             )
-            .map_err(|e| KernelError::new(Some(dname), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         deferred.push(DeferredBody {
             decl_index: self.decl_count,
             order_ceiling: tc_ceiling,
@@ -1026,11 +1021,11 @@ impl ImporterSession {
         let n = name.ok_or_else(|| KernelError::new(None, "missing thm.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing thm.type"))?;
         let v = val.ok_or_else(|| KernelError::new(None, "missing thm.value"))?;
-        let dname = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
 
         self.env
             .check_expr_wf_monotonic(t, &lparams, Safety::Safe, u32::MAX, &[], &mut self.wf_cache)
-            .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         let order_ceiling = self.env.len() as u32;
         self.env.insert(ConstantInfo {
             name: n,
@@ -1049,7 +1044,7 @@ impl ImporterSession {
                 &[],
                 &mut self.wf_cache,
             )
-            .map_err(|e| KernelError::new(Some(dname), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         deferred.push(DeferredBody {
             decl_index: self.decl_count,
             order_ceiling,
@@ -1143,11 +1138,11 @@ impl ImporterSession {
         let n = name.ok_or_else(|| KernelError::new(None, "missing def.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing def.type"))?;
         let v = val.ok_or_else(|| KernelError::new(None, "missing def.value"))?;
-        let dname = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
 
         self.env
             .check_expr_wf_monotonic(t, &lparams, safety, u32::MAX, &[], &mut self.wf_cache)
-            .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         let pre_ceiling = self.env.len() as u32;
         let allowed_self = if safety != Safety::Safe {
             if all.is_empty() { vec![n] } else { all }
@@ -1189,7 +1184,7 @@ impl ImporterSession {
                 &allowed_self,
                 &mut self.wf_cache,
             )
-            .map_err(|e| KernelError::new(Some(dname), e.message))?;
+            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
         deferred.push(DeferredBody {
             decl_index: self.decl_count,
             order_ceiling: tc_ceiling,
@@ -1237,7 +1232,7 @@ impl ImporterSession {
         let n = name.ok_or_else(|| KernelError::new(None, "missing quot.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing quot.type"))?;
         let ks = kind_str.ok_or_else(|| KernelError::new(None, "missing quot.kind"))?;
-        let _ = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         check_and_add_quot(&mut self.env, n, lparams, t, &ks)
     }
 
@@ -1347,7 +1342,7 @@ impl ImporterSession {
 
         let n = name.ok_or_else(|| KernelError::new(None, "missing indType.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing indType.type"))?;
-        let _ = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         Ok(RawIndType {
             name: n,
             level_params: lparams,
@@ -1423,7 +1418,7 @@ impl ImporterSession {
         let n = name.ok_or_else(|| KernelError::new(None, "missing ctor.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing ctor.type"))?;
         let ind = induct.ok_or_else(|| KernelError::new(None, "missing ctor.induct"))?;
-        let _ = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         Ok(RawCtor {
             name: n,
             level_params: lparams,
@@ -1510,7 +1505,7 @@ impl ImporterSession {
 
         let n = name.ok_or_else(|| KernelError::new(None, "missing rec.name"))?;
         let t = ty.ok_or_else(|| KernelError::new(None, "missing rec.type"))?;
-        let _ = self.validate_decl_header(n, &lparams)?;
+        self.validate_decl_header(n, &lparams)?;
         Ok(RawRec {
             name: n,
             level_params: lparams,

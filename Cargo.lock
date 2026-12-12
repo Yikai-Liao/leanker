@@ -42,6 +42,7 @@ checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 [[package]]
 name = "flexser"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/flexser.git?rev=826b4fe5abea21cffd1140be7c815203942ac79e#826b4fe5abea21cffd1140be7c815203942ac79e"
 dependencies = [
  "fearless_simd",
 ]
@@ -94,6 +95,7 @@ dependencies = [
 [[package]]
 name = "stria"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/stria.git?rev=5253767a0c66350147807a390a7df84ebc630c0a#5253767a0c66350147807a390a7df84ebc630c0a"
 dependencies = [
  "fearless_simd",
 ]

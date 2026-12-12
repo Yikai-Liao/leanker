@@ -1689,18 +1689,14 @@ impl ImporterSession {
             0
         };
         let t_par = Instant::now();
-        let par_stats = if workers <= 1 || deferred.len() < 128 {
-            run_deferred_serial(&self.env, deferred, opts.profile, top_k)?
-        } else {
-            run_deferred_checks_opts(
-                &self.env,
-                deferred,
-                workers,
-                opts.profile,
-                top_k,
-                opts.exit_after_check,
-            )?
-        };
+        let par_stats = run_deferred_checks_opts(
+            &self.env,
+            deferred,
+            workers,
+            opts.profile,
+            top_k,
+            opts.exit_after_check,
+        )?;
         let parallel_wall_ms = t_par.elapsed().as_secs_f64() * 1000.0;
         opts.validate_policy(&self.env)?;
         let axioms = self.env.axiom_names();
@@ -1793,7 +1789,7 @@ impl ImporterSession {
             self.env.exprs.set_bulk_import(true);
         }
         let mut deferred = Vec::new();
-        if ndjson.len() < SCAN_CHUNK || resolve_worker_count(opts.jobs) == 1 {
+        if ndjson.len() < SCAN_CHUNK {
             self.apply_bytes(ndjson, &mut deferred, &mut Vec::with_capacity(256))?;
         } else {
             self.ingest_stream(
@@ -3241,31 +3237,6 @@ fn decl_kind_tag(env: &Environment, d: &DeferredBody) -> &'static str {
     }
 }
 
-fn verify_one_deferred(
-    worker: &mut WorkerTcSession,
-    env: &Environment,
-    d: &DeferredBody,
-) -> Result<(), KernelError> {
-    match &d.task {
-        DeferredTask::Body {
-            ty,
-            value,
-            require_prop_ty,
-        } => worker
-            .with_tc(env, d.order_ceiling, None, true, |tc| {
-                tc.check_decl_body(*ty, *value, *require_prop_ty)
-            })
-            .map_err(|e| KernelError::new(Some(env.names.display(d.name)), e.message)),
-        DeferredTask::Axiom { ty } => worker
-            .with_tc(env, d.order_ceiling, None, true, |tc| {
-                tc.ensure_type_sort(*ty).map(|_| ())
-            })
-            .map_err(|e| KernelError::new(Some(env.names.display(d.name)), e.message)),
-        DeferredTask::Inductive(d_ind) => verify_inductive_deferred(env, worker, d_ind),
-        DeferredTask::Done => Ok(()),
-    }
-}
-
 fn resolve_worker_count(jobs: usize) -> usize {
     if jobs == 0 {
         std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -3291,7 +3262,6 @@ struct RawDeclTiming {
     elapsed_us: u64,
     steps: u64,
     def_eqs: u64,
-    substs: u64,
 }
 
 fn finalize_profile_timings(
@@ -3328,7 +3298,6 @@ fn finalize_profile_timings(
                 elapsed_us: r.elapsed_us,
                 reduction_steps: r.steps,
                 def_eq_calls: r.def_eqs,
-                subst_materialized: r.substs,
             }
         })
         .collect();
@@ -3350,81 +3319,6 @@ fn finalize_profile_timings(
         })
         .collect();
     (hotspots, namespaces)
-}
-
-fn run_deferred_serial_body(
-    env: &Environment,
-    deferred: &[DeferredBody],
-    profile: bool,
-    top_k: usize,
-    ext_stack: bool,
-) -> Result<ParallelRunStats, KernelError> {
-    let t_w = Instant::now();
-    let mut worker = WorkerTcSession::new(env);
-    if ext_stack {
-        worker.set_extended_stack();
-    }
-    let mut timings = if profile {
-        Vec::with_capacity(deferred.len())
-    } else {
-        Vec::new()
-    };
-    for (idx, d) in deferred.iter().enumerate() {
-        if profile {
-            let (c0, t0) = (worker.counters(), Instant::now());
-            verify_one_deferred(&mut worker, env, d)?;
-            let (us, dc) = (
-                t0.elapsed().as_micros() as u64,
-                worker.counters().delta_from(&c0),
-            );
-            timings.push(RawDeclTiming {
-                decl_idx: idx,
-                ns_id: decl_namespace(env, d.name),
-                elapsed_us: us,
-                steps: dc.total_reduction_steps(),
-                def_eqs: dc.def_eq_calls,
-                substs: dc.subst_materialized,
-            });
-        } else {
-            verify_one_deferred(&mut worker, env, d)?;
-        }
-    }
-    let ms = t_w.elapsed().as_secs_f64() * 1000.0;
-    let (hotspots, namespaces) = if profile {
-        finalize_profile_timings(env, deferred, timings, top_k)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    Ok(ParallelRunStats {
-        cpu_ms: ms,
-        worker_min_ms: ms,
-        worker_max_ms: ms,
-        workers_used: 1,
-        counters: worker.counters(),
-        hotspots,
-        namespaces,
-    })
-}
-
-fn run_deferred_serial(
-    env: &Environment,
-    deferred: &[DeferredBody],
-    profile: bool,
-    top_k: usize,
-) -> Result<ParallelRunStats, KernelError> {
-    if deferred.len() < 32 {
-        return run_deferred_serial_body(env, deferred, profile, top_k, false);
-    }
-    std::thread::scope(|sc| {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn_scoped(sc, || {
-                run_deferred_serial_body(env, deferred, profile, top_k, true)
-            })
-            .map_err(|e| KernelError::new(None, format!("worker spawn failed: {e}")))?
-            .join()
-            .unwrap_or_else(|_| Err(KernelError::new(None, "worker panic")))
-    })
 }
 
 fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, required: &[String]) {
@@ -3716,156 +3610,158 @@ fn run_deferred_checks_opts(
             ..ParallelRunStats::default()
         });
     }
+    let eff_workers = workers.max(1);
     let total_decls = deferred.len();
     let next_idx = AtomicUsize::new(0);
     let earliest_err_idx = AtomicUsize::new(usize::MAX);
     let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
     let per_worker_out: Mutex<Vec<(f64, TcCounters, Vec<RawDeclTiming>)>> = Mutex::new(Vec::new());
 
-    std::thread::scope(|sc| -> Result<(), KernelError> {
-        for _ in 0..workers.max(1) {
-            let (ni, ei, fe, pw) = (&next_idx, &earliest_err_idx, &first_err, &per_worker_out);
-            std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn_scoped(sc, move || {
-                    let t_worker = Instant::now();
-                    let mut worker = WorkerTcSession::new(env);
-                    worker.set_extended_stack();
-                    let mut ind_worker: Option<WorkerTcSession> = None;
-                    let mut local_timings = Vec::new();
-                    let record_err = |didx: usize, ke: KernelError| {
-                        let mut guard = fe.lock().expect("error mutex poisoned");
-                        match &*guard {
-                            Some((prev_idx, _)) if *prev_idx <= didx => {}
-                            _ => {
-                                *guard = Some((didx, ke));
-                                ei.store(didx, Ordering::Relaxed);
-                            }
+    let run_one_worker = |ext_stack: bool| {
+        let t_worker = Instant::now();
+        let mut worker = WorkerTcSession::new(env);
+        if ext_stack {
+            worker.set_extended_stack();
+        }
+        let mut ind_worker: Option<WorkerTcSession> = None;
+        let mut local_timings = Vec::new();
+        let record_err = |didx: usize, ke: KernelError| {
+            let mut guard = first_err.lock().expect("error mutex poisoned");
+            match &*guard {
+                Some((prev_idx, _)) if *prev_idx <= didx => {}
+                _ => {
+                    *guard = Some((didx, ke));
+                    earliest_err_idx.store(didx, Ordering::Relaxed);
+                }
+            }
+        };
+        loop {
+            let cur = next_idx.load(Ordering::Relaxed);
+            if cur >= total_decls {
+                break;
+            }
+            let chunk = ((total_decls - cur) / (4 * eff_workers)).max(1);
+            let start = next_idx.fetch_add(chunk, Ordering::Relaxed);
+            if start >= total_decls {
+                break;
+            }
+            let end = (start + chunk).min(total_decls);
+            let mut pos = start;
+            let mut failed = false;
+            while pos < end {
+                if let DeferredTask::Inductive(ref d_ind) = deferred[pos].task {
+                    let d = &deferred[pos];
+                    let iw = ind_worker.get_or_insert_with(|| {
+                        let mut w = WorkerTcSession::new(env);
+                        if ext_stack {
+                            w.set_extended_stack();
                         }
-                    };
-                    loop {
-                        let cur = ni.load(Ordering::Relaxed);
-                        if cur >= total_decls {
-                            break;
-                        }
-                        let chunk = ((total_decls - cur) / (4 * workers)).max(1);
-                        let start = ni.fetch_add(chunk, Ordering::Relaxed);
-                        if start >= total_decls {
-                            break;
-                        }
-                        let end = (start + chunk).min(total_decls);
-                        if !profile {
-                            let mut pos = start;
-                            let mut failed = false;
-                            while pos < end {
-                                if matches!(deferred[pos].task, DeferredTask::Inductive(_)) {
-                                    let d = &deferred[pos];
-                                    let iw = ind_worker.get_or_insert_with(|| {
-                                        let mut w = WorkerTcSession::new(env);
-                                        w.set_extended_stack();
-                                        w
-                                    });
-                                    if d.decl_index < ei.load(Ordering::Relaxed)
-                                        && let Err(ke) = verify_one_deferred(iw, env, d)
-                                    {
-                                        record_err(d.decl_index, ke);
-                                        failed = true;
-                                        break;
-                                    }
-                                    pos += 1;
-                                    continue;
-                                }
-                                let run_end = deferred[pos..end]
-                                    .iter()
-                                    .position(|d| matches!(d.task, DeferredTask::Inductive(_)))
-                                    .map_or(end, |rel| pos + rel);
-                                let c0 = deferred[pos].order_ceiling;
-                                let blk = worker.with_tc(env, c0, None, true, |tc| {
-                                    for (off, d) in deferred[pos..run_end].iter().enumerate() {
-                                        if d.decl_index >= ei.load(Ordering::Relaxed) {
-                                            continue;
-                                        }
-                                        if off > 0 {
-                                            tc.prepare_for_decl(d.order_ceiling);
-                                        }
-                                        let r = match &d.task {
-                                            DeferredTask::Body {
-                                                ty,
-                                                value,
-                                                require_prop_ty,
-                                            } => tc.check_decl_body(*ty, *value, *require_prop_ty),
-                                            DeferredTask::Axiom { ty } => {
-                                                tc.ensure_type_sort(*ty).map(|_| ())
-                                            }
-                                            DeferredTask::Done => Ok(()),
-                                            DeferredTask::Inductive(_) => unreachable!(),
-                                        };
-                                        if let Err(e) = r {
-                                            return Err((
-                                                d.decl_index,
-                                                KernelError::new(
-                                                    Some(env.names.display(d.name)),
-                                                    e.message,
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                    Ok(())
-                                });
-                                if let Err((didx, ke)) = blk {
-                                    record_err(didx, ke);
-                                    failed = true;
-                                    break;
-                                }
-                                pos = run_end;
-                            }
-                            if failed {
-                                break;
-                            }
-                            continue;
-                        }
-                        for (decl_idx, d) in deferred.iter().enumerate().take(end).skip(start) {
-                            if d.decl_index >= ei.load(Ordering::Relaxed) {
-                                continue;
-                            }
-                            let (c0, t0) = (worker.counters(), Instant::now());
-                            let res = verify_one_deferred(&mut worker, env, d);
-                            let (us, dc) = (
-                                t0.elapsed().as_micros() as u64,
-                                worker.counters().delta_from(&c0),
-                            );
+                        w
+                    });
+                    if d.decl_index < earliest_err_idx.load(Ordering::Relaxed) {
+                        let snap = profile.then(|| (iw.counters(), Instant::now()));
+                        let res = verify_inductive_deferred(env, iw, d_ind);
+                        if let Some((base_c, t0)) = snap {
+                            let dc = iw.counters().delta_from(&base_c);
                             local_timings.push(RawDeclTiming {
-                                decl_idx,
+                                decl_idx: pos,
                                 ns_id: decl_namespace(env, d.name),
-                                elapsed_us: us,
+                                elapsed_us: t0.elapsed().as_micros() as u64,
                                 steps: dc.total_reduction_steps(),
                                 def_eqs: dc.def_eq_calls,
-                                substs: dc.subst_materialized,
                             });
-                            if let Err(ke) = res {
-                                record_err(d.decl_index, ke);
-                                break;
-                            }
+                        }
+                        if let Err(ke) = res {
+                            record_err(d.decl_index, ke);
+                            failed = true;
+                            break;
                         }
                     }
-                    let elapsed_ms = t_worker.elapsed().as_secs_f64() * 1000.0;
-                    let mut ctrs = worker.counters();
-                    if let Some(ref iw) = ind_worker {
-                        ctrs.merge(&iw.counters());
+                    pos += 1;
+                    continue;
+                }
+                let run_end = deferred[pos..end]
+                    .iter()
+                    .position(|d| matches!(d.task, DeferredTask::Inductive(_)))
+                    .map_or(end, |rel| pos + rel);
+                let c0 = deferred[pos].order_ceiling;
+                let blk = worker.with_tc(env, c0, None, true, |tc| {
+                    for (off, d) in deferred[pos..run_end].iter().enumerate() {
+                        if d.decl_index >= earliest_err_idx.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if off > 0 {
+                            tc.prepare_for_decl(d.order_ceiling);
+                        }
+                        let snap = profile.then(|| (tc.counters, Instant::now()));
+                        let r = match &d.task {
+                            DeferredTask::Body {
+                                ty,
+                                value,
+                                require_prop_ty,
+                            } => tc.check_decl_body(*ty, *value, *require_prop_ty),
+                            DeferredTask::Axiom { ty } => tc.ensure_type_sort(*ty).map(|_| ()),
+                            DeferredTask::Done => Ok(()),
+                            DeferredTask::Inductive(_) => unreachable!(),
+                        };
+                        if let Some((base_c, t0)) = snap {
+                            let dc = tc.counters.delta_from(&base_c);
+                            local_timings.push(RawDeclTiming {
+                                decl_idx: pos + off,
+                                ns_id: decl_namespace(env, d.name),
+                                elapsed_us: t0.elapsed().as_micros() as u64,
+                                steps: dc.total_reduction_steps(),
+                                def_eqs: dc.def_eq_calls,
+                            });
+                        }
+                        if let Err(e) = r {
+                            return Err((
+                                d.decl_index,
+                                KernelError::new(Some(env.names.display(d.name)), e.message),
+                            ));
+                        }
                     }
-                    if leak_workers {
-                        std::mem::forget((worker, ind_worker));
-                    }
-                    pw.lock().expect("stats mutex poisoned").push((
-                        elapsed_ms,
-                        ctrs,
-                        local_timings,
-                    ));
-                })
-                .map_err(|e| KernelError::new(None, format!("worker spawn failed: {e}")))?;
+                    Ok(())
+                });
+                if let Err((didx, ke)) = blk {
+                    record_err(didx, ke);
+                    failed = true;
+                    break;
+                }
+                pos = run_end;
+            }
+            if failed {
+                break;
+            }
         }
-        Ok(())
-    })?;
+        let elapsed_ms = t_worker.elapsed().as_secs_f64() * 1000.0;
+        let mut ctrs = worker.counters();
+        if let Some(ref iw) = ind_worker {
+            ctrs.merge(&iw.counters());
+        }
+        if leak_workers {
+            std::mem::forget((worker, ind_worker));
+        }
+        per_worker_out.lock().expect("stats mutex poisoned").push((
+            elapsed_ms,
+            ctrs,
+            local_timings,
+        ));
+    };
+
+    if eff_workers == 1 && total_decls < 32 && !leak_workers {
+        run_one_worker(false);
+    } else {
+        std::thread::scope(|sc| -> Result<(), KernelError> {
+            for _ in 0..eff_workers {
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(sc, || run_one_worker(true))
+                    .map_err(|e| KernelError::new(None, format!("worker spawn failed: {e}")))?;
+            }
+            Ok(())
+        })?;
+    }
 
     if let Some((_, ke)) = first_err.into_inner().expect("error mutex poisoned") {
         return Err(ke);
@@ -3888,6 +3784,8 @@ fn run_deferred_checks_opts(
             all_timings.append(&mut tms);
         }
     }
+    #[cfg(feature = "tc-stats")]
+    stats.counters.assert_conservation();
     if stats.worker_min_ms == f64::MAX {
         stats.worker_min_ms = 0.0;
     }
@@ -4457,7 +4355,7 @@ mod tests {
         assert!(s.scratch_names.is_empty());
         assert!(s.scratch_names.capacity() >= 1);
         s.env.seal_shared();
-        run_deferred_serial(&s.env, &deferred, false, 0).unwrap();
+        run_deferred_checks_from(&s.env, &deferred, 1, false, 0).unwrap();
     }
 
     #[test]
@@ -4480,7 +4378,7 @@ mod tests {
             })
             .collect();
         env.seal_shared();
-        let serial = run_deferred_serial(&env, &deferred, false, 0)
+        let serial = run_deferred_checks_from(&env, &deferred, 1, false, 0)
             .err()
             .unwrap();
         assert_eq!(serial.decl.as_deref(), Some("Errors.7"));

@@ -23,6 +23,26 @@ use crate::level::{EMPTY_LSLICE, LSliceId, LevelArena, LevelId, NameId, SUB_ID, 
 use crate::nat::{NatLit, NatOp};
 use crate::perf::TcCounters;
 
+macro_rules! flow_inc {
+    ($tc:expr, $k:ident) => {
+        #[cfg(feature = "tc-stats")]
+        {
+            $tc.counters.flow.0[crate::perf::flow_idx::$k] += 1;
+        }
+    };
+    ($tc:expr, $cond:expr, $kt:ident, $kf:ident) => {
+        #[cfg(feature = "tc-stats")]
+        {
+            let k = if $cond {
+                crate::perf::flow_idx::$kt
+            } else {
+                crate::perf::flow_idx::$kf
+            };
+            $tc.counters.flow.0[k] += 1;
+        }
+    };
+}
+
 type DeriveSlot = (u32, ValId, Option<(ValId, usize, usize)>);
 type StructEta = (NameId, LSliceId, u32, ValId, Vec<ValId>);
 type R<T> = Result<T, Stop>;
@@ -176,6 +196,8 @@ impl<'env> TypeChecker<'env> {
     }
 
     pub(crate) fn into_parts(mut self) -> (ExprArena, LevelArena, SavedTcState) {
+        #[cfg(feature = "tc-stats")]
+        self.counters.sync_bank(&self.s.bank_stats);
         self.s.counters = self.counters;
         (self.exprs, self.levels, self.s)
     }
@@ -463,8 +485,10 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn eval_raw(&mut self, env: VEnvId, sub: SubId, e: ExprId) -> ValId {
+        flow_inc!(self, EVAL_CALLS);
         let ent = self.entry(e);
         if (ent.w0 & 0xF) as u8 == TAG_BVAR {
+            flow_inc!(self, EVAL_ATOM);
             return match self.s.bank.venv_get(env, ent.w1) {
                 Some(v) => v,
                 None => self.fail_val("loose bound variable in eval"),
@@ -472,20 +496,34 @@ impl<'env> TypeChecker<'env> {
         }
         let tag = (ent.w0 & 0xF) as u8;
         if tag == TAG_SORT && (ent.w0 & 0x20) == 0 && ent.w1 <= 1 {
+            flow_inc!(self, EVAL_ATOM);
             return if ent.w1 == 0 { DUMMY_VAL } else { SORT1_VAL };
         }
         if tag == TAG_CONST && ent.w3 == 0 {
+            flow_inc!(self, EVAL_ATOM);
             return self.s.mono_const_head(ent.w1);
         }
         self.eval_cached(env, sub, e, ent)
     }
 
     #[inline(always)]
-    fn app_env_matches(&self, saved: VEnvId, env: VEnvId, e: ExprId) -> bool {
+    fn app_env_matches(&mut self, saved: VEnvId, env: VEnvId, e: ExprId) -> bool {
         if saved == env {
             return true;
         }
-        self.s.env_projects(saved, env, self.mask(e)) == Some(true)
+        let mask = self.mask(e);
+        let ok = self.s.env_projects(saved, env, mask) == Some(true);
+        #[cfg(feature = "tc-stats")]
+        {
+            use crate::perf::flow_idx::*;
+            let f = &mut self.counters.flow.0;
+            f[ENV_AGREE_PROBES] += 1;
+            if mask != 0 && mask != u64::MAX {
+                f[ENV_WALK_BITS] += u64::from(mask.count_ones());
+            }
+            f[if ok { ENV_AGREE_OK } else { ENV_AGREE_FAIL }] += 1;
+        }
+        ok
     }
 
     fn eval_cached(&mut self, env: VEnvId, mut sub: SubId, e: ExprId, ent: ExprEntry) -> ValId {
@@ -497,8 +535,10 @@ impl<'env> TypeChecker<'env> {
             let kc = pack_u64(e, sub);
             let hc = mix64(kc);
             if let Some(&v) = self.s.wm[1].get_with_hash(hc, kc) {
+                flow_inc!(self, EVAL_CLOSED_HIT);
                 return v;
             }
+            flow_inc!(self, EVAL_CLOSED_MISS);
             return self.eval_miss(EMPTY_VENV, sub, e, hc, u64::MAX);
         }
         let tag = (w0 & 0xF) as u8;
@@ -510,8 +550,26 @@ impl<'env> TypeChecker<'env> {
                 && slot.val != NONE
                 && self.app_env_matches(slot.val_env, env, e)
             {
+                flow_inc!(
+                    self,
+                    slot.val_env == env,
+                    EVAL_OPEN_EXACT_HIT,
+                    EVAL_OPEN_PROJ_HIT
+                );
                 self.s.app_memo[idx].val_env = env;
                 return slot.val;
+            }
+            #[cfg(feature = "tc-stats")]
+            {
+                use crate::perf::flow_idx::*;
+                let k = if slot.expr_id == e && slot.sub == sub && slot.val != NONE {
+                    EVAL_OPEN_MISS_ENV
+                } else if slot.expr_id == 0 || (slot.expr_id == e && slot.sub == sub) {
+                    EVAL_OPEN_MISS_EMPTY
+                } else {
+                    EVAL_OPEN_MISS_CONFLICT
+                };
+                self.counters.flow.0[k] += 1;
             }
             if tag == TAG_APP {
                 return self.eval_open_app_miss(env, sub, e, ent, idx);
@@ -523,9 +581,90 @@ impl<'env> TypeChecker<'env> {
         if ko != u64::MAX
             && let Some(v) = self.s.ec_open[1].get_with_hash(ho, ko)
         {
+            flow_inc!(self, EVAL_OTHER_OPEN_HIT);
             return v;
         }
+        flow_inc!(self, EVAL_OTHER_OPEN_MISS);
         self.eval_miss(env, sub, e, ho, ko)
+    }
+
+    #[inline(always)]
+    fn save_open_val_slot(&mut self, idx: usize, e: ExprId, sub: SubId, env: VEnvId, v: ValId) {
+        let slot = &mut self.s.app_memo[idx];
+        if slot.expr_id == e && slot.sub == sub {
+            (slot.val_env, slot.val) = (env, v);
+        } else {
+            *slot = crate::env::OpenAppSlot {
+                expr_id: e,
+                sub,
+                val_env: env,
+                val: v,
+                ty_env: 0,
+                ty_enc: NONE,
+            };
+        }
+    }
+
+    #[inline(always)]
+    fn eval_app_core(&mut self, env: VEnvId, sub: SubId, e: ExprId, ent: ExprEntry) -> ValId {
+        let fe = self.entry(ent.w1);
+        if (fe.w0 & 0xF) as u8 != TAG_APP {
+            let a0 = vtry!(self.eval_raw(env, sub, ent.w2));
+            return self.eval_app_head_raw(env, sub, ent.w1, fe, &[a0]);
+        }
+        let ffe = self.entry(fe.w1);
+        if (ffe.w0 & 0xF) as u8 != TAG_APP {
+            let a0 = vtry!(self.eval_raw(env, sub, fe.w2));
+            let a1 = vtry!(self.eval_raw(env, sub, ent.w2));
+            return self.eval_app_head_raw(env, sub, fe.w1, ffe, &[a0, a1]);
+        }
+        let mut raw16 = [0u32; 16];
+        let (cur, n, more) = self
+            .exprs
+            .collect_app_slice(self.base_entries, e, &mut raw16);
+        if !more {
+            let mut vs = [0u32; 16];
+            for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
+                *dst = vtry!(self.eval_raw(env, sub, a));
+            }
+            let ce = self.entry(cur);
+            self.eval_app_head_raw(env, sub, cur, ce, &vs[..n])
+        } else {
+            let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
+            let mut vs = Vec::with_capacity(rev.len());
+            for &a in rev.iter().rev() {
+                vs.push(vtry!(self.eval_raw(env, sub, a)));
+            }
+            let ce = self.entry(cw);
+            self.eval_app_head_raw(env, sub, cw, ce, &vs)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_binder_core(
+        &mut self,
+        env: VEnvId,
+        sub: SubId,
+        e: ExprId,
+        ent: ExprEntry,
+        has_fv: bool,
+    ) -> ValId {
+        let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
+            return self.fail_val("loose bvar in closure");
+        };
+        let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
+        if (ent.w0 & 0xF) as u8 == TAG_LAM {
+            self.s.hc_intern(
+                ValRaw::binder(VT_LAM, ent.w1, clo),
+                (env1 & OPEN_BIT) != 0 || has_fv,
+            )
+        } else {
+            let dom = vtry!(self.eval_raw(env1, sub, ent.w1));
+            self.s.hc_intern(
+                ValRaw::binder(VT_PI, dom, clo),
+                ((dom | env1) & OPEN_BIT) != 0 || has_fv,
+            )
+        }
     }
 
     #[inline(never)]
@@ -542,53 +681,8 @@ impl<'env> TypeChecker<'env> {
             1 => return self.hop_val(|tc| tc.eval_open_app_miss(env, sub, e, ent, idx)),
             _ => return NONE,
         }
-        let fe = self.entry(ent.w1);
-        let v = if (fe.w0 & 0xF) as u8 != TAG_APP {
-            let a0 = vtry!(self.eval_raw(env, sub, ent.w2));
-            vtry!(self.eval_app_head_raw(env, sub, ent.w1, fe, &[a0]))
-        } else {
-            let ffe = self.entry(fe.w1);
-            if (ffe.w0 & 0xF) as u8 != TAG_APP {
-                let a0 = vtry!(self.eval_raw(env, sub, fe.w2));
-                let a1 = vtry!(self.eval_raw(env, sub, ent.w2));
-                vtry!(self.eval_app_head_raw(env, sub, fe.w1, ffe, &[a0, a1]))
-            } else {
-                let mut raw16 = [0u32; 16];
-                let (cur, n, more) = self
-                    .exprs
-                    .collect_app_slice(self.base_entries, e, &mut raw16);
-                if !more {
-                    let mut vs = [0u32; 16];
-                    for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
-                        *dst = vtry!(self.eval_raw(env, sub, a));
-                    }
-                    let ce = self.entry(cur);
-                    vtry!(self.eval_app_head_raw(env, sub, cur, ce, &vs[..n]))
-                } else {
-                    let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
-                    let mut vs = Vec::with_capacity(rev.len());
-                    for &a in rev.iter().rev() {
-                        vs.push(vtry!(self.eval_raw(env, sub, a)));
-                    }
-                    let ce = self.entry(cw);
-                    vtry!(self.eval_app_head_raw(env, sub, cw, ce, &vs))
-                }
-            }
-        };
-        let slot = &mut self.s.app_memo[idx];
-        if slot.expr_id == e && slot.sub == sub {
-            slot.val_env = env;
-            slot.val = v;
-        } else {
-            *slot = crate::env::OpenAppSlot {
-                expr_id: e,
-                sub,
-                val_env: env,
-                val: v,
-                ty_env: 0,
-                ty_enc: NONE,
-            };
-        }
+        let v = vtry!(self.eval_app_core(env, sub, e, ent));
+        self.save_open_val_slot(idx, e, sub, env, v);
         v
     }
 
@@ -606,37 +700,9 @@ impl<'env> TypeChecker<'env> {
             1 => return self.hop_val(|tc| tc.eval_open_binder_miss(env, sub, e, ent, idx)),
             _ => return NONE,
         }
-        let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
-            return self.fail_val("loose bvar in closure");
-        };
         let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0 || e >= self.durable_lim;
-        let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
-        let v = if (ent.w0 & 0xF) as u8 == TAG_LAM {
-            self.s.hc_intern(
-                ValRaw::binder(VT_LAM, ent.w1, clo),
-                (env1 & OPEN_BIT) != 0 || has_fv,
-            )
-        } else {
-            let dom = vtry!(self.eval_raw(env1, sub, ent.w1));
-            self.s.hc_intern(
-                ValRaw::binder(VT_PI, dom, clo),
-                ((dom | env1) & OPEN_BIT) != 0 || has_fv,
-            )
-        };
-        let slot = &mut self.s.app_memo[idx];
-        if slot.expr_id == e && slot.sub == sub {
-            slot.val_env = env;
-            slot.val = v;
-        } else {
-            *slot = crate::env::OpenAppSlot {
-                expr_id: e,
-                sub,
-                val_env: env,
-                val: v,
-                ty_env: 0,
-                ty_enc: NONE,
-            };
-        }
+        let v = vtry!(self.eval_binder_core(env, sub, e, ent, has_fv));
+        self.save_open_val_slot(idx, e, sub, env, v);
         v
     }
 
@@ -691,55 +757,8 @@ impl<'env> TypeChecker<'env> {
             TAG_STR => self
                 .s
                 .hc_intern(ValRaw([((ent.w1 as u64) << 32) | VT_STR, 0]), ovl),
-            TAG_APP => {
-                let fe = self.entry(ent.w1);
-                if (fe.w0 & 0xF) as u8 != TAG_APP {
-                    let a0 = vtry!(self.eval_raw(env, sub, ent.w2));
-                    vtry!(self.eval_app_head_raw(env, sub, ent.w1, fe, &[a0]))
-                } else {
-                    let mut raw16 = [0u32; 16];
-                    let (cur, n, more) =
-                        self.exprs
-                            .collect_app_slice(self.base_entries, e, &mut raw16);
-                    if !more {
-                        let mut vs = [0u32; 16];
-                        for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
-                            *dst = vtry!(self.eval_raw(env, sub, a));
-                        }
-                        let ce = self.entry(cur);
-                        vtry!(self.eval_app_head_raw(env, sub, cur, ce, &vs[..n]))
-                    } else {
-                        let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
-                        let mut vs = Vec::with_capacity(rev.len());
-                        for &a in rev.iter().rev() {
-                            vs.push(vtry!(self.eval_raw(env, sub, a)));
-                        }
-                        let ce = self.entry(cw);
-                        vtry!(self.eval_app_head_raw(env, sub, cw, ce, &vs))
-                    }
-                }
-            }
-            TAG_LAM => {
-                let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
-                    return self.fail_val("loose bvar in closure");
-                };
-                let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
-                self.s.hc_intern(
-                    ValRaw::binder(VT_LAM, ent.w1, clo),
-                    (env1 & OPEN_BIT) != 0 || has_fv,
-                )
-            }
-            TAG_PI => {
-                let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
-                    return self.fail_val("loose bvar in closure");
-                };
-                let dom = vtry!(self.eval_raw(env1, sub, ent.w1));
-                let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
-                self.s.hc_intern(
-                    ValRaw::binder(VT_PI, dom, clo),
-                    ((dom | env1) & OPEN_BIT) != 0 || has_fv,
-                )
-            }
+            TAG_APP => vtry!(self.eval_app_core(env, sub, e, ent)),
+            TAG_LAM | TAG_PI => vtry!(self.eval_binder_core(env, sub, e, ent, has_fv)),
             TAG_LET => {
                 self.counters.zeta_steps += 1;
                 let val_v = vtry!(self.eval_raw(env, sub, ent.w2));
@@ -2606,6 +2625,7 @@ impl<'env> TypeChecker<'env> {
         let ent = self.entry(e);
         let tag = (ent.w0 & 0xF) as u8;
         if tag == TAG_BVAR {
+            flow_inc!(self, INFER_ATOM);
             let Some(v) = self.s.bank.venv_get(env, ent.w1) else {
                 return self.fail_val("loose bvar in infer_type");
             };
@@ -2615,6 +2635,7 @@ impl<'env> TypeChecker<'env> {
             };
         }
         if tag == TAG_SORT && (ent.w0 & 0x20) == 0 && ent.w1 == 0 {
+            flow_inc!(self, INFER_ATOM);
             return SORT1_VAL;
         }
         let is_mono_c = tag == TAG_CONST && ent.w3 == 0;
@@ -2622,6 +2643,7 @@ impl<'env> TypeChecker<'env> {
             && self.local_consts.is_none()
             && let Some(ty) = self.s.try_mono_const_ty(ent.w1)
         {
+            flow_inc!(self, INFER_MONO_CONST_HIT);
             self.counters.infer_cache_hits += 1;
             return ty;
         }
@@ -2653,9 +2675,11 @@ impl<'env> TypeChecker<'env> {
             let hc = mix64(kc);
             let cached = self.s.wm[0].get_with_hash(hc, kc).copied().unwrap_or(NONE);
             if cached != NONE && Self::ty_mode_ok(cached, mode) {
+                flow_inc!(self, INFER_CLOSED_HIT);
                 self.counters.infer_cache_hits += 1;
                 return cached & !CHECKED_BIT;
             }
+            flow_inc!(self, INFER_CLOSED_MISS);
             return self.infer_slow(EMPTY_VENV, sub, e, mode, hc, true);
         }
         let tag = (w0 & 0xF) as u8;
@@ -2668,10 +2692,17 @@ impl<'env> TypeChecker<'env> {
                 && Self::ty_mode_ok(slot.ty_enc, mode)
                 && self.app_env_matches(slot.ty_env, env, e)
             {
+                flow_inc!(
+                    self,
+                    slot.ty_env == env,
+                    INFER_OPEN_EXACT_HIT,
+                    INFER_OPEN_PROJ_HIT
+                );
                 self.s.app_memo[idx].ty_env = env;
                 self.counters.infer_cache_hits += 1;
                 return slot.ty_enc & !CHECKED_BIT;
             }
+            flow_inc!(self, INFER_OPEN_MISS);
             if tag == TAG_APP {
                 return self.infer_open_app_miss(env, sub, e, mode, idx);
             }
@@ -2683,10 +2714,57 @@ impl<'env> TypeChecker<'env> {
             && let Some(cached) = self.s.ec_open[0].get_with_hash(ho, ko)
             && Self::ty_mode_ok(cached, mode)
         {
+            flow_inc!(self, INFER_OTHER_OPEN_HIT);
             self.counters.infer_cache_hits += 1;
             return cached & !CHECKED_BIT;
         }
+        flow_inc!(self, INFER_OTHER_OPEN_MISS);
         self.infer_slow(env, sub, e, mode, ho, false)
+    }
+
+    #[inline(always)]
+    fn save_open_ty_slot(
+        &mut self,
+        idx: usize,
+        e: ExprId,
+        sub: SubId,
+        env: VEnvId,
+        mode: Mode,
+        ty: ValId,
+    ) {
+        let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
+        let slot = &mut self.s.app_memo[idx];
+        if slot.expr_id == e && slot.sub == sub {
+            let prev_chk = if slot.ty_enc != NONE && slot.ty_env == env {
+                slot.ty_enc & CHECKED_BIT
+            } else {
+                0
+            };
+            (slot.ty_env, slot.ty_enc) = (env, enc | prev_chk);
+        } else {
+            *slot = crate::env::OpenAppSlot {
+                expr_id: e,
+                sub,
+                val_env: 0,
+                val: NONE,
+                ty_env: env,
+                ty_enc: enc,
+            };
+        }
+    }
+
+    #[inline(always)]
+    fn infer_app_core(&mut self, env: VEnvId, sub: SubId, e: ExprId, mode: Mode) -> ValId {
+        let mut raw16 = [0u32; 16];
+        let (cur, n, more) = self
+            .exprs
+            .collect_app_slice(self.base_entries, e, &mut raw16);
+        if !more {
+            self.infer_spine(env, sub, cur, &raw16[..n], mode)
+        } else {
+            let (cw, ov) = self.exprs.collect_apps_wide(self.base_entries, e);
+            self.infer_spine(env, sub, cw, &ov, mode)
+        }
     }
 
     #[inline(never)]
@@ -2699,26 +2777,7 @@ impl<'env> TypeChecker<'env> {
         idx: usize,
     ) -> ValId {
         let ty = vtry!(self.infer_slow(env, sub, e, mode, u64::MAX, false));
-        let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
-        let slot = &mut self.s.app_memo[idx];
-        if slot.expr_id == e && slot.sub == sub {
-            let prev_chk = if slot.ty_enc != NONE && slot.ty_env == env {
-                slot.ty_enc & CHECKED_BIT
-            } else {
-                0
-            };
-            slot.ty_env = env;
-            slot.ty_enc = enc | prev_chk;
-        } else {
-            *slot = crate::env::OpenAppSlot {
-                expr_id: e,
-                sub,
-                val_env: 0,
-                val: NONE,
-                ty_env: env,
-                ty_enc: enc,
-            };
-        }
+        self.save_open_ty_slot(idx, e, sub, env, mode, ty);
         ty
     }
 
@@ -2736,36 +2795,8 @@ impl<'env> TypeChecker<'env> {
             1 => return self.hop_val(|tc| tc.infer_open_app_miss(env, sub, e, mode, idx)),
             _ => return NONE,
         }
-        let mut raw16 = [0u32; 16];
-        let (cur, n, more) = self
-            .exprs
-            .collect_app_slice(self.base_entries, e, &mut raw16);
-        let ty = if !more {
-            vtry!(self.infer_spine(env, sub, cur, &raw16[..n], mode))
-        } else {
-            let (cw, ov) = self.exprs.collect_apps_wide(self.base_entries, e);
-            vtry!(self.infer_spine(env, sub, cw, &ov, mode))
-        };
-        let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
-        let slot = &mut self.s.app_memo[idx];
-        if slot.expr_id == e && slot.sub == sub {
-            let prev_chk = if slot.ty_enc != NONE && slot.ty_env == env {
-                slot.ty_enc & CHECKED_BIT
-            } else {
-                0
-            };
-            slot.ty_env = env;
-            slot.ty_enc = enc | prev_chk;
-        } else {
-            *slot = crate::env::OpenAppSlot {
-                expr_id: e,
-                sub,
-                val_env: 0,
-                val: NONE,
-                ty_env: env,
-                ty_enc: enc,
-            };
-        }
+        let ty = vtry!(self.infer_app_core(env, sub, e, mode));
+        self.save_open_ty_slot(idx, e, sub, env, mode, ty);
         ty
     }
 
@@ -2828,18 +2859,7 @@ impl<'env> TypeChecker<'env> {
                 self.literal_type_val(self.env.wk.string_ty, "String not in environment")
                     .unwrap_or(NONE)
             ),
-            TAG_APP => {
-                let mut raw16 = [0u32; 16];
-                let (cur, n, more) = self
-                    .exprs
-                    .collect_app_slice(self.base_entries, e, &mut raw16);
-                if !more {
-                    vtry!(self.infer_spine(env, sub, cur, &raw16[..n], mode))
-                } else {
-                    let (cw, ov) = self.exprs.collect_apps_wide(self.base_entries, e);
-                    vtry!(self.infer_spine(env, sub, cw, &ov, mode))
-                }
-            }
+            TAG_APP => vtry!(self.infer_app_core(env, sub, e, mode)),
             TAG_LAM => {
                 let dom = if mode == Mode::Check {
                     vtry!(self.eval_checked_dom_raw(env, sub, ent.w1))
@@ -2968,25 +2988,34 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn check_term(&mut self, env: VEnvId, sub: SubId, a: ExprId, want: ValId) -> R<bool> {
+        flow_inc!(self, CHECK_TERM_CALLS);
         if (self.entry(a).w0 & 0xF) as u8 == TAG_LAM {
             let pw = if (self.s.bank.raw(want).0[0] & 7) == VT_PI {
                 want
             } else {
                 let w = self.whnf_val_raw(want);
                 if w == NONE {
+                    flow_inc!(self, CHECK_ERR);
                     return Err(self.last_stop);
                 }
                 w
             };
             if (self.s.bank.raw(pw).0[0] & 7) == VT_PI {
+                flow_inc!(self, CHECK_LAM_PI);
                 return self.check_lam(env, sub, a, pw);
             }
         }
         let at = self.infer_raw(env, sub, a, Mode::Check);
         if at == NONE {
+            flow_inc!(self, CHECK_ERR);
             return Err(self.last_stop);
         }
-        Ok(at == want || self.def_eq_val(at, want, true)?)
+        if at == want {
+            flow_inc!(self, CHECK_PTR_EQ_HIT);
+            return Ok(true);
+        }
+        flow_inc!(self, CHECK_DEF_EQ_ENTERED);
+        self.def_eq_val(at, want, true)
     }
 
     #[inline]
@@ -3826,12 +3855,6 @@ impl<'env> TypeChecker<'env> {
     /// Checks typed definitional equality between `root_t` and `root_s`.
     pub fn is_def_eq_typed(&mut self, root_t: ExprId, root_s: ExprId) -> Result<bool, KernelError> {
         let r = self.def_eq_roots(root_t, root_s, true);
-        self.export(r)
-    }
-
-    /// Checks untyped syntactic/structural definitional equality between `root_t` and `root_s`.
-    pub fn is_def_eq_raw(&mut self, root_t: ExprId, root_s: ExprId) -> Result<bool, KernelError> {
-        let r = self.def_eq_roots(root_t, root_s, false);
         self.export(r)
     }
 

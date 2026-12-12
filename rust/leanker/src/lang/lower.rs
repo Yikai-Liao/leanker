@@ -838,8 +838,7 @@ impl<'a> LowerCtx<'a> {
                             "too many telescope binders for `implements=...` target type",
                         ));
                     };
-                    let inst = sess.tc.exprs.instantiate1(body, fv_e);
-                    cur_open = sess.tc.exprs.materialize_subst(inst);
+                    cur_open = sess.tc.exprs.instantiate1(body, fv_e);
                 }
                 Ok(sess.close_to_bvars(cur_open))
             })
@@ -1307,8 +1306,7 @@ impl<'a> LowerCtx<'a> {
             };
             let dom_closed = sess.close_to_bvars(dom_open);
             let (_fv, fv_e) = sess.push_binder_open(dom_open, None);
-            let inst = sess.tc.exprs.instantiate1(body_bvar1, fv_e);
-            let body_open = sess.tc.exprs.materialize_subst(inst);
+            let body_open = sess.tc.exprs.instantiate1(body_bvar1, fv_e);
             let body_closed = sess.close_to_bvars(body_open);
             sess.pop_binder();
             Some((dom_closed, body_closed))

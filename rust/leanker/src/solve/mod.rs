@@ -516,10 +516,9 @@ impl AlgebraicCtx {
                 let unfolded = if let Some(&u) = self.let_cache.get(&e) {
                     u
                 } else {
-                    let raw = tc.tc.exprs.instantiate1(body, val);
-                    let mat = tc.tc.exprs.materialize_subst(raw);
-                    self.let_cache.insert(e, mat);
-                    mat
+                    let unfolded = tc.tc.exprs.instantiate1(body, val);
+                    self.let_cache.insert(e, unfolded);
+                    unfolded
                 };
                 return AlgNode::Let(unfolded);
             }

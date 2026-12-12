@@ -506,13 +506,6 @@ impl ExprArena {
         (self.entry(id).flags() & FLAG_HAS_FVAR) != 0
     }
 
-    /// Returns `true` iff `id` has zero loose `BVar`s and zero `FVar`s.
-    #[inline(always)]
-    pub fn is_closed_no_fvar(&self, id: ExprId) -> bool {
-        let e = self.entry(id);
-        e.packed_range() == 0 && (e.flags() & FLAG_HAS_FVAR) == 0
-    }
-
     /// Exact 63-bit free `BVar` mask when all referenced `BVar`s through `id`'s sub-DAG are `< 63`.
     #[inline(always)]
     pub fn bvar_mask63(&self, id: ExprId) -> Option<u64> {
@@ -1089,11 +1082,6 @@ impl ExprArena {
         e
     }
 
-    /// Identity shim (explicit syntactic substitutions were retired by semantic NbE).
-    pub fn materialize_subst(&self, e: ExprId) -> ExprId {
-        e
-    }
-
     /// Lean `instantiate_rev(e, subst)`: `BVar(0)` maps to `subst.last()`.
     pub fn instantiate_rev(&mut self, e: ExprId, subst: &[ExprId]) -> ExprId {
         if subst.is_empty() || self.loose_bvar_range(e) == 0 {
@@ -1199,33 +1187,6 @@ impl ExprArena {
                 _ => id,
             },
         )
-    }
-
-    /// Returns `true` if `BVar(target)` occurs loose inside `root` at depth 0.
-    pub fn has_loose_bvar(&self, root: ExprId, target: u32) -> bool {
-        if self.loose_bvar_range(root) <= target {
-            return false;
-        }
-        if let Some(m) = self.bvar_mask63(root) {
-            return target < 63 && ((m >> target) & 1) == 1;
-        }
-        let (mut seen, mut work) = (FlatMap::new(), vec![(root, target)]);
-        while let Some((e, t)) = work.pop() {
-            if self.loose_bvar_range(e) <= t || seen.insert((e, t), ()).is_some() {
-                continue;
-            }
-            match self.kind(e) {
-                ExprKind::BVar(i) if i == t => return true,
-                ExprKind::App(f, a) => work.extend([(a, t), (f, t)]),
-                ExprKind::Lam(_, _, d, b) | ExprKind::Pi(_, _, d, b) => {
-                    work.extend([(b, t + 1), (d, t)])
-                }
-                ExprKind::Let(_, ty, v, b) => work.extend([(b, t + 1), (v, t), (ty, t)]),
-                ExprKind::Proj(_, _, s) => work.push((s, t)),
-                _ => {}
-            }
-        }
-        false
     }
 
     fn fold_dag(

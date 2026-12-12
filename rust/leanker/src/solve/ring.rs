@@ -1421,8 +1421,7 @@ impl RingEngine<'_, '_> {
                 }
             };
             cur = self.tc.tc.exprs.mk_app(cur, arg);
-            let inst_ty = self.tc.tc.exprs.instantiate1(body, arg);
-            cur_ty = self.tc.tc.exprs.materialize_subst(inst_ty);
+            cur_ty = self.tc.tc.exprs.instantiate1(body, arg);
         }
         (exp_idx == explicit_args.len() && self.tc.infer_open(cur).is_ok()).then_some(cur)
     }

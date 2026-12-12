@@ -202,8 +202,7 @@ impl<'a> LowerCtx<'a> {
                     ));
                 };
                 cur_open = sess.tc.exprs.mk_app(cur_open, arg_open);
-                let inst = sess.tc.exprs.instantiate1(body_bvar1, arg_open);
-                cur_ty = sess.tc.exprs.materialize_subst(inst);
+                cur_ty = sess.tc.exprs.instantiate1(body_bvar1, arg_open);
             }
             let mut next_slot = last_slot + 1;
             while sig_params
@@ -223,8 +222,7 @@ impl<'a> LowerCtx<'a> {
                     break;
                 };
                 cur_open = sess.tc.exprs.mk_app(cur_open, inst_open);
-                let inst = sess.tc.exprs.instantiate1(body_bvar1, inst_open);
-                cur_ty = sess.tc.exprs.materialize_subst(inst);
+                cur_ty = sess.tc.exprs.instantiate1(body_bvar1, inst_open);
                 next_slot += 1;
             }
             Ok(sess.close_to_bvars(cur_open))

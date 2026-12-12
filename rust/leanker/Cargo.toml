@@ -17,6 +17,9 @@ path = "src/bin/leanker.rs"
 name = "lk"
 path = "src/bin/lk.rs"
 
+[features]
+tc-stats = []
+
 [dependencies]
 stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "89b3a3a74fce970660a4425664632ac82c3889bb" }
 flexser = { git = "https://github.com/Yikai-Liao/flexser.git", rev = "826b4fe5abea21cffd1140be7c815203942ac79e" }

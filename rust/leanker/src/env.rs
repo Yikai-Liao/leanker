@@ -1126,22 +1126,7 @@ impl Environment {
 
     /// Runs a single-threaded typechecker pass reusing persistent closed-term caches.
     pub fn with_tc<R>(&mut self, f: impl FnOnce(&mut crate::tc::TypeChecker<'_>) -> R) -> R {
-        let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
-        let levels = std::mem::replace(&mut self.levels, LevelArena::empty_placeholder());
-        let saved = self
-            .tc_saved
-            .0
-            .take()
-            .map(|b| *b)
-            .unwrap_or_else(SavedTcState::new);
-        let ceil = self.const_vec.len() as u32;
-        let mut tc = crate::tc::TypeChecker::from_saved(self, exprs, levels, saved, ceil);
-        let res = f(&mut tc);
-        let (exprs, levels, saved) = tc.into_parts();
-        self.exprs = exprs;
-        self.levels = levels;
-        self.tc_saved.0 = Some(Box::new(saved));
-        res
+        self.with_scoped_tc(|s| f(&mut s.tc))
     }
 
     /// Runs a persistent local-context [`crate::tc::ScopedTcSession`].
@@ -2013,11 +1998,6 @@ impl<'env> ScopedTcSession<'env> {
         &self.scope_fvars
     }
 
-    /// Active `FVar` expressions ordered outermost-to-innermost.
-    pub fn fvar_exprs(&self) -> &[ExprId] {
-        &self.scope_fvar_exprs
-    }
-
     /// Replaces loose `BVar(0..D)` in `bvar_expr` with active `FVar`s.
     pub fn open_bvars(&mut self, bvar_expr: ExprId) -> ExprId {
         if self.scope_fvar_exprs.is_empty() || self.tc.exprs.loose_bvar_range(bvar_expr) == 0 {
@@ -2038,19 +2018,6 @@ impl<'env> ScopedTcSession<'env> {
         }
     }
 
-    /// Pushes a binder written in `BVar` form at depth `D`.
-    pub fn push_binder_bvar(
-        &mut self,
-        dom_bvar: ExprId,
-        val_bvar: Option<ExprId>,
-    ) -> (FVarId, ExprId) {
-        let (d, v) = (
-            self.open_bvars(dom_bvar),
-            val_bvar.map(|x| self.open_bvars(x)),
-        );
-        self.push_binder_open(d, v)
-    }
-
     /// Pushes a binder whose domain and optional value are already `FVar`-opened.
     pub fn push_binder_open(
         &mut self,
@@ -2069,33 +2036,9 @@ impl<'env> ScopedTcSession<'env> {
         self.scope_fvar_exprs.pop();
     }
 
-    /// Truncates the active binder stack back to `saved_depth`.
-    pub fn truncate_binders(&mut self, saved_depth: usize) {
-        self.scope_fvars.truncate(saved_depth);
-        self.scope_fvar_exprs.truncate(saved_depth);
-    }
-
-    fn check_bvar_depth(&self, e: ExprId) -> Result<(), KernelError> {
-        if self.tc.exprs.loose_bvar_range(e) as usize > self.scope_fvars.len() {
-            return Err(KernelError::new(
-                None,
-                "expression loose_bvar_range exceeds active binder depth",
-            ));
-        }
-        Ok(())
-    }
-
     /// Infers the `FVar`-opened type of `open_expr`.
     pub fn infer_open(&mut self, open_expr: ExprId) -> Result<ExprId, KernelError> {
         self.tc.infer_type(open_expr)
-    }
-
-    /// Infers the `BVar`-scoped type of `bvar_expr` at depth `D`.
-    pub fn infer_bvar(&mut self, bvar_expr: ExprId) -> Result<ExprId, KernelError> {
-        self.check_bvar_depth(bvar_expr)?;
-        let open_e = self.open_bvars(bvar_expr);
-        let open_ty = self.tc.infer_type(open_e)?;
-        Ok(self.close_to_bvars(open_ty))
     }
 
     /// Weak-head normalizes `open_expr`.
@@ -2103,29 +2046,9 @@ impl<'env> ScopedTcSession<'env> {
         self.tc.whnf(open_expr)
     }
 
-    /// Weak-head normalizes `bvar_expr` at depth `D`.
-    pub fn whnf_bvar(&mut self, bvar_expr: ExprId) -> Result<ExprId, KernelError> {
-        self.check_bvar_depth(bvar_expr)?;
-        let open_e = self.open_bvars(bvar_expr);
-        let open_w = self.tc.whnf(open_e)?;
-        Ok(self.close_to_bvars(open_w))
-    }
-
     /// Checks typed definitional equality on two `FVar`-opened expressions.
     pub fn is_def_eq_open(&mut self, a_open: ExprId, b_open: ExprId) -> Result<bool, KernelError> {
         self.tc.is_def_eq_typed(a_open, b_open)
-    }
-
-    /// Checks typed definitional equality on two `BVar`-scoped expressions at depth `D`.
-    pub fn is_def_eq_bvar(&mut self, a_bvar: ExprId, b_bvar: ExprId) -> bool {
-        if a_bvar == b_bvar {
-            return true;
-        }
-        if self.check_bvar_depth(a_bvar).is_err() || self.check_bvar_depth(b_bvar).is_err() {
-            return false;
-        }
-        let (oa, ob) = (self.open_bvars(a_bvar), self.open_bvars(b_bvar));
-        self.tc.is_def_eq_typed(oa, ob).unwrap_or(false)
     }
 
     /// Ensures `ty_open` is a `Sort(u)` and returns `u`.
@@ -2228,7 +2151,17 @@ impl WorkerTcSession {
 
     /// Snapshots current accumulated [`crate::perf::TcCounters`].
     pub fn counters(&self) -> crate::perf::TcCounters {
-        self.saved.as_ref().expect("saved").counters
+        let s = self.saved.as_ref().expect("saved");
+        #[cfg(not(feature = "tc-stats"))]
+        {
+            s.counters
+        }
+        #[cfg(feature = "tc-stats")]
+        {
+            let mut c = s.counters;
+            c.sync_bank(&s.bank_stats);
+            c
+        }
     }
 
     /// Executes `f` against `env` at `order_ceiling` with an optional worker-local constant overlay.
@@ -2362,6 +2295,8 @@ pub(crate) struct SavedTcState {
     pub(crate) tainted: bool,
     pub(crate) sealed_plans: Option<Arc<SealedPlans>>,
     pub(crate) counters: TcCounters,
+    #[cfg(feature = "tc-stats")]
+    pub(crate) bank_stats: crate::perf::BankStats,
 }
 
 impl SavedTcState {
@@ -2401,6 +2336,8 @@ impl SavedTcState {
             tainted: false,
             sealed_plans: None,
             counters: TcCounters::default(),
+            #[cfg(feature = "tc-stats")]
+            bank_stats: crate::perf::BankStats::default(),
         };
         s.seed();
         s
@@ -2499,6 +2436,10 @@ impl SavedTcState {
 
     pub(crate) fn finish_local_consts(&mut self) {
         if self.had_local_consts {
+            #[cfg(feature = "tc-stats")]
+            {
+                self.bank_stats.verdict_clears += 1;
+            }
             self.verdicts.iter_mut().for_each(WordMap::clear);
             self.ec_open.iter_mut().for_each(EpochCache::clear);
             self.app_memo.fill(OpenAppSlot::EMPTY);
@@ -2761,6 +2702,10 @@ impl SavedTcState {
     ) -> u32 {
         let t = usize::from(open);
         let n = len1 as usize + sp2.len();
+        #[cfg(feature = "tc-stats")]
+        {
+            self.bank_stats.spine_words_copied += n as u64;
+        }
         let id = Self::alloc_neu(&mut self.bank, open, head, tw0, st1, len1, sp2);
         let vid = id | if open { OPEN_BIT } else { 0 };
         if let Head::Const(cname, _) = head
@@ -2883,6 +2828,10 @@ impl SavedTcState {
         };
         let (tw0, open, h) = Self::neu_tw0_and_hash(head, open_base, s1, sp2);
         let t = usize::from(open);
+        #[cfg(feature = "tc-stats")]
+        {
+            self.bank_stats.neu_probes[t] += 1;
+        }
         let bank = &self.bank;
         let tier = &bank.tiers[t];
         if let Some(hit) = self.it[t][1].find_id(h, |sid| {
@@ -2904,6 +2853,10 @@ impl SavedTcState {
                     && crate::level::eq_u32(&sl[m..], sp2)
             }
         }) {
+            #[cfg(feature = "tc-stats")]
+            {
+                self.bank_stats.neu_hits[t] += 1;
+            }
             return hit | if open { OPEN_BIT } else { 0 };
         }
         self.alloc_neu_insert((open, tw0, h), head, st1, len1, sp2)

@@ -72,8 +72,7 @@ fn solve_goal_open(
     // 3. `Pi` implication / universal goal -> introduce binder into `ScopedTcSession` and recurse.
     if let ExprKind::Pi(nm, bi, dom, body) = tc.tc.exprs.kind(goal) {
         let (fv, fv_e) = tc.push_binder_open(dom, None);
-        let inst_body = tc.tc.exprs.instantiate1(body, fv_e);
-        let body_open = tc.tc.exprs.materialize_subst(inst_body);
+        let body_open = tc.tc.exprs.instantiate1(body, fv_e);
         let mut child_hyps = hyps.to_vec();
         child_hyps.push(HypEntry {
             name: Some(nm),
@@ -84,8 +83,7 @@ fn solve_goal_open(
         let body_pf_res = solve_goal_open(tc, body_open, &child_hyps, cost_memo, depth + 1);
         tc.pop_binder();
         let body_pf_open = body_pf_res?;
-        let abs_body = tc.tc.exprs.abstract_fvars(body_pf_open, &[fv]);
-        let body_bvar = tc.tc.exprs.materialize_subst(abs_body);
+        let body_bvar = tc.tc.exprs.abstract_fvars(body_pf_open, &[fv]);
         return Ok(tc.tc.exprs.mk_lam(nm, bi, dom, body_bvar));
     }
 
@@ -295,8 +293,7 @@ impl CongrGraph {
             return self.intern_leaf(tc, e, cost_memo);
         }
         if let ExprKind::Let(_, _, val, body) = tc.tc.exprs.kind(e) {
-            let inst_let = tc.tc.exprs.instantiate1(body, val);
-            let unfolded = tc.tc.exprs.materialize_subst(inst_let);
+            let unfolded = tc.tc.exprs.instantiate1(body, val);
             let id_e = self.intern_leaf(tc, e, cost_memo);
             let id_u = self.intern_dag(tc, unfolded, cost_memo);
             if id_e != id_u

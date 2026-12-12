@@ -3,9 +3,9 @@
 //! Zero-staging `flexser` NDJSON & binary `.leanker` columnar importer and
 //! parallel multi-worker declaration verifier.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use unipar::UnifiedRuntime;
-use unipar::prelude::*;
 
 use flexser::{
     ColumnFrameReader, ColumnFrameWriter, Error as SerError, ErrorCode, JsonCursor,
@@ -114,6 +114,7 @@ pub struct ImporterSession {
     expr_map: ExportIdTable,
     wf_cache: WfCache,
     decl_count: usize,
+    rejected: bool,
     pool: Option<(usize, Arc<UnifiedRuntime>)>,
 }
 
@@ -154,6 +155,7 @@ impl ImporterSession {
             expr_map,
             wf_cache,
             decl_count: 0,
+            rejected: false,
             pool: None,
         }
     }
@@ -250,8 +252,45 @@ impl ImporterSession {
         })
     }
 
-    /// Streams and verifies an NDJSON buffer into `self.env` using `opts`.
+    /// Starts a session with a verified NDJSON or packed export, including
+    /// its export IDs, so subsequent declarations can refer to the base.
+    pub fn from_base(bytes: &[u8], opts: &CheckOptions) -> Result<Self, KernelError> {
+        let mut session = Self::new();
+        let records = if bytes.starts_with(&LEANKER_MAGIC) {
+            frame_payload(bytes)?
+        } else {
+            bytes
+        };
+        session.ingest_batch(records, opts)?;
+        Ok(session)
+    }
+
+    /// Verifies one batch against previously accepted declarations.
+    /// Any error discards the entire environment. Start a new session to retry.
     pub fn ingest_ndjson(
+        &mut self,
+        ndjson: &[u8],
+        opts: &CheckOptions,
+    ) -> Result<CheckReport, KernelError> {
+        if self.rejected {
+            return Err(KernelError::new(
+                None,
+                "previous import failed, start a new session",
+            ));
+        }
+        let result = self.ingest_batch(ndjson, opts);
+        if result.is_err() {
+            // Bodies are checked after insertion. Drop all provisional entries,
+            // export IDs and cached facts together, including earlier batches.
+            *self = Self {
+                rejected: true,
+                ..Self::new()
+            };
+        }
+        result
+    }
+
+    fn ingest_batch(
         &mut self,
         ndjson: &[u8],
         opts: &CheckOptions,
@@ -1556,41 +1595,46 @@ fn run_deferred_checks(
     let batch_len = (order.len() / (workers * 12)).clamp(1, 24);
     let batches: Vec<&[usize]> = order.chunks(batch_len).collect();
     let tc_pool: Mutex<Vec<TypeChecker<'_>>> = Mutex::new(Vec::with_capacity(workers));
-    let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
+    check_batches(rt, &batches, |batch| {
+        let mut tc = tc_pool
+            .lock()
+            .expect("tc pool poisoned")
+            .pop()
+            .unwrap_or_else(|| TypeChecker::new(env));
+        for &decl_idx in *batch {
+            let d = &deferred[decl_idx];
+            verify_one_deferred(&mut tc, env, d).map_err(|err| (d.decl_index, err))?;
+        }
+        tc_pool.lock().expect("tc pool poisoned").push(tc);
+        Ok(())
+    })
+}
 
-    let _ = batches
-        .par_iter()
-        .with_min_len(1)
-        .try_for_each_on(rt, |batch| {
-            let mut tc = tc_pool
-                .lock()
-                .expect("tc pool poisoned")
-                .pop()
-                .unwrap_or_else(|| TypeChecker::new(env));
-            let mut batch_err: Option<(usize, KernelError)> = None;
-            for &decl_idx in *batch {
-                let d = &deferred[decl_idx];
-                if let Err(ke) = verify_one_deferred(&mut tc, env, d) {
-                    batch_err = Some((d.decl_index, ke));
-                    break;
-                }
+/// Use the caller's worker budget. Keep the lowest index among failures
+/// already in flight and stop admitting work once a batch fails.
+pub(crate) fn check_batches<T: Sync>(
+    rt: &UnifiedRuntime,
+    batches: &[T],
+    check: impl Fn(&T) -> Result<(), (usize, KernelError)> + Sync,
+) -> Result<(), KernelError> {
+    let failed = AtomicBool::new(false);
+    let first = Mutex::new(None::<(usize, KernelError)>);
+    rt.parallel_for_chunks(batches.len(), |i| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err((index, error)) = check(&batches[i]) {
+            failed.store(true, Ordering::Relaxed);
+            let mut slot = first.lock().expect("error mutex poisoned");
+            if slot.as_ref().is_none_or(|(prev, _)| index < *prev) {
+                *slot = Some((index, error));
             }
-            tc_pool.lock().expect("tc pool poisoned").push(tc);
-            if let Some((didx, ke)) = batch_err {
-                let mut guard = first_err.lock().expect("error mutex poisoned");
-                match &*guard {
-                    Some((prev_idx, _)) if *prev_idx <= didx => {}
-                    _ => *guard = Some((didx, ke)),
-                }
-                return Err(());
-            }
-            Ok(())
-        });
-
-    if let Some((_, ke)) = first_err.into_inner().expect("error mutex poisoned") {
-        return Err(ke);
+        }
+    });
+    match first.into_inner().expect("error mutex poisoned") {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn fail_ser<'de, 's>(
@@ -1622,14 +1666,15 @@ const SEC_RECORD_OFFSETS: u32 = 2;
 /// columnar binary frame (`LNKR` v1) via `flexser::ColumnFrameWriter`.
 pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<u8>, KernelError> {
     let mut session = ImporterSession::new();
-    let _ = session.ingest_ndjson(ndjson, opts)?;
+    session.ingest_batch(ndjson, opts)?;
     let workers = resolve_worker_count(opts.jobs);
     let chunks = split_ndjson_chunks(ndjson, workers * 4);
 
-    let chunk_parts: Vec<(Vec<u8>, Vec<u32>)> = chunks
-        .par_iter()
-        .with_min_len(1)
-        .map(|&window| {
+    let parts: Vec<_> = chunks.iter().map(|_| OnceLock::new()).collect();
+    session
+        .ensure_pool(workers)
+        .parallel_for_chunks(chunks.len(), |index| {
+            let window = chunks[index];
             let mut local_bytes = Vec::with_capacity(window.len());
             let mut local_lens = Vec::new();
             for raw_line in window.split(|&b| b == b'\n') {
@@ -1641,8 +1686,13 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
                 local_bytes.push(b'\n');
                 local_lens.push((line.len() + 1) as u32);
             }
-            (local_bytes, local_lens)
-        })
+            parts[index]
+                .set((local_bytes, local_lens))
+                .expect("duplicate chunk");
+        });
+    let chunk_parts: Vec<_> = parts
+        .into_iter()
+        .map(|part| part.into_inner().expect("unprocessed chunk"))
         .collect();
 
     let total_bytes: usize = chunk_parts.iter().map(|(b, _)| b.len()).sum();
@@ -1671,7 +1721,7 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
 /// Verifies a raw `lean4export` NDJSON stream in a fresh kernel environment.
 pub fn check_ndjson(ndjson: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
     let mut session = ImporterSession::new();
-    session.ingest_ndjson(ndjson, opts)
+    session.ingest_batch(ndjson, opts)
 }
 
 /// Streams and verifies a `lean4export` NDJSON [`std::io::BufRead`] line by line,
@@ -1737,6 +1787,10 @@ pub fn check_ndjson_reader_sized(
 
 /// Verifies a zero-copy `.leanker` binary columnar frame (`LNKR` v1).
 pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+    check_ndjson(frame_payload(frame)?, opts)
+}
+
+fn frame_payload(frame: &[u8]) -> Result<&[u8], KernelError> {
     let reader = ColumnFrameReader::open(frame, LEANKER_MAGIC)
         .map_err(|e| KernelError::new(None, format!("invalid .leanker columnar frame: {e}")))?;
     if reader.version() != LEANKER_VERSION {
@@ -1754,7 +1808,7 @@ pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckRep
     if offsets.count != payload.count + 1 && offsets.count != payload.count {
         return Err(KernelError::new(None, "mismatched .leanker record count"));
     }
-    check_ndjson(payload.bytes, opts)
+    Ok(payload.bytes)
 }
 
 /// Auto-detects `.leanker` binary frames (`LNKR` magic), Lean 4 `.olean` images,

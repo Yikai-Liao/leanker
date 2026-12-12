@@ -16,14 +16,13 @@ use flexser::{
 };
 use stria::FlatMap;
 use unipar::UnifiedRuntime;
-use unipar::prelude::*;
 
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, NameArena, RecRule, Reducibility, Safety,
     WfCache,
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId};
-use crate::import::{CheckOptions, CheckReport};
+use crate::import::{CheckOptions, CheckReport, check_batches};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
@@ -1846,45 +1845,20 @@ fn verify_loaded_modules_with_env(
         let batches: Vec<&[usize]> = order.chunks(batch_len).collect();
         let worker_pool: Mutex<Vec<(TypeChecker<'_>, WorkerDecodeScratch)>> =
             Mutex::new(Vec::with_capacity(workers));
-        let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
-
-        let _ = batches
-            .par_iter()
-            .with_min_len(1)
-            .try_for_each_on(&rt, |batch| {
-                let (mut tc, mut scratch) =
-                    worker_pool.lock().expect("pool").pop().unwrap_or_else(|| {
-                        (TypeChecker::new(&env), WorkerDecodeScratch::default())
-                    });
-                let mut batch_err: Option<(usize, KernelError)> = None;
-                for &di in *batch {
-                    let d = &deferred[di];
-                    if let Err(ke) = verify_one_olean_deferred(
-                        &mut tc,
-                        &mut scratch,
-                        &env,
-                        modules,
-                        &archives,
-                        d,
-                    ) {
-                        batch_err = Some((d.decl_index, ke));
-                        break;
-                    }
-                }
-                worker_pool.lock().expect("pool").push((tc, scratch));
-                if let Some((didx, ke)) = batch_err {
-                    let mut guard = first_err.lock().expect("err");
-                    match &*guard {
-                        Some((prev, _)) if *prev <= didx => {}
-                        _ => *guard = Some((didx, ke)),
-                    }
-                    return Err(());
-                }
-                Ok(())
-            });
-        if let Some((_, ke)) = first_err.into_inner().expect("err") {
-            return Err(ke);
-        }
+        check_batches(&rt, &batches, |batch| {
+            let (mut tc, mut scratch) = worker_pool
+                .lock()
+                .expect("pool")
+                .pop()
+                .unwrap_or_else(|| (TypeChecker::new(&env), WorkerDecodeScratch::default()));
+            for &di in *batch {
+                let d = &deferred[di];
+                verify_one_olean_deferred(&mut tc, &mut scratch, &env, modules, &archives, d)
+                    .map_err(|err| (d.decl_index, err))?;
+            }
+            worker_pool.lock().expect("pool").push((tc, scratch));
+            Ok(())
+        })?;
     }
 
     let axioms = env.axiom_names();
@@ -2393,32 +2367,17 @@ impl ConeBuilder {
             } else {
                 let out_mu: Mutex<Vec<(usize, PublicModSummary)>> =
                     Mutex::new(Vec::with_capacity(tasks.len()));
-                let err_mu: Mutex<Option<KernelError>> = Mutex::new(None);
                 let chunk_sz = (tasks.len() / (workers * 4)).clamp(1, 32);
-                let chunks: Vec<&[(usize, String, PathBuf)]> = tasks.chunks(chunk_sz).collect();
-                let _ = chunks
-                    .par_iter()
-                    .with_min_len(1)
-                    .try_for_each_on(rt, |chunk| {
-                        let mut local = Vec::with_capacity(chunk.len());
-                        for (m, lbl, can) in *chunk {
-                            match extract_public_summary(lbl, can) {
-                                Ok(sum) => local.push((*m, sum)),
-                                Err(ke) => {
-                                    let mut g = err_mu.lock().expect("err");
-                                    if g.is_none() {
-                                        *g = Some(ke);
-                                    }
-                                    return Err(());
-                                }
-                            }
-                        }
-                        out_mu.lock().expect("out").extend(local);
-                        Ok(())
-                    });
-                if let Some(ke) = err_mu.into_inner().expect("err") {
-                    return Err(ke);
-                }
+                let chunks: Vec<_> = tasks.chunks(chunk_sz).collect();
+                check_batches(rt, &chunks, |chunk| {
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for (m, lbl, can) in *chunk {
+                        let summary = extract_public_summary(lbl, can).map_err(|err| (*m, err))?;
+                        local.push((*m, summary));
+                    }
+                    out_mu.lock().expect("out").extend(local);
+                    Ok(())
+                })?;
                 results = out_mu.into_inner().expect("out");
                 results.sort_unstable_by_key(|(m, _)| *m);
             }

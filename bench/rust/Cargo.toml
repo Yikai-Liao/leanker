@@ -8,5 +8,18 @@ publish = false
 name = "leanker-bench-worker"
 path = "src/main.rs"
 
+# Build the whole source snapshot with a shared manifest for both revisions.
+[lib]
+name = "bench_kernel"
+path = "../../rust/leanker/src/lib.rs"
+test = false
+doctest = false
+
 [dependencies]
-leanker = { path = "../../rust/leanker" }
+dct8.workspace = true
+stria.workspace = true
+flexser.workspace = true
+unipar = { package = "leanker-bench-runtime", path = "../runtime" }
+
+[lints]
+workspace = true

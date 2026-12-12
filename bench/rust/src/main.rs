@@ -1,25 +1,118 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use leanker::{CheckOptions, check_ndjson};
+//! End-to-end latency for a fresh, axiom-free Lean export.
 
-const BENCH_EXPORT: &[u8] = br#"{"in":1,"str":{"pre":0,"str":"u"}}
-{"il":1,"param":1}
-{"ie":0,"sort":1}
-{"il":2,"succ":1}
-{"ie":1,"sort":2}
-{"in":2,"str":{"pre":0,"str":"x"}}
-{"bvar":0,"ie":2}
-{"forallE":{"binderInfo":"default","body":1,"name":2,"type":1},"ie":3}
-{"ie":4,"lam":{"binderInfo":"default","body":2,"name":2,"type":1}}
-{"in":3,"str":{"pre":0,"str":"idSort"}}
-{"def":{"all":[3],"hints":"abbrev","levelParams":[1],"name":3,"safety":"safe","type":3,"value":4}}
+mod benchkit_sdk;
+
+use bench_kernel::{CheckOptions, CheckReport, check_ndjson, check_ndjson_reader};
+use benchkit_sdk::{CaseDef, Kernel, VerifyResult, black_box};
+use std::fmt::Write;
+
+// ∀ P : Prop, P → P, with proof fun P h => h.
+const IDENTITY: &str = r#"{"ie":0,"sort":0}
+{"bvar":0,"ie":1}
+{"bvar":1,"ie":2}
+{"forallE":{"binderInfo":"default","body":2,"name":0,"type":1},"ie":3}
+{"forallE":{"binderInfo":"default","body":3,"name":0,"type":0},"ie":4}
+{"ie":5,"lam":{"binderInfo":"default","body":1,"name":0,"type":1}}
+{"ie":6,"lam":{"binderInfo":"default","body":5,"name":0,"type":0}}
 "#;
 
+struct Proofs {
+    reader: bool,
+    input: String,
+    options: CheckOptions,
+    last: Option<CheckReport>,
+}
+
+impl Kernel for Proofs {
+    fn run_batch(&mut self, batch: usize) {
+        for _ in 0..batch {
+            let input = black_box(self.input.as_bytes());
+            let report = if self.reader {
+                check_ndjson_reader(input, &self.options)
+            } else {
+                check_ndjson(input, &self.options)
+            };
+            self.last = Some(black_box(report.expect("valid identity proofs")));
+        }
+    }
+
+    fn verify(&mut self, _: usize) -> VerifyResult {
+        let report = self.last.as_ref().expect("missing check report");
+        let count = self.options.required_constants.len();
+        let ok =
+            report.declarations == count && report.constants == count && report.axioms.is_empty();
+        VerifyResult {
+            ok,
+            digest: (report.declarations as u64) << 32 | report.constants as u64,
+            aux: Default::default(),
+            peak_extra_bytes: None,
+            error: if ok {
+                String::new()
+            } else {
+                format!("unexpected report {report:?}")
+            },
+        }
+    }
+}
+
+fn case(first: usize, width: usize) -> CaseDef {
+    let range = format!("{first}-{}", first + width - 1);
+    CaseDef {
+        id: format!("check_ndjson/{range}@serial"),
+        operation: "check_ndjson".into(),
+        axes: [("declarations".into(), range)].into(),
+        work_units: 1,
+        unit: "calls".into(),
+        columns: vec!["leanker/serial".into(), "reader/serial".into()],
+        prepare: Box::new(move |column, seed| {
+            let reader = match column {
+                "leanker/serial" => false,
+                "reader/serial" => true,
+                _ => return Err(format!("unknown column {column}")),
+            };
+            let count = first + (seed % width as u64) as usize;
+            let mut input = IDENTITY.to_owned();
+            let mut names = Vec::with_capacity(count);
+            for i in 1..=count {
+                let name = format!("prop_{seed:016x}_{i}");
+                writeln!(input, r#"{{"in":{i},"str":{{"pre":0,"str":"{name}"}}}}"#).unwrap();
+                // Every theorem after the first must resolve its predecessor.
+                let value = 5 + i;
+                if i > 1 {
+                    let prev = i - 1;
+                    writeln!(
+                        input,
+                        r#"{{"ie":{value},"const":{{"name":{prev},"us":[]}}}}"#
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    input,
+                    r#"{{"thm":{{"levelParams":[],"name":{i},"type":4,"value":{value}}}}}"#
+                )
+                .unwrap();
+                names.push(name);
+            }
+            Ok(Box::new(Proofs {
+                reader,
+                input,
+                last: None,
+                options: CheckOptions {
+                    jobs: 1,
+                    allowed_axioms: Some(vec![]),
+                    required_constants: names,
+                },
+            }))
+        }),
+    }
+}
+
 fn main() {
-    let opts = CheckOptions {
-        jobs: 1,
-        ..CheckOptions::default()
-    };
-    let rep = check_ndjson(BENCH_EXPORT, &opts).expect("bench check");
-    println!("{{\"ok\":true,\"constants\":{}}}", rep.constants);
+    std::process::exit(benchkit_sdk::run_cli(
+        &[case(1, 8), case(257, 256)],
+        "rustc",
+        "release",
+    ));
 }

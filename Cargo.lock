@@ -5,6 +5,7 @@ version = 4
 [[package]]
 name = "dct8"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/dct8.git?rev=29641aa697be26f00414cb15a4bf965c45445134#29641aa697be26f00414cb15a4bf965c45445134"
 dependencies = [
  "libc",
 ]
@@ -18,6 +19,7 @@ checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 [[package]]
 name = "flexser"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/flexser.git?rev=826b4fe5abea21cffd1140be7c815203942ac79e#826b4fe5abea21cffd1140be7c815203942ac79e"
 dependencies = [
  "fearless_simd",
 ]
@@ -36,7 +38,17 @@ dependencies = [
 name = "leanker-bench"
 version = "0.1.0"
 dependencies = [
- "leanker",
+ "dct8",
+ "flexser",
+ "leanker-bench-runtime",
+ "stria",
+]
+
+[[package]]
+name = "leanker-bench-runtime"
+version = "0.1.0"
+dependencies = [
+ "unipar",
 ]
 
 [[package]]
@@ -48,6 +60,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "stria"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/stria.git?rev=b9e0ece11c7332769991940f27673181ec41df45#b9e0ece11c7332769991940f27673181ec41df45"
 dependencies = [
  "fearless_simd",
 ]
@@ -55,3 +68,4 @@ dependencies = [
 [[package]]
 name = "unipar"
 version = "0.1.0"
+source = "git+https://github.com/Yikai-Liao/unipar.git?rev=04be13040731f596ecf18207cfabd4c72bd139d8#04be13040731f596ecf18207cfabd4c72bd139d8"

@@ -14,10 +14,10 @@ name = "leanker"
 path = "src/bin/leanker.rs"
 
 [dependencies]
-dct8 = { path = "../../../.worktrees/dct8-rust/rust/dct8" }
-stria = { path = "../../../.worktrees/stria-rust/rust/stria" }
-flexser = { path = "../../../.worktrees/flexser-rust/rust/flexser" }
-unipar = { path = "../../../unipar/rust/unipar" }
+dct8.workspace = true
+stria.workspace = true
+flexser.workspace = true
+unipar.workspace = true
 
 [lints]
 workspace = true

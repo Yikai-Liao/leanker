@@ -9,4 +9,4 @@ window_ms = 150
 sample_ms = 10
 
 [[include]]
-operation = "checksum"
+operation = "check_ndjson"

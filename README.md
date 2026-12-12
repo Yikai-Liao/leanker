@@ -1,8 +1,8 @@
 <h1 align="center">leanker</h1>
 
 <p align="center">
-  <strong>High-throughput multi-language infrastructure engine.</strong><br>
-  Shared semantic contracts, differential oracle verification, and mechanical boundaries.
+  <strong>A Lean 4 proof checker written in Rust</strong><br>
+  Check exported declarations from the command line or a Rust program.
 </p>
 
 <p align="center">
@@ -10,31 +10,17 @@
   <a href="https://github.com/Yikai-Liao/leanker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause"></a>
 </p>
 
-## Why leanker
+## Try it
 
-Describe the fundamental cost or memory trade-off leanker resolves and how one shared engine design serves every operation and language port.
+```sh
+cargo run --locked -p leanker --bin leanker -- check --jobs 1 --allow-axioms '' --require PropId proofs/prop_id.leanker
+```
 
-## Quick start
+The [getting started guide](docs/guide/getting-started.md) explains this check, calling the CLI from Python and working with packed exports. The executable checks exported terms. To elaborate Lean source, use the matching Lean toolchain.
 
-See [`docs/guide/getting-started.md`](docs/guide/getting-started.md) for installation and examples.
+## Status
 
-## Performance
-
-Continuous measurements run on pull requests and `main` via [Foundry](https://github.com/Yikai-Liao/foundry); see [`docs/development/benchmarking.md`](docs/development/benchmarking.md) for local paired A/B screens and peer comparisons.
-
-[![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/leanker/benchmark-data/preview.svg)](docs/development/benchmarking.md)
-
-## When to use something else
-
-Document explicit non-goals and inputs where a simpler or standard-library alternative is preferable.
-
-## Status by language
-
-Each language implementation lives in its own top-level directory and is versioned independently ([`RELEASING.md`](RELEASING.md)).
-
-| Capability | C++20 | Rust | Python |
-|---|---|---|---|
-| Core baseline & differential oracle | Planned | Planned | Planned |
+The repository contains a Rust library and the `leanker` executable. The [Python authoring front end](docs/design/lk-proposal.md) and [independent claim audit](docs/design/checked-claims.md) are proposals. See [the roadmap](ROADMAP.md) for the proposed first Python release.
 
 ## Learn more
 

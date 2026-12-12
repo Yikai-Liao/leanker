@@ -112,11 +112,11 @@ fn case(first: usize, width: usize) -> CaseDef {
 }
 
 fn cone_case(first: usize, width: usize) -> CaseDef {
-    let range = format!("{first}-{}", first + width - 1);
+    let axis = format!("cone-{first}-{}", first + width - 1);
     CaseDef {
-        id: format!("check_ndjson_cone/{range}@serial"),
-        operation: "check_ndjson_cone".into(),
-        axes: [("declarations".into(), range)].into(),
+        id: format!("check_ndjson/{axis}@serial"),
+        operation: "check_ndjson".into(),
+        axes: [("declarations".into(), axis)].into(),
         work_units: 1,
         unit: "calls".into(),
         columns: vec!["leanker/serial".into(), "reader/serial".into()],

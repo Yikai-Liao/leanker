@@ -2289,8 +2289,25 @@ pub(crate) enum DNode {
 
 pub(crate) const APP_MEMO_CAP: usize = 4_096;
 pub(crate) const APP_MEMO_MASK: usize = APP_MEMO_CAP - 1;
+pub(crate) const MONO_CONST_CAP: usize = 2_048;
+pub(crate) const MONO_CONST_MASK: usize = MONO_CONST_CAP - 1;
 const SEEN_PI_WORDS: usize = 512;
 const SEEN_PI_MASK: usize = SEEN_PI_WORDS - 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MonoConstSlot {
+    pub(crate) cname: u32,
+    pub(crate) head_val: u32,
+    pub(crate) ty_val: u32,
+}
+
+impl MonoConstSlot {
+    pub(crate) const EMPTY: Self = Self {
+        cname: u32::MAX,
+        head_val: NONE,
+        ty_val: NONE,
+    };
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct OpenAppSlot {
@@ -2325,6 +2342,7 @@ pub(crate) struct SavedTcState {
     pub(crate) ec2: [EpochCache<[u32; 2], u32>; 4],
     pub(crate) ec_open: [EpochCache<u64, u32>; 2],
     pub(crate) app_memo: Vec<OpenAppSlot>,
+    pub(crate) mono_consts: Vec<MonoConstSlot>,
     pub(crate) seen_pi: [u64; SEEN_PI_WORDS],
     pub(crate) prunes: EpochCache<(VEnvId, u64), VEnvId>,
     pub(crate) checked_lam: EpochCache<[u32; 4], bool>,
@@ -2361,8 +2379,9 @@ impl SavedTcState {
             verdicts: [WordMap::with_capacity(512), WordMap::with_capacity(512)],
             rec_rules: FlatMap::with_capacity(128),
             ec2: [4_096, 2_048, 4_096, 2_048].map(EpochCache::with_capacity),
-            ec_open: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
+            ec_open: core::array::from_fn(|_| EpochCache::with_capacity(512)),
             app_memo: vec![OpenAppSlot::EMPTY; APP_MEMO_CAP],
+            mono_consts: vec![MonoConstSlot::EMPTY; MONO_CONST_CAP],
             seen_pi: [0u64; SEEN_PI_WORDS],
             prunes: EpochCache::with_capacity(1_024),
             checked_lam: EpochCache::with_capacity(2_048),
@@ -2441,9 +2460,7 @@ impl SavedTcState {
         self.verdicts[1].clear_shrinking(16_384);
         self.ec2[1].clear_shrinking(2_048);
         self.ec2[2].clear_shrinking(4_096);
-        self.ec_open
-            .iter_mut()
-            .for_each(|c| c.clear_shrinking(4_096));
+        self.ec_open.iter_mut().for_each(|c| c.clear_shrinking(512));
         self.app_memo.fill(OpenAppSlot::EMPTY);
         self.prunes.clear_shrinking(1_024);
         self.checked_lam.clear_shrinking(2_048);
@@ -2475,6 +2492,7 @@ impl SavedTcState {
         self.rec_rules.clear();
         self.ec2[0].clear_shrinking(4_096);
         self.ec2[3].clear_shrinking(2_048);
+        self.mono_consts.fill(MonoConstSlot::EMPTY);
         self.seen_pi.fill(0);
         self.seed();
     }
@@ -2558,6 +2576,7 @@ impl SavedTcState {
                 .map(EpochCache::allocated_bytes)
                 .sum::<usize>()
             + self.app_memo.capacity() * core::mem::size_of::<OpenAppSlot>()
+            + self.mono_consts.capacity() * core::mem::size_of::<MonoConstSlot>()
             + core::mem::size_of::<[u64; SEEN_PI_WORDS]>()
             + self.prunes.allocated_bytes()
             + self.checked_lam.allocated_bytes()
@@ -2900,8 +2919,78 @@ impl SavedTcState {
         self.mk_neu_core(head, ob, 0, 0, args)
     }
 
-    #[inline]
+    #[inline(always)]
+    pub(crate) fn try_mono_const_ty(&self, cname: NameId) -> Option<ValId> {
+        let slot = self.mono_consts[(cname as usize) & MONO_CONST_MASK];
+        (slot.cname == cname && slot.ty_val != NONE).then_some(slot.ty_val)
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_mono_const_pair(&mut self, cname: NameId, hd: u32, ty: u32) {
+        let slot = &mut self.mono_consts[(cname as usize) & MONO_CONST_MASK];
+        if slot.cname == cname {
+            if hd != NONE {
+                slot.head_val = hd;
+            }
+            if ty != NONE {
+                slot.ty_val = ty;
+            }
+        } else {
+            *slot = MonoConstSlot {
+                cname,
+                head_val: hd,
+                ty_val: ty,
+            };
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mono_const_head(&mut self, cname: NameId) -> ValId {
+        let idx = (cname as usize) & MONO_CONST_MASK;
+        let slot = self.mono_consts[idx];
+        if slot.cname == cname && slot.head_val != NONE {
+            return slot.head_val;
+        }
+        self.mono_const_head_miss(cname, idx)
+    }
+
+    #[inline(never)]
+    fn mono_const_head_miss(&mut self, cname: NameId, idx: usize) -> ValId {
+        let key = pack_u64(cname, EMPTY_LSLICE);
+        let h = mix64(key);
+        if let Some(&w) = self.wm64[0].get_with_hash(h, key) {
+            let (hd, ty) = ((w >> 32) as u32, w as u32);
+            if hd != NONE {
+                self.mono_consts[idx] = MonoConstSlot {
+                    cname,
+                    head_val: hd,
+                    ty_val: ty,
+                };
+                return hd;
+            }
+        }
+        let v = self.mk_neu(Head::Const(cname, EMPTY_LSLICE), &[]);
+        let e = self.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
+        let ty = *e as u32;
+        *e = pack_u64(v, ty);
+        self.mono_consts[idx] = MonoConstSlot {
+            cname,
+            head_val: v,
+            ty_val: ty,
+        };
+        v
+    }
+
+    #[inline(always)]
     pub(crate) fn mk_const_head(&mut self, cname: NameId, ls: LSliceId) -> ValId {
+        if ls == EMPTY_LSLICE {
+            return self.mono_const_head(cname);
+        }
+        self.poly_const_head(cname, ls)
+    }
+
+    #[inline(never)]
+    fn poly_const_head(&mut self, cname: NameId, ls: LSliceId) -> ValId {
         let key = pack_u64(cname, ls);
         let h = mix64(key);
         if let Some(&w) = self.wm64[0].get_with_hash(h, key)

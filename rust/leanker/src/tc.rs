@@ -470,8 +470,12 @@ impl<'env> TypeChecker<'env> {
                 None => self.fail_val("loose bound variable in eval"),
             };
         }
-        if (ent.w0 & 0x2F) == (TAG_SORT as u32) && ent.w1 <= 1 {
+        let tag = (ent.w0 & 0xF) as u8;
+        if tag == TAG_SORT && (ent.w0 & 0x20) == 0 && ent.w1 <= 1 {
             return if ent.w1 == 0 { DUMMY_VAL } else { SORT1_VAL };
+        }
+        if tag == TAG_CONST && ent.w3 == 0 {
+            return self.s.mono_const_head(ent.w1);
         }
         self.eval_cached(env, sub, e, ent)
     }
@@ -497,7 +501,8 @@ impl<'env> TypeChecker<'env> {
             }
             return self.eval_miss(EMPTY_VENV, sub, e, hc, u64::MAX);
         }
-        if ent.w3 != 0 && (w0 & 0xF) as u8 == TAG_APP && self.local_consts.is_none() {
+        let tag = (w0 & 0xF) as u8;
+        if ent.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
             let idx = (ent.w3 as usize) & crate::env::APP_MEMO_MASK;
             let slot = self.s.app_memo[idx];
             if slot.expr_id == e
@@ -508,7 +513,10 @@ impl<'env> TypeChecker<'env> {
                 self.s.app_memo[idx].val_env = env;
                 return slot.val;
             }
-            return self.eval_open_app_miss(env, sub, e, ent, idx);
+            if tag == TAG_APP {
+                return self.eval_open_app_miss(env, sub, e, ent, idx);
+            }
+            return self.eval_open_binder_miss(env, sub, e, ent, idx);
         }
         let ko = pack_open(e, sub, env);
         let ho = if ko != u64::MAX { mix64(ko) } else { 0 };
@@ -539,26 +547,81 @@ impl<'env> TypeChecker<'env> {
             let a0 = vtry!(self.eval_raw(env, sub, ent.w2));
             vtry!(self.eval_app_head_raw(env, sub, ent.w1, fe, &[a0]))
         } else {
-            let mut raw16 = [0u32; 16];
-            let (cur, n, more) = self
-                .exprs
-                .collect_app_slice(self.base_entries, e, &mut raw16);
-            if !more {
-                let mut vs = [0u32; 16];
-                for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
-                    *dst = vtry!(self.eval_raw(env, sub, a));
-                }
-                let ce = self.entry(cur);
-                vtry!(self.eval_app_head_raw(env, sub, cur, ce, &vs[..n]))
+            let ffe = self.entry(fe.w1);
+            if (ffe.w0 & 0xF) as u8 != TAG_APP {
+                let a0 = vtry!(self.eval_raw(env, sub, fe.w2));
+                let a1 = vtry!(self.eval_raw(env, sub, ent.w2));
+                vtry!(self.eval_app_head_raw(env, sub, fe.w1, ffe, &[a0, a1]))
             } else {
-                let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
-                let mut vs = Vec::with_capacity(rev.len());
-                for &a in rev.iter().rev() {
-                    vs.push(vtry!(self.eval_raw(env, sub, a)));
+                let mut raw16 = [0u32; 16];
+                let (cur, n, more) = self
+                    .exprs
+                    .collect_app_slice(self.base_entries, e, &mut raw16);
+                if !more {
+                    let mut vs = [0u32; 16];
+                    for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
+                        *dst = vtry!(self.eval_raw(env, sub, a));
+                    }
+                    let ce = self.entry(cur);
+                    vtry!(self.eval_app_head_raw(env, sub, cur, ce, &vs[..n]))
+                } else {
+                    let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
+                    let mut vs = Vec::with_capacity(rev.len());
+                    for &a in rev.iter().rev() {
+                        vs.push(vtry!(self.eval_raw(env, sub, a)));
+                    }
+                    let ce = self.entry(cw);
+                    vtry!(self.eval_app_head_raw(env, sub, cw, ce, &vs))
                 }
-                let ce = self.entry(cw);
-                vtry!(self.eval_app_head_raw(env, sub, cw, ce, &vs))
             }
+        };
+        let slot = &mut self.s.app_memo[idx];
+        if slot.expr_id == e && slot.sub == sub {
+            slot.val_env = env;
+            slot.val = v;
+        } else {
+            *slot = crate::env::OpenAppSlot {
+                expr_id: e,
+                sub,
+                val_env: env,
+                val: v,
+                ty_env: 0,
+                ty_enc: NONE,
+            };
+        }
+        v
+    }
+
+    #[inline(never)]
+    fn eval_open_binder_miss(
+        &mut self,
+        env: VEnvId,
+        sub: SubId,
+        e: ExprId,
+        ent: ExprEntry,
+        idx: usize,
+    ) -> ValId {
+        match self.step_entry() {
+            0 => {}
+            1 => return self.hop_val(|tc| tc.eval_open_binder_miss(env, sub, e, ent, idx)),
+            _ => return NONE,
+        }
+        let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
+            return self.fail_val("loose bvar in closure");
+        };
+        let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0 || e >= self.durable_lim;
+        let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
+        let v = if (ent.w0 & 0xF) as u8 == TAG_LAM {
+            self.s.hc_intern(
+                ValRaw::binder(VT_LAM, ent.w1, clo),
+                (env1 & OPEN_BIT) != 0 || has_fv,
+            )
+        } else {
+            let dom = vtry!(self.eval_raw(env1, sub, ent.w1));
+            self.s.hc_intern(
+                ValRaw::binder(VT_PI, dom, clo),
+                ((dom | env1) & OPEN_BIT) != 0 || has_fv,
+            )
         };
         let slot = &mut self.s.app_memo[idx];
         if slot.expr_id == e && slot.sub == sub {
@@ -2110,7 +2173,7 @@ impl<'env> TypeChecker<'env> {
                 }
                 return self.eval_miss(EMPTY_VENV, eff_sub, dom_e, hc, u64::MAX);
             }
-        } else if ent.w3 != 0 && (ent.w0 & 0xF) as u8 == TAG_APP && self.local_consts.is_none() {
+        } else if ent.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
             let idx = (ent.w3 as usize) & crate::env::APP_MEMO_MASK;
             let slot = self.s.app_memo[idx];
             if slot.expr_id == dom_e
@@ -2126,7 +2189,10 @@ impl<'env> TypeChecker<'env> {
                     self.s.app_memo[idx].val_env = env;
                     return slot.val;
                 }
-                return self.eval_open_app_miss(env, eff_sub, dom_e, ent, idx);
+                if tag == TAG_APP {
+                    return self.eval_open_app_miss(env, eff_sub, dom_e, ent, idx);
+                }
+                return self.eval_open_binder_miss(env, eff_sub, dom_e, ent, idx);
             }
         } else {
             let ko = pack_open(dom_e, eff_sub, env);
@@ -2169,13 +2235,23 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn infer_const(&mut self, cname: NameId, ls: LSliceId) -> R<ValId> {
+        if ls == EMPTY_LSLICE
+            && self.local_consts.is_none()
+            && let Some(ty) = self.s.try_mono_const_ty(cname)
+        {
+            return Ok(ty);
+        }
         let key = pack_u64(cname, ls);
         let h = mix64(key);
         if self.local_consts.is_none()
             && let Some(&w) = self.s.wm64[0].get_with_hash(h, key)
             && (w as u32) != NONE
         {
-            return Ok(w as u32);
+            let ty = w as u32;
+            if ls == EMPTY_LSLICE {
+                self.s.put_mono_const_pair(cname, (w >> 32) as u32, ty);
+            }
+            return Ok(ty);
         }
         let Some(info) = self.lookup_const(cname) else {
             return self.fail(format!(
@@ -2195,7 +2271,11 @@ impl<'env> TypeChecker<'env> {
         let v = self.eval(EMPTY_VENV, sub, info.ty)?;
         if self.local_consts.is_none() && (v & OPEN_BIT) == 0 {
             let e = self.s.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
-            *e = pack_u64((*e >> 32) as u32, v);
+            let hd = (*e >> 32) as u32;
+            *e = pack_u64(hd, v);
+            if ls == EMPTY_LSLICE {
+                self.s.put_mono_const_pair(cname, hd, v);
+            }
         }
         Ok(v)
     }
@@ -2524,7 +2604,8 @@ impl<'env> TypeChecker<'env> {
     fn infer_raw(&mut self, env: VEnvId, sub: SubId, e: ExprId, mode: Mode) -> ValId {
         self.counters.infer_calls += 1;
         let ent = self.entry(e);
-        if (ent.w0 & 0xF) as u8 == TAG_BVAR {
+        let tag = (ent.w0 & 0xF) as u8;
+        if tag == TAG_BVAR {
             let Some(v) = self.s.bank.venv_get(env, ent.w1) else {
                 return self.fail_val("loose bvar in infer_type");
             };
@@ -2532,6 +2613,17 @@ impl<'env> TypeChecker<'env> {
                 Some(ty) => ty,
                 None => self.type_of_val(v).unwrap_or(NONE),
             };
+        }
+        if tag == TAG_SORT && (ent.w0 & 0x20) == 0 && ent.w1 == 0 {
+            return SORT1_VAL;
+        }
+        let is_mono_c = tag == TAG_CONST && ent.w3 == 0;
+        if is_mono_c
+            && self.local_consts.is_none()
+            && let Some(ty) = self.s.try_mono_const_ty(ent.w1)
+        {
+            self.counters.infer_cache_hits += 1;
+            return ty;
         }
         self.infer_cached(env, sub, e, ent, mode)
     }
@@ -2566,7 +2658,8 @@ impl<'env> TypeChecker<'env> {
             }
             return self.infer_slow(EMPTY_VENV, sub, e, mode, hc, true);
         }
-        if ent.w3 != 0 && (w0 & 0xF) as u8 == TAG_APP && self.local_consts.is_none() {
+        let tag = (w0 & 0xF) as u8;
+        if ent.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
             let idx = (ent.w3 as usize) & crate::env::APP_MEMO_MASK;
             let slot = self.s.app_memo[idx];
             if slot.expr_id == e
@@ -2579,7 +2672,10 @@ impl<'env> TypeChecker<'env> {
                 self.counters.infer_cache_hits += 1;
                 return slot.ty_enc & !CHECKED_BIT;
             }
-            return self.infer_open_app_miss(env, sub, e, mode, idx);
+            if tag == TAG_APP {
+                return self.infer_open_app_miss(env, sub, e, mode, idx);
+            }
+            return self.infer_open_binder_miss(env, sub, e, mode, idx);
         }
         let ko = pack_open(e, sub, env);
         let ho = if ko != u64::MAX { mix64(ko) } else { 0 };
@@ -2591,6 +2687,39 @@ impl<'env> TypeChecker<'env> {
             return cached & !CHECKED_BIT;
         }
         self.infer_slow(env, sub, e, mode, ho, false)
+    }
+
+    #[inline(never)]
+    fn infer_open_binder_miss(
+        &mut self,
+        env: VEnvId,
+        sub: SubId,
+        e: ExprId,
+        mode: Mode,
+        idx: usize,
+    ) -> ValId {
+        let ty = vtry!(self.infer_slow(env, sub, e, mode, u64::MAX, false));
+        let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
+        let slot = &mut self.s.app_memo[idx];
+        if slot.expr_id == e && slot.sub == sub {
+            let prev_chk = if slot.ty_enc != NONE && slot.ty_env == env {
+                slot.ty_enc & CHECKED_BIT
+            } else {
+                0
+            };
+            slot.ty_env = env;
+            slot.ty_enc = enc | prev_chk;
+        } else {
+            *slot = crate::env::OpenAppSlot {
+                expr_id: e,
+                sub,
+                val_env: 0,
+                val: NONE,
+                ty_env: env,
+                ty_enc: enc,
+            };
+        }
+        ty
     }
 
     #[inline(never)]
@@ -2670,6 +2799,7 @@ impl<'env> TypeChecker<'env> {
             raw_env
         };
         if !closed
+            && h_in != u64::MAX
             && let Some(hit) =
                 self.s
                     .probe_open_infer((e, sub, raw_env, env), h_in, mode == Mode::Only)
@@ -2825,12 +2955,14 @@ impl<'env> TypeChecker<'env> {
             _ => unreachable!(),
         };
         let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
-        self.s.store_infer(
-            (e, sub, raw_env, env),
-            h_in,
-            (closed, self.local_consts.is_none()),
-            enc,
-        );
+        if closed || h_in != u64::MAX {
+            self.s.store_infer(
+                (e, sub, raw_env, env),
+                h_in,
+                (closed, self.local_consts.is_none()),
+                enc,
+            );
+        }
         ty
     }
 

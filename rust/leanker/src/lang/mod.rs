@@ -4,6 +4,7 @@
 //! AST representation, and CIC kernel lowering pipeline.
 
 pub mod lexer;
+pub mod parser;
 
 use std::fmt;
 

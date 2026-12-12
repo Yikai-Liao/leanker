@@ -30,9 +30,18 @@ Expected output is `True 1 []`. A failed check exits with code 1. With `check=Tr
 
 `--require` checks for a safe non-axiom declaration by name. A different valid theorem can carry the same name. The proposed [claim audit](../design/checked-claims.md) describes the stronger check a consumer needs to rely on a specific proposition.
 
+## Use the Rust library
+
+The [Rust example](../../rust/leanker/examples/check.rs) checks the same standalone export with an explicit `CheckOptions` policy. Run it from the repository root.
+
+```sh
+cargo run --locked -p leanker --example check
+```
+
+Use [`check_path_auto`](../../rust/leanker/src/lib.rs) for modules with imports and supply the appropriate Lean library roots.
+
 ## Other entry points
 
-* In Rust, call [`check_bytes_auto` or `check_path_auto`](../../rust/leanker/src/lib.rs) with `CheckOptions`. Use the path interface for modules with imports and supply the appropriate Lean library roots.
 * `leanker pack input.ndjson output.leanker` checks and packs an export. Check the packed result with the same policy as the original.
 * `leanker serve --jobs 1 [base.ndjson|base.leanker]` accepts one NDJSON record per line, isolated `CHECK path` requests and `QUIT`. See [recovery after a rejected record](../../conformance/semantics.md#incremental-proof-imports).
 

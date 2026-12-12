@@ -2,7 +2,7 @@
 //! Integration conformance test target.
 
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 
 use leanker::{
     CheckOptions, check_bytes_auto, check_leanker_frame, check_ndjson, pack_ndjson_to_leanker,
@@ -45,11 +45,9 @@ fn pack_and_verify_roundtrip_and_policy_gates() {
 }
 
 #[test]
-fn arena_smoke_if_present() {
-    let arena = Path::new("/tmp/lean-arena-tests");
-    if !arena.exists() {
-        return;
-    }
+#[ignore = "requires LEANKER_ARENA_DIR with the external Lean test corpus"]
+fn arena_smoke() {
+    let arena = PathBuf::from(std::env::var_os("LEANKER_ARENA_DIR").expect("LEANKER_ARENA_DIR"));
     let opts = CheckOptions::default();
     let good = fs::read(arena.join("good/tutorial/131_quotIndReduction.ndjson")).unwrap();
     assert!(check_ndjson(&good, &opts).is_ok());

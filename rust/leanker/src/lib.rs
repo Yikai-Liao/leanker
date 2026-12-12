@@ -6,6 +6,7 @@
 //! `flexser` (zero-staging SIMD NDJSON + 8B-aligned columnar `.leanker` frames),
 //! and `unipar` (work-stealing parallel runtime).
 
+mod audit;
 pub mod env;
 pub mod expr;
 pub mod import;
@@ -16,6 +17,7 @@ pub mod nat;
 pub mod olean;
 pub mod tc;
 
+pub use audit::ClaimSet;
 pub use env::{
     ConstantInfo, DeclKind, Environment, KernelError, NameArena, NameData, QuotKind, RecRule,
     Reducibility, Safety,

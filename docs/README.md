@@ -20,7 +20,7 @@ Every fact has one owner. Other pages link to it rather than restating numbers o
 | Public behavioral, safety, and space guarantees | [`conformance/semantics.md`](../conformance/semantics.md) | The public contract changes |
 | Module boundaries, representations, and invariants | [`docs/design/engine.md`](design/engine.md) | An internal boundary or invariant moves |
 | Proposed Python syntax and compilation pipeline | [Language design](design/lk-proposal.md) | The authoring or compilation model changes |
-| Proposed statement checking, artifact binding and cache invalidation | [Checked claims](design/checked-claims.md) | The verification boundary changes |
+| Proposed artifact binding and cache invalidation | [Checked claims](design/checked-claims.md) | The verification boundary changes |
 | Measurement commands, physical units, and gates | [`docs/development/benchmarking.md`](development/benchmarking.md) | A benchmark case, anchor, or metric changes |
 | Mechanical AST & SLOC budgets | [`policy.toml`](../policy.toml) | A boundary or SLOC rule changes |
 | Unfinished work and acceptance criteria | [`ROADMAP.md`](../ROADMAP.md) | Work starts, lands, or is closed |

@@ -87,6 +87,9 @@ pub struct RawRec {
 
 /// Returns `true` if `names` contains any duplicate [`NameId`].
 pub fn has_dup_names(names: &[NameId]) -> bool {
+    if names.len() < 2 {
+        return false;
+    }
     let mut seen = FlatSet::with_capacity(names.len());
     for &n in names {
         if !seen.insert(n) {

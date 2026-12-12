@@ -26,7 +26,6 @@ struct NameEntry {
 }
 
 /// Hash-consed hierarchical `Name` table (`0` is always `Anon`).
-#[derive(Default)]
 pub struct NameArena {
     entries: TypedBank<NameEntry>,
     intern: InternTable,
@@ -53,6 +52,12 @@ impl Clone for NameArena {
             }
         }
         out
+    }
+}
+
+impl Default for NameArena {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -151,6 +156,18 @@ impl NameArena {
         cur
     }
 
+    /// Policy names consist of nonempty string components. A number or a
+    /// single component containing a dot cannot alias one of these paths.
+    pub(crate) fn lookup_dotted(&self, path: &str) -> Option<NameId> {
+        path.split('.').try_fold(Self::ANON, |pre, part| {
+            if part.is_empty() {
+                None
+            } else {
+                self.lookup_str(pre, part)
+            }
+        })
+    }
+
     /// Formats `id` into human-readable dotted notation.
     pub fn display(&self, id: NameId) -> String {
         match self.get(id) {
@@ -186,7 +203,7 @@ pub enum Reducibility {
 }
 
 /// Recursor computation rule for one constructor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecRule {
     /// Constructor constant name.
     pub ctor: NameId,
@@ -210,7 +227,7 @@ pub enum QuotKind {
 }
 
 /// Admitted declaration payload inside [`Environment`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclKind {
     /// Postulated axiom.
     Axiom,
@@ -475,7 +492,7 @@ pub struct WfCache {
     lp_dict: Vec<Vec<NameId>>,
     visited: Vec<u64>,
     touched: Vec<usize>,
-    post_order: Vec<ExprId>,
+    worklist: Vec<(ExprId, bool)>,
 }
 
 impl WfCache {
@@ -529,7 +546,7 @@ impl WfCache {
         for idx in self.touched.drain(..) {
             self.visited[idx] = 0;
         }
-        self.post_order.clear();
+        self.worklist.clear();
     }
 }
 
@@ -544,10 +561,33 @@ impl Environment {
     pub fn with_expr_capacity(expr_cap: usize) -> Self {
         let mut names = NameArena::new();
         let wk = WellKnownNames::new(&mut names);
+        Self::empty(
+            names,
+            LevelArena::new(),
+            ExprArena::with_node_capacity(expr_cap),
+            wk,
+        )
+    }
+
+    // Share only syntax interning. In particular, the candidate must not
+    // inherit a single constant, axiom, primitive flag or cached proof.
+    pub(crate) fn for_import(syntax: Option<&Self>, expr_cap: usize) -> Self {
+        match syntax {
+            Some(base) => Self::empty(
+                base.names.clone(),
+                base.levels.fork(),
+                base.exprs.fork(),
+                base.wk.clone(),
+            ),
+            None => Self::with_expr_capacity(expr_cap),
+        }
+    }
+
+    fn empty(names: NameArena, levels: LevelArena, exprs: ExprArena, wk: WellKnownNames) -> Self {
         Self {
             names,
-            levels: LevelArena::new(),
-            exprs: ExprArena::with_node_capacity(expr_cap),
+            levels,
+            exprs,
             wk,
             constants: FlatMap::with_capacity(1024),
             axioms_used: FlatSet::new(),
@@ -625,6 +665,14 @@ impl Environment {
     #[inline(always)]
     pub fn contains(&self, name: NameId) -> bool {
         self.constants.contains_key(&name)
+    }
+
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &ConstantInfo> {
+        self.constants.iter().map(|(_, info)| info)
+    }
+
+    pub(crate) fn axiom_ids(&self) -> impl Iterator<Item = NameId> + '_ {
+        self.axioms_used.iter().copied()
     }
 
     /// Sorted list of axiom names present in the environment.
@@ -806,7 +854,8 @@ impl Environment {
         cache.clear_visited();
         let can_promote = caller_safety == Safety::Safe && allowed_self.is_empty();
         let lp_bit = cache.intern_lparams(level_params);
-        let mut stack: Vec<(ExprId, bool)> = vec![(e, false)];
+        let stack = &mut cache.worklist;
+        stack.push((e, false));
         let res = (|| -> Result<(), KernelError> {
             while let Some((cur, post)) = stack.pop() {
                 if post {

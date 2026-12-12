@@ -629,11 +629,11 @@ impl ExprArena {
         }
     }
 
-    /// Enters an O(1) zero-copy transient overlay scope over the unsealed base arena,
-    /// returning `true` if `self` was unsealed on entry.
+    /// Protect every expression imported before this temporary check. A
+    /// previous batch may already be sealed with new permanent nodes above it.
     #[inline]
     pub(crate) fn begin_transient_scope(&mut self) -> bool {
-        if self.base.is_none() {
+        if self.base.is_none() || !self.nodes.is_empty() {
             self.seal_shared();
             true
         } else {
@@ -942,11 +942,7 @@ impl ExprArena {
                 return false;
             }
         }
-        if full_words < sl.len() && rem_bits > 0 && (sl[full_words] & ((1u64 << rem_bits) - 1)) != 0
-        {
-            return false;
-        }
-        true
+        full_words >= sl.len() || rem_bits == 0 || (sl[full_words] & ((1u64 << rem_bits) - 1)) == 0
     }
 
     #[inline]

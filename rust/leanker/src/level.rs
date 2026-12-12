@@ -154,6 +154,10 @@ impl LevelArena {
         self.nodes.is_empty()
     }
 
+    pub(crate) fn overlay_bytes(&self) -> usize {
+        self.nodes.capacity() * 24 + self.intern.allocated_bytes()
+    }
+
     /// Clears the overlay when a shared base exists.
     pub(crate) fn reset_overlay(&mut self) {
         if self.base.is_some() {
@@ -749,6 +753,11 @@ impl SubBank {
         let r = levels.subst(lvl, self.slice(ks_id), self.slice(vs_id));
         self.sub_lvl.insert_with_hash(h, key, r);
         r
+    }
+
+    #[inline(always)]
+    pub(crate) fn clear_const_ls(&mut self) {
+        self.const_ls.clear();
     }
 
     #[inline(always)]

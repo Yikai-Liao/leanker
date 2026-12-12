@@ -14,10 +14,10 @@ use crate::env::{
 };
 use crate::expr::{
     BinderInfo, CHECKED_BIT, Clo, DERIVE_UID_BIT, DUMMY_VAL, EMPTY_VENV, ExprArena, ExprEntry,
-    ExprId, FLAG_HAS_FVAR, FVAR_UID_BIT, FVarId, Head, IDX_MASK, NAT0_VAL, NONE, OPEN_BIT,
-    SORT1_VAL, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, VT_SORT, VT_STR, Val, ValId,
-    ValRaw, pack_open, pack_sym, pack_u64,
+    ExprId, FLAG_HAS_FVAR, FVAR_UID_BIT, FVarId, Head, NAT0_VAL, NONE, OPEN_BIT, SORT1_VAL,
+    TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT,
+    TAG_STR, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, VT_SORT, VT_STR, Val, ValId, ValRaw,
+    pack_open, pack_sym, pack_u64,
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, LevelArena, LevelId, NameId, SUB_ID, SubId};
 use crate::nat::{NatLit, NatOp};
@@ -67,6 +67,7 @@ pub struct TypeChecker<'env> {
     /// Worker-local level arena.
     pub levels: LevelArena,
     s: SavedTcState,
+    durable_lim: u32,
     order_ceiling: u32,
     /// Per-worker reduction and cache hit telemetry counters.
     pub counters: TcCounters,
@@ -104,6 +105,11 @@ impl<'env> TypeChecker<'env> {
     ) -> Self {
         saved.flush_fvars(env);
         let counters = saved.counters;
+        let durable_lim = if exprs.has_base() {
+            exprs.base_len()
+        } else {
+            u32::MAX
+        };
         let (base_entries, base_masks) = if env.exprs.base_len() == exprs.base_len() {
             env.exprs.base_slices()
         } else {
@@ -117,6 +123,7 @@ impl<'env> TypeChecker<'env> {
             exprs,
             levels,
             s: saved,
+            durable_lim,
             order_ceiling: u32::MAX,
             counters,
             binder_depth: 0,
@@ -477,7 +484,7 @@ impl<'env> TypeChecker<'env> {
         if (w0 & 0x20) == 0 {
             sub = SUB_ID;
         }
-        if (w0 & 0xFFFF_FF10) == 0 {
+        if (w0 & 0xFFFF_FF10) == 0 && e < self.durable_lim {
             let kc = pack_u64(e, sub);
             let hc = mix64(kc);
             if let Some(&v) = self.s.wm[1].get_with_hash(hc, kc) {
@@ -597,8 +604,9 @@ impl<'env> TypeChecker<'env> {
             _ => return NONE,
         }
         let ent = self.entry(e);
-        let (closed, tag) = ((ent.w0 & 0xFFFF_FF10) == 0, (ent.w0 & 0xF) as u8);
-        let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0;
+        let ovl = e >= self.durable_lim;
+        let (closed, tag) = ((ent.w0 & 0xFFFF_FF10) == 0 && !ovl, (ent.w0 & 0xF) as u8);
+        let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0 || ovl;
         let v = match tag {
             TAG_FVAR => return self.fvar_val(ent.w1).unwrap_or(NONE),
             TAG_SORT => {
@@ -614,7 +622,7 @@ impl<'env> TypeChecker<'env> {
             TAG_NAT => self.s.mk_nat(self.exprs.nat(ent.w1).clone()),
             TAG_STR => self
                 .s
-                .hc_intern(ValRaw([((ent.w1 as u64) << 32) | VT_STR, 0]), false),
+                .hc_intern(ValRaw([((ent.w1 as u64) << 32) | VT_STR, 0]), ovl),
             TAG_APP => {
                 let fe = self.entry(ent.w1);
                 if (fe.w0 & 0xF) as u8 != TAG_APP {
@@ -689,12 +697,12 @@ impl<'env> TypeChecker<'env> {
         match len {
             0 => EMPTY_VENV,
             1 => {
-                let a0 = self.s.bank.spines[st as usize];
+                let a0 = self.s.bank.spine_at(st as usize);
                 self.s.push_env(EMPTY_VENV, a0)
             }
             2 => {
-                let a0 = self.s.bank.spines[st as usize];
-                let a1 = self.s.bank.spines[st as usize + 1];
+                let a0 = self.s.bank.spine_at(st as usize);
+                let a1 = self.s.bank.spine_at(st as usize + 1);
                 let e0 = self.s.push_env(EMPTY_VENV, a0);
                 self.s.push_env(e0, a1)
             }
@@ -703,7 +711,7 @@ impl<'env> TypeChecker<'env> {
                 let mut rev = [DUMMY_VAL; 32];
                 let mut open = false;
                 for (k, dst) in rev[..n].iter_mut().enumerate() {
-                    let ak = self.s.bank.spines[st as usize + (n - 1 - k)];
+                    let ak = self.s.bank.spine_at(st as usize + (n - 1 - k));
                     *dst = ak;
                     if (ak & OPEN_BIT) != 0 {
                         open = true;
@@ -732,7 +740,7 @@ impl<'env> TypeChecker<'env> {
         if (ce.w0 & 0xF) as u8 != TAG_BVAR || ce.w1 >= len {
             return None;
         }
-        let mut v = self.s.bank.spines[(st + len - 1 - ce.w1) as usize];
+        let mut v = self.s.bank.spine_at((st + len - 1 - ce.w1) as usize);
         for &(ps, pidx) in stack[..depth].iter().rev() {
             v = self.mk_proj(ps, pidx, v);
         }
@@ -764,7 +772,7 @@ impl<'env> TypeChecker<'env> {
                     let pos = num_params.saturating_add(idx);
                     if pos < len {
                         self.counters.proj_steps += 1;
-                        return Some(self.s.bank.spines[(st + pos) as usize]);
+                        return Some(self.s.bank.spine_at((st + pos) as usize));
                     }
                 }
                 return None;
@@ -945,7 +953,7 @@ impl<'env> TypeChecker<'env> {
             Val::Neu(head, st, len) => {
                 let (mut vs, mut changed) = (Vec::with_capacity(len as usize), false);
                 for i in 0..len as usize {
-                    let old = self.s.bank.spines[st as usize + i];
+                    let old = self.s.bank.spine_at(st as usize + i);
                     let nv = self.zeta_val(sub, old, memo)?;
                     changed |= nv != old;
                     vs.push(nv);
@@ -988,7 +996,9 @@ impl<'env> TypeChecker<'env> {
                 if (d1, env1) == (d, c.env) {
                     t
                 } else {
-                    let open = ((d1 | env1) & OPEN_BIT) != 0 || self.exprs.has_fvar(c.body);
+                    let open = ((d1 | env1) & OPEN_BIT) != 0
+                        || self.exprs.has_fvar(c.body)
+                        || c.body >= self.durable_lim;
                     self.s
                         .hc_intern(ValRaw::binder(VT_PI, d1, Clo { env: env1, ..c }), open)
                 }
@@ -998,7 +1008,10 @@ impl<'env> TypeChecker<'env> {
                 if env1 == c.env {
                     t
                 } else {
-                    let open = (env1 & OPEN_BIT) != 0 || self.exprs.has_fvar(c.body);
+                    let open = (env1 & OPEN_BIT) != 0
+                        || self.exprs.has_fvar(c.body)
+                        || de >= self.durable_lim
+                        || c.body >= self.durable_lim;
                     self.s
                         .hc_intern(ValRaw::binder(VT_LAM, de, Clo { env: env1, ..c }), open)
                 }
@@ -1016,11 +1029,11 @@ impl<'env> TypeChecker<'env> {
         if let Some(&r) = memo[1].get(env as u64) {
             return Ok(r);
         }
-        let VEnvNode(a, b, _, meta) = self.s.bank.venvs[(env & IDX_MASK) as usize];
+        let VEnvNode(a, b, _, meta) = self.s.bank.venv_node(env);
         let r = if (meta & VENV_FRAME) != 0 {
             let (mut vals, mut changed, mut open) = (Vec::with_capacity(b as usize), false, false);
             for i in 0..b as usize {
-                let old = self.s.bank.frames_buf[a as usize + i];
+                let old = self.s.bank.frame_at(env, a + i as u32);
                 let nv = self.zeta_val(sub, old, memo)?;
                 changed |= nv != old;
                 open |= (nv & OPEN_BIT) != 0;
@@ -1085,7 +1098,7 @@ impl<'env> TypeChecker<'env> {
             }
         };
         if !self.deriving || (v & OPEN_BIT) == 0 {
-            self.s.bank.memo_mut(v).whnf_core = r;
+            self.s.bank.set_whnf_core(v, r);
         }
         Ok(r)
     }
@@ -1135,14 +1148,14 @@ impl<'env> TypeChecker<'env> {
                 0 => mono_oid = Some(oid as usize),
                 2 => {
                     let ans = self.s.mk_nat_u64(g & 0x00FF_FFFF_FFFF_FFFF);
-                    self.s.bank.memo_mut(v).whnf = ans;
+                    self.s.bank.set_whnf(v, ans);
                     return Ok(ans);
                 }
                 3 => {
                     let rc = (g & 0xFFFF_FFFF) as u32;
                     if self.lookup_const(rc).is_some() {
                         let ans = self.s.mk_const_head(rc, EMPTY_LSLICE);
-                        self.s.bank.memo_mut(v).whnf = ans;
+                        self.s.bank.set_whnf(v, ans);
                         return Ok(ans);
                     }
                 }
@@ -1181,7 +1194,7 @@ impl<'env> TypeChecker<'env> {
         };
         for &p in path[..plen].iter().chain(&extra) {
             if !self.deriving || (p & OPEN_BIT) == 0 {
-                self.s.bank.memo_mut(p).whnf = ans;
+                self.s.bank.set_whnf(p, ans);
             }
         }
         if let Some(oid) = mono_oid
@@ -1258,12 +1271,18 @@ impl<'env> TypeChecker<'env> {
         } = info.kind
         else {
             if !self.deriving && self.local_consts.is_none() {
-                self.s.bank.memo_mut(v).unfold = NONE - 1;
+                self.s.bank.set_unfold(v, NONE - 1);
             }
             return Ok(None);
         };
         if self.s.subs.slice(ls).len() != info.level_params.len() {
             return Ok(None);
+        }
+        if self.local_consts.is_some() {
+            let sub = self.s.subs.mk_sub(&self.levels, &info.level_params, ls);
+            let fv = self.eval(EMPTY_VENV, sub, body)?;
+            self.counters.delta_steps += 1;
+            return self.apply_spine(fv, st, len).map(Some);
         }
         let (is_deriving, dkey) = (self.deriving, pack_u64(cname, ls));
         let dh = mix64(dkey);
@@ -1279,7 +1298,13 @@ impl<'env> TypeChecker<'env> {
             None => {
                 let sub = self.s.subs.mk_sub(&self.levels, &info.level_params, ls);
                 let fv = self.eval(EMPTY_VENV, sub, body)?;
-                self.s.wm64[1].insert_with_hash(dh, dkey, pack_u64(fv, 1));
+                if (fv & OPEN_BIT) == 0 {
+                    let keys = &mut self.s.wm64_1_keys;
+                    *self.s.wm64[1].get_or_insert_with_hash(dh, dkey, || {
+                        keys.push(dkey);
+                        0
+                    }) = pack_u64(fv, 1);
+                }
                 (fv, 1)
             }
         };
@@ -1306,7 +1331,7 @@ impl<'env> TypeChecker<'env> {
         self.counters.delta_steps += 1;
         let unfolded = self.apply_spine(def_val, st, len)?;
         if !self.deriving || (v & OPEN_BIT) == 0 {
-            self.s.bank.memo_mut(v).unfold = unfolded;
+            self.s.bank.set_unfold(v, unfolded);
         }
         Ok(Some(unfolded))
     }
@@ -1327,7 +1352,7 @@ impl<'env> TypeChecker<'env> {
         let pos = num_params.saturating_add(idx);
         Ok((pos < len).then(|| {
             self.counters.proj_steps += 1;
-            self.s.bank.spines[(st + pos) as usize]
+            self.s.bank.spine_at((st + pos) as usize)
         }))
     }
 
@@ -1512,7 +1537,7 @@ impl<'env> TypeChecker<'env> {
                 if (len as usize) <= mk_pos {
                     return Ok(None);
                 }
-                let mk_w = self.whnf_val(self.s.bank.spines[st as usize + mk_pos])?;
+                let mk_w = self.whnf_val(self.s.bank.spine_at(st as usize + mk_pos))?;
                 let Val::Neu(Head::Const(mc, _), mst, 3) = self.s.bank.decode(mk_w) else {
                     return Ok(None);
                 };
@@ -1521,8 +1546,8 @@ impl<'env> TypeChecker<'env> {
                 }
                 self.counters.iota_steps += 1;
                 let (fn_v, arg_v) = (
-                    self.s.bank.spines[st as usize + 3],
-                    self.s.bank.spines[mst as usize + 2],
+                    self.s.bank.spine_at(st as usize + 3),
+                    self.s.bank.spine_at(mst as usize + 2),
                 );
                 let r = self.apply(fn_v, &[arg_v])?;
                 let rem = mk_pos as u32 + 1;
@@ -1544,7 +1569,7 @@ impl<'env> TypeChecker<'env> {
                 {
                     return Ok(None);
                 }
-                let mut major = self.s.bank.spines[st as usize + major_idx];
+                let mut major = self.s.bank.spine_at(st as usize + major_idx);
                 let ind_opt = (all.len() == 1).then(|| all[0]);
                 if *k
                     && rules.len() == 1
@@ -1609,13 +1634,20 @@ impl<'env> TypeChecker<'env> {
                 }
                 self.counters.iota_steps += 1;
                 let rkey = (cname, ri as u32, ls);
-                let rhs_val = match self.s.rec_rules.get(&rkey) {
-                    Some(&rv) => rv,
-                    None => {
-                        let sub = self.s.subs.mk_sub(&self.levels, &info.level_params, ls);
-                        let rv = self.eval(EMPTY_VENV, sub, rules[ri].rhs)?;
-                        self.s.rec_rules.insert(rkey, rv);
-                        rv
+                let rhs_val = if self.local_consts.is_some() {
+                    let sub = self.s.subs.mk_sub(&self.levels, &info.level_params, ls);
+                    self.eval(EMPTY_VENV, sub, rules[ri].rhs)?
+                } else {
+                    match self.s.rec_rules.get(&rkey) {
+                        Some(&rv) => rv,
+                        None => {
+                            let sub = self.s.subs.mk_sub(&self.levels, &info.level_params, ls);
+                            let rv = self.eval(EMPTY_VENV, sub, rules[ri].rhs)?;
+                            if (rv & OPEN_BIT) == 0 {
+                                self.s.rec_rules.insert(rkey, rv);
+                            }
+                            rv
+                        }
                     }
                 };
                 let (pfx, extra) = (prefix as u32, len - (major_idx as u32 + 1));
@@ -1655,7 +1687,7 @@ impl<'env> TypeChecker<'env> {
             if cname != wk.nat_succ {
                 return Ok(None);
             }
-            let Some(x) = self.extract_nat_opt(self.s.bank.spines[st as usize], deep)? else {
+            let Some(x) = self.extract_nat_opt(self.s.bank.spine_at(st as usize), deep)? else {
                 return Ok(None);
             };
             self.counters.nat_evals += 1;
@@ -1681,8 +1713,8 @@ impl<'env> TypeChecker<'env> {
                 .valid_nat_def(self.local_consts, self.order_ceiling, cs)
             && let Some(Ok(mask)) = self.extract_nat_opt(a1, deep)?
             && let [sa0, sa1] = [
-                self.s.bank.spines[sst as usize],
-                self.s.bank.spines[sst as usize + 1],
+                self.s.bank.spine_at(sst as usize),
+                self.s.bank.spine_at(sst as usize + 1),
             ]
             && let (Some(x), Some(Ok(sh))) = (
                 self.extract_nat_opt(sa0, deep)?,
@@ -1811,7 +1843,7 @@ impl<'env> TypeChecker<'env> {
                         if all.len() != 1 || (len as usize) <= midx {
                             break;
                         }
-                        let mw = self.whnf_val(self.s.bank.spines[st as usize + midx])?;
+                        let mw = self.whnf_val(self.s.bank.spine_at(st as usize + midx))?;
                         if let Val::Neu(Head::Local(li), _, 0) = self.s.bank.decode(mw)
                             && self.s.bank.locals[li as usize].2 == NONE
                         {
@@ -1924,6 +1956,7 @@ impl<'env> TypeChecker<'env> {
     fn check_telescope(&mut self, ty: ExprId) -> R<LevelId> {
         let ent = self.entry(ty);
         if (ent.w0 & 0xFFFF_FF10) != 0
+            || ty >= self.durable_lim
             || (ent.w0 & 0xF) as u8 != TAG_PI
             || self.s.wm[0]
                 .get_with_hash(mix64(pack_u64(ty, SUB_ID)), pack_u64(ty, SUB_ID))
@@ -1956,7 +1989,7 @@ impl<'env> TypeChecker<'env> {
             {
                 l = tc.levels.mk_imax(s1, l);
             }
-            if tc.local_consts.is_none() {
+            if tc.local_consts.is_none() && ty < tc.durable_lim {
                 let (kc, sv) = (pack_u64(ty, SUB_ID), tc.s.mk_sort(l) | CHECKED_BIT);
                 tc.s.wm[0].insert_with_hash(mix64(kc), kc, sv);
             }
@@ -2058,7 +2091,7 @@ impl<'env> TypeChecker<'env> {
             return self.s.mk_sort(l);
         }
         let eff_sub = if (ent.w0 & 0x20) == 0 { SUB_ID } else { sub };
-        if (ent.w0 & 0xFFFF_FF10) == 0 {
+        if (ent.w0 & 0xFFFF_FF10) == 0 && dom_e < self.durable_lim {
             let kc = pack_u64(dom_e, eff_sub);
             let hc = mix64(kc);
             let cached_ty = self.s.wm[0].get_with_hash(hc, kc).copied().unwrap_or(NONE);
@@ -2155,7 +2188,7 @@ impl<'env> TypeChecker<'env> {
             self.s.subs.mk_sub(&self.levels, &info.level_params, ls)
         };
         let v = self.eval(EMPTY_VENV, sub, info.ty)?;
-        if self.local_consts.is_none() {
+        if self.local_consts.is_none() && (v & OPEN_BIT) == 0 {
             let e = self.s.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
             *e = pack_u64((*e >> 32) as u32, v);
         }
@@ -2234,7 +2267,7 @@ impl<'env> TypeChecker<'env> {
                 };
                 let mut i = 0;
                 while i < len {
-                    let mut p = self.s.bank.spines[(st + i) as usize];
+                    let mut p = self.s.bank.spine_at((st + i) as usize);
                     let w = if (self.s.bank.raw(cur_t).0[0] & 7) == VT_PI {
                         cur_t
                     } else {
@@ -2257,7 +2290,7 @@ impl<'env> TypeChecker<'env> {
                         p = DUMMY_VAL;
                     } else {
                         let h = hash_u32x2(w, p);
-                        if let Some(v) = self.s.ec2[1].get_with_hash(h, [w, p]) {
+                        if let Some(v) = self.s.get_inst_pi(h, w, p) {
                             cur_t = v;
                             continue;
                         }
@@ -2284,7 +2317,7 @@ impl<'env> TypeChecker<'env> {
                             } else {
                                 self.s.push_env(capture, p)
                             };
-                            p = self.s.bank.spines[(st + i) as usize];
+                            p = self.s.bank.spine_at((st + i) as usize);
                             i += 1;
                             let next_body = pi_ent.w2;
                             let more_pi =
@@ -2307,10 +2340,7 @@ impl<'env> TypeChecker<'env> {
                 cur_t
             }
         };
-        let m = self.s.bank.memo_mut(v);
-        if m.ty == NONE {
-            m.ty = t;
-        }
+        self.s.bank.set_ty_if_none(v, t);
         Ok(t)
     }
 
@@ -2348,20 +2378,23 @@ impl<'env> TypeChecker<'env> {
             {
                 let fde = self.entry(fdom);
                 if (fde.w0 & 0xF) as u8 == TAG_BVAR && fde.w1 >= idx && (fde.w1 - idx) < sp_len {
-                    return Ok(self.s.bank.spines[(sp_st + sp_len - 1 - (fde.w1 - idx)) as usize]);
+                    return Ok(self
+                        .s
+                        .bank
+                        .spine_at((sp_st + sp_len - 1 - (fde.w1 - idx)) as usize));
                 }
                 let tot = (idx + sp_len) as usize;
                 let f_env = if tot == 0 {
                     EMPTY_VENV
                 } else if idx == 0 && sp_len == 1 {
-                    let p0 = self.s.bank.spines[sp_st as usize];
+                    let p0 = self.s.bank.spine_at(sp_st as usize);
                     self.s.push_env(EMPTY_VENV, p0)
                 } else {
                     let mut buf = [DUMMY_VAL; 48];
                     let mut open = false;
                     let np = sp_len as usize;
                     for k in 0..np {
-                        let pk = self.s.bank.spines[sp_st as usize + (np - 1 - k)];
+                        let pk = self.s.bank.spine_at(sp_st as usize + (np - 1 - k));
                         buf[idx as usize + k] = pk;
                         if (pk & OPEN_BIT) != 0 {
                             open = true;
@@ -2448,7 +2481,7 @@ impl<'env> TypeChecker<'env> {
             return self.inst_pi_const_miss(p_val, c);
         }
         let h = hash_u32x2(p_val, x);
-        if let Some(v) = self.s.ec2[1].get_with_hash(h, [p_val, x]) {
+        if let Some(v) = self.s.get_inst_pi(h, p_val, x) {
             return v;
         }
         self.inst_pi_miss(p_val, c, x, h)
@@ -2458,7 +2491,7 @@ impl<'env> TypeChecker<'env> {
     fn inst_pi_const_miss(&mut self, p_val: ValId, c: Clo) -> ValId {
         let v = vtry!(self.inst_clo_raw(c, DUMMY_VAL));
         if !self.deriving || (p_val & OPEN_BIT) == 0 {
-            self.s.bank.memo_mut(p_val).whnf_core = v;
+            self.s.bank.set_whnf_core(p_val, v);
         }
         v
     }
@@ -2467,7 +2500,7 @@ impl<'env> TypeChecker<'env> {
     fn inst_pi_miss(&mut self, p_val: ValId, c: Clo, x: ValId, h: u64) -> ValId {
         let v = vtry!(self.inst_clo_raw(c, x));
         if !self.deriving || ((p_val | x) & OPEN_BIT) == 0 {
-            self.s.ec2[1].insert_with_hash(h, [p_val, x], v);
+            self.s.put_inst_pi(h, p_val, x, v);
         }
         v
     }
@@ -2518,7 +2551,7 @@ impl<'env> TypeChecker<'env> {
         if (w0 & 0x20) == 0 {
             sub = SUB_ID;
         }
-        if (w0 & 0xFFFF_FF10) == 0 {
+        if (w0 & 0xFFFF_FF10) == 0 && e < self.durable_lim {
             let kc = pack_u64(e, sub);
             let hc = mix64(kc);
             let cached = self.s.wm[0].get_with_hash(hc, kc).copied().unwrap_or(NONE);
@@ -2639,7 +2672,7 @@ impl<'env> TypeChecker<'env> {
             self.counters.infer_cache_hits += 1;
             return hit;
         }
-        let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0;
+        let has_fv = ((ent.w0 >> 4) & (FLAG_HAS_FVAR as u32)) != 0 || e >= self.durable_lim;
         let ty = match tag {
             TAG_SORT => {
                 let l = self.s.subs.subst_level(&mut self.levels, sub, ent.w1);
@@ -2705,9 +2738,9 @@ impl<'env> TypeChecker<'env> {
                     && !self.deriving
                 {
                     if !clo.uses_b0 {
-                        self.s.bank.memo_mut(p_val).whnf_core = bt;
+                        self.s.bank.set_whnf_core(p_val, bt);
                     } else {
-                        self.s.ec2[1].insert_with_hash(hash_u32x2(p_val, x), [p_val, x], bt);
+                        self.s.put_inst_pi(hash_u32x2(p_val, x), p_val, x, bt);
                     }
                 }
                 p_val
@@ -2780,9 +2813,7 @@ impl<'env> TypeChecker<'env> {
                         self.proj_type_val(ent.w1, ent.w2, sv, known_ty, mode == Mode::Check)
                             .unwrap_or(NONE)
                     );
-                    let m = self.s.bank.memo_mut(p_neu);
-                    let cb = mode == Mode::Check || (m.ty != NONE && (m.ty & CHECKED_BIT) != 0);
-                    m.ty = pt | if cb { CHECKED_BIT } else { 0 };
+                    self.s.bank.set_ty_checked(p_neu, pt, mode == Mode::Check);
                     pt
                 }
             }
@@ -2902,7 +2933,7 @@ impl<'env> TypeChecker<'env> {
                 }
             } else {
                 let h = hash_u32x2(ft, cur_x);
-                if let Some(v) = self.s.ec2[1].get_with_hash(h, [ft, cur_x]) {
+                if let Some(v) = self.s.get_inst_pi(h, ft, cur_x) {
                     ft = v;
                     continue;
                 }
@@ -3244,11 +3275,10 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn probe_args(&mut self, t: ValId, s: ValId, typed: bool, budget: u32) -> R<bool> {
+        let vtier = usize::from(((t | s) & OPEN_BIT) != 0);
         let fkey = pack_sym(t, s);
         let fh = mix64(fkey);
-        if (self
-            .s
-            .verdicts
+        if (self.s.verdicts[vtier]
             .get_with_hash(fh, fkey)
             .copied()
             .unwrap_or(0)
@@ -3266,7 +3296,7 @@ impl<'env> TypeChecker<'env> {
         match r {
             Ok(true) => Ok(true),
             Ok(false) | Err(Stop::Fuel) => {
-                *self.s.verdicts.get_or_insert_with_hash(fh, fkey, || 0) |= V_PFAIL;
+                *self.s.verdicts[vtier].get_or_insert_with_hash(fh, fkey, || 0) |= V_PFAIL;
                 Ok(false)
             }
             Err(Stop::Err) => Err(Stop::Err),
@@ -3299,8 +3329,8 @@ impl<'env> TypeChecker<'env> {
         for i in 0..n {
             if i >= 64 || ((rel >> i) & 1) != 0 {
                 let (ai, bi) = (
-                    self.s.bank.spines[ts as usize + i],
-                    self.s.bank.spines[ss as usize + i],
+                    self.s.bank.spine_at(ts as usize + i),
+                    self.s.bank.spine_at(ss as usize + i),
                 );
                 if ai != bi && !self.def_eq_val(ai, bi, typed)? {
                     return Ok(false);

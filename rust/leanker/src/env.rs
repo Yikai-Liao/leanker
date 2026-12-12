@@ -2142,6 +2142,7 @@ impl<'env> ScopedTcSession<'env> {
 }
 
 pub(crate) const WORKER_QUOTA_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const OPEN_QUOTA_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const EXTENDED_STACK_BUDGET: usize = 10 * 1024 * 1024;
 const GLOBAL_HARD_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
 static ACTIVE_OVERLAY_BYTES: std::sync::atomic::AtomicUsize =
@@ -2272,10 +2273,10 @@ impl WorkerTcSession {
 }
 
 use crate::expr::{
-    CHECKED_BIT, DUMMY_VAL, EMPTY_VENV, ExprEntry, FLAG_HAS_LEVEL_PARAM, FVAR_UID_BIT, Head,
-    IDX_MASK, NAT0_VAL, NONE, OPEN_BIT, SENTINEL_VALS, SMALL_NAT_CAP, SORT1_VAL, VENV_FRAME,
-    VEnvId, VEnvNode, VT_LAM, VT_NATB, VT_NATS, VT_NEU, Val, ValId, ValRaw, ValueBank, pack_open,
-    pack_sym, pack_u64,
+    CHECKED_BIT, Clo, DUMMY_VAL, EMPTY_VENV, ExprEntry, FLAG_HAS_LEVEL_PARAM, FVAR_UID_BIT, Head,
+    IDX_MASK, NAT0_VAL, NONE, OPEN_BIT, OpenPinMark, SENTINEL_VALS, SMALL_NAT_CAP, SORT1_VAL,
+    VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_NATB, VT_NATS, VT_NEU, VT_PI, Val, ValId, ValRaw,
+    ValTier, ValueBank, pack_open, pack_sym, pack_u64,
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, SUB_ID, SubBank, SubId};
 use crate::nat::NatLit;
@@ -2322,12 +2323,13 @@ impl OpenAppSlot {
 pub(crate) struct SavedTcState {
     pub(crate) bank: ValueBank,
     pub(crate) subs: SubBank,
-    pub(crate) it: [IdTable; 3],
+    pub(crate) it: [[IdTable; 3]; 2],
     pub(crate) wm: [WordMap<u32>; 3],
     pub(crate) wm64: [WordMap<u64>; 3],
-    pub(crate) verdicts: WordMap<u8>,
+    pub(crate) wm64_1_keys: Vec<u64>,
+    pub(crate) verdicts: [WordMap<u8>; 2],
     pub(crate) rec_rules: FlatMap<(NameId, u32, LSliceId), ValId>,
-    pub(crate) ec2: [EpochCache<[u32; 2], u32>; 3],
+    pub(crate) ec2: [EpochCache<[u32; 2], u32>; 4],
     pub(crate) ec_open: [EpochCache<u64, u32>; 2],
     pub(crate) app_memo: Vec<OpenAppSlot>,
     pub(crate) seen_pi: [u64; SEEN_PI_WORDS],
@@ -2336,6 +2338,8 @@ pub(crate) struct SavedTcState {
     pub(crate) drules: Vec<(u16, u32)>,
     pub(crate) dnodes: Vec<DNode>,
     pub(crate) dbranches: Vec<(NameId, LSliceId, u16, u16, u32)>,
+    pub(crate) dnodes_pinned: usize,
+    pub(crate) open_pin: OpenPinMark,
     pub(crate) zeta_memo: [WordMap<u32>; 2],
     pub(crate) fvar_decls: Vec<(ExprId, Option<ExprId>, ValId)>,
     pub(crate) fvar_base: u32,
@@ -2354,12 +2358,16 @@ impl SavedTcState {
         let mut s = Self {
             bank: ValueBank::new(),
             subs: SubBank::new(),
-            it: [512, 1_024, 128].map(IdTable::with_capacity),
+            it: [
+                [512, 1_024, 128].map(IdTable::with_capacity),
+                [512, 1_024, 128].map(IdTable::with_capacity),
+            ],
             wm: [1_024, 1_024, 128].map(WordMap::with_capacity),
             wm64: [512, 256, 128].map(WordMap::with_capacity),
-            verdicts: WordMap::with_capacity(512),
+            wm64_1_keys: Vec::with_capacity(128),
+            verdicts: [WordMap::with_capacity(512), WordMap::with_capacity(512)],
             rec_rules: FlatMap::with_capacity(128),
-            ec2: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
+            ec2: [4_096, 2_048, 4_096, 2_048].map(EpochCache::with_capacity),
             ec_open: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
             app_memo: vec![OpenAppSlot::EMPTY; APP_MEMO_CAP],
             seen_pi: [0u64; SEEN_PI_WORDS],
@@ -2368,6 +2376,8 @@ impl SavedTcState {
             drules: Vec::new(),
             dnodes: Vec::new(),
             dbranches: Vec::new(),
+            dnodes_pinned: 0,
+            open_pin: OpenPinMark::default(),
             zeta_memo: [WordMap::new(), WordMap::new()],
             fvar_decls: Vec::new(),
             fvar_base: 0,
@@ -2386,45 +2396,99 @@ impl SavedTcState {
 
     fn seed(&mut self) {
         for (l, id) in [(LevelArena::ZERO, DUMMY_VAL), (LevelArena::ONE, SORT1_VAL)] {
-            self.it[0].insert_unique(hash_u64_pair((l as u64) << 32, 0), id);
+            self.it[0][0].insert_unique(hash_u64_pair((l as u64) << 32, 0), id);
         }
     }
 
-    pub(crate) fn reset_all(&mut self) {
+    #[cold]
+    #[inline(never)]
+    fn compact_dnodes_open(&mut self) {
+        let mut dst_tier = ValTier::default();
+        let mut dst_locals = Vec::new();
+        let mut vmap = vec![NONE; self.bank.tiers[1].raws.len()];
+        let mut emap = vec![NONE; self.bank.tiers[1].venvs.len()];
+        let mut lmap = vec![NONE; self.bank.locals.len()];
+        for nd in &mut self.dnodes {
+            if let DNode::Leaf(r) = *nd {
+                *nd = DNode::Leaf(remap_open_template(
+                    &self.bank,
+                    &mut dst_tier,
+                    &mut dst_locals,
+                    &mut vmap,
+                    &mut emap,
+                    &mut lmap,
+                    r,
+                ));
+            }
+        }
+        self.bank.tiers[1] = dst_tier;
+        self.bank.locals = dst_locals;
+        self.open_pin = self.bank.open_mark();
+        self.dnodes_pinned = self.dnodes.len();
+    }
+
+    pub(crate) fn reset_open(&mut self) {
         (self.fvar_base, self.next_local_uid, self.derivations) = (0, 1, 0);
-        (self.had_local_consts, self.tainted) = (false, false);
+        self.had_local_consts = false;
         self.fvar_decls.clear();
-        self.bank.reset();
-        self.subs.reset();
-        for (t, k) in self.it.iter_mut().zip([32_768, 131_072, 8_192]) {
+        if self.dnodes.is_empty() {
+            self.bank.reset_open();
+            self.open_pin = OpenPinMark::default();
+            self.dnodes_pinned = 0;
+        } else if self.dnodes.len() == self.dnodes_pinned {
+            self.bank.truncate_open(self.open_pin);
+        } else {
+            self.compact_dnodes_open();
+        }
+        self.subs.clear_const_ls();
+        for (t, k) in self.it[1].iter_mut().zip([16_384, 65_536, 4_096]) {
             t.clear_shrinking(k);
         }
-        for (m, k) in self.wm.iter_mut().zip([65_536, 65_536, 2_048]) {
+        self.wm[2].clear_shrinking(2_048);
+        self.verdicts[1].clear_shrinking(16_384);
+        self.ec2[1].clear_shrinking(2_048);
+        self.ec2[2].clear_shrinking(4_096);
+        self.ec_open
+            .iter_mut()
+            .for_each(|c| c.clear_shrinking(4_096));
+        self.app_memo.fill(OpenAppSlot::EMPTY);
+        self.prunes.clear_shrinking(1_024);
+        self.checked_lam.clear_shrinking(2_048);
+        self.zeta_memo.iter_mut().for_each(WordMap::clear);
+    }
+
+    pub(crate) fn reset_all(&mut self) {
+        self.tainted = false;
+        self.drules.clear();
+        self.dnodes.clear();
+        self.dbranches.clear();
+        self.dnodes_pinned = 0;
+        self.open_pin = OpenPinMark::default();
+        self.wm64_1_keys.clear();
+        self.wm64_1_keys.shrink_to(2_048);
+        self.reset_open();
+        self.bank.reset();
+        self.subs.reset();
+        for (t, k) in self.it[0].iter_mut().zip([32_768, 131_072, 8_192]) {
+            t.clear_shrinking(k);
+        }
+        for (m, k) in self.wm[..2].iter_mut().zip([65_536, 65_536]) {
             m.clear_shrinking(k);
         }
         for (m, k) in self.wm64.iter_mut().zip([8_192, 4_096, 1_024]) {
             m.clear_shrinking(k);
         }
-        self.verdicts.clear_shrinking(32_768);
+        self.verdicts[0].clear_shrinking(16_384);
         self.rec_rules.clear();
-        self.ec2.iter_mut().for_each(|c| c.clear_shrinking(4_096));
-        self.ec_open
-            .iter_mut()
-            .for_each(|c| c.clear_shrinking(4_096));
-        self.app_memo.fill(OpenAppSlot::EMPTY);
+        self.ec2[0].clear_shrinking(4_096);
+        self.ec2[3].clear_shrinking(2_048);
         self.seen_pi.fill(0);
-        self.prunes.clear_shrinking(1_024);
-        self.checked_lam.clear_shrinking(2_048);
-        self.drules.clear();
-        self.dnodes.clear();
-        self.dbranches.clear();
-        self.zeta_memo.iter_mut().for_each(WordMap::clear);
         self.seed();
     }
 
     pub(crate) fn finish_local_consts(&mut self) {
         if self.had_local_consts {
-            self.verdicts.clear();
+            self.verdicts.iter_mut().for_each(WordMap::clear);
             self.ec_open.iter_mut().for_each(EpochCache::clear);
             self.app_memo.fill(OpenAppSlot::EMPTY);
             self.had_local_consts = false;
@@ -2447,17 +2511,48 @@ impl SavedTcState {
         }
     }
 
+    pub(crate) fn open_used_bytes(&self) -> usize {
+        self.bank.open_used_bytes()
+            + self.it[1]
+                .iter()
+                .map(IdTable::allocated_bytes)
+                .sum::<usize>()
+            + self.wm[2].allocated_bytes()
+            + self.verdicts[1].allocated_bytes()
+            + self.ec2[1].allocated_bytes()
+            + self.ec2[2].allocated_bytes()
+            + self
+                .ec_open
+                .iter()
+                .map(EpochCache::allocated_bytes)
+                .sum::<usize>()
+            + self.prunes.allocated_bytes()
+            + self.checked_lam.allocated_bytes()
+    }
+
     pub(crate) fn approx_used_bytes(&self) -> usize {
         self.bank.used_bytes()
             + self.subs.bytes()
-            + self.it.iter().map(IdTable::allocated_bytes).sum::<usize>()
+            + self.it[0]
+                .iter()
+                .map(IdTable::allocated_bytes)
+                .sum::<usize>()
+            + self.it[1]
+                .iter()
+                .map(IdTable::allocated_bytes)
+                .sum::<usize>()
+            + self.wm64_1_keys.capacity() * 8
             + self.wm.iter().map(WordMap::allocated_bytes).sum::<usize>()
             + self
                 .wm64
                 .iter()
                 .map(WordMap::allocated_bytes)
                 .sum::<usize>()
-            + self.verdicts.allocated_bytes()
+            + self
+                .verdicts
+                .iter()
+                .map(WordMap::allocated_bytes)
+                .sum::<usize>()
             + self.rec_rules.allocated_bytes()
             + self
                 .ec2
@@ -2480,12 +2575,13 @@ impl SavedTcState {
 
     #[inline]
     pub(crate) fn hc_intern(&mut self, v: ValRaw, open: bool) -> ValId {
+        let t = usize::from(open);
         let h = hash_u64_pair(v.0[0], v.0[1]);
-        let raw = self.it[0].intern_in(
-            &mut self.bank,
+        let raw = self.it[t][0].intern_in(
+            &mut self.bank.tiers[t],
             h,
-            |b, id| b.raws[id as usize] == v,
-            |b| b.push_raw(v),
+            |tier, id| tier.raws[id as usize] == v,
+            |tier| tier.push_raw(v),
         );
         raw | if open { OPEN_BIT } else { 0 }
     }
@@ -2599,49 +2695,62 @@ impl SavedTcState {
     #[inline(never)]
     fn alloc_neu(
         b: &mut ValueBank,
+        open: bool,
         head: Head,
         tw0: u64,
         st1: u32,
         len1: u32,
         sp2: &[ValId],
     ) -> u32 {
+        let t = usize::from(open);
+        let obit = if open { OPEN_BIT } else { 0 };
         let n = len1 as usize + sp2.len();
         let st = if n == 0 {
-            0
+            obit
         } else {
-            let s = b.spines.len() as u32;
+            let s = b.tiers[t].spines.len() as u32;
             if len1 != 0 {
-                b.spines
-                    .extend_from_within(st1 as usize..(st1 + len1) as usize);
+                let t1 = ((st1 >> 30) & 1) as usize;
+                let i1 = (st1 & IDX_MASK) as usize;
+                if t1 == t {
+                    b.tiers[t].spines.extend_from_within(i1..i1 + len1 as usize);
+                } else {
+                    let (lo, hi) = b.tiers.split_at_mut(1);
+                    hi[0]
+                        .spines
+                        .extend_from_slice(&lo[0].spines[i1..i1 + len1 as usize]);
+                }
             }
-            b.spines.extend_from_slice(sp2);
-            s
+            b.tiers[t].spines.extend_from_slice(sp2);
+            s | obit
         };
+        let tier = &mut b.tiers[t];
         let enc = match head {
             Head::Local(_) => ValRaw([tw0, st as u64]),
             Head::Const(_, ls) => ValRaw([tw0, pack_u64(ls, st)]),
             Head::Proj(s, i, x) => {
-                let pid = b.projs.len() as u64;
-                b.projs.push((s, i, x));
+                let pid = tier.projs.len() as u64;
+                tier.projs.push((s, i, x));
                 ValRaw([(pid << 32) | tw0, st as u64])
             }
         };
-        b.push_raw(enc)
+        tier.push_raw(enc)
     }
 
     #[cold]
     #[inline(never)]
     fn alloc_neu_insert(
         &mut self,
+        (open, tw0, h): (bool, u64, u64),
         head: Head,
-        tw0: u64,
-        h: u64,
         st1: u32,
         len1: u32,
         sp2: &[ValId],
     ) -> u32 {
+        let t = usize::from(open);
         let n = len1 as usize + sp2.len();
-        let id = Self::alloc_neu(&mut self.bank, head, tw0, st1, len1, sp2);
+        let id = Self::alloc_neu(&mut self.bank, open, head, tw0, st1, len1, sp2);
+        let vid = id | if open { OPEN_BIT } else { 0 };
         if let Head::Const(cname, _) = head
             && !self.had_local_consts
             && let Some(ref plans) = self.sealed_plans
@@ -2650,11 +2759,11 @@ impl SavedTcState {
             && let Some(&ar) = plans.ind_total_arity.get(oid as usize)
             && ar as usize == n
         {
-            let st = (self.bank.raws[id as usize].0[1] as u32) as usize;
+            let st = (self.bank.tiers[t].raws[id as usize].0[1] as u32) as usize;
             let mut rfp = mix64(0x94D0_49BB_1331_11EB ^ pack_u64(cname, n as u32));
             let mut all_rigid = true;
             for k in 0..n {
-                let afp = self.bank.rigid_fp(self.bank.spines[st + k]);
+                let afp = self.bank.rigid_fp(self.bank.spine_at(st + k));
                 if afp == 0 {
                     all_rigid = false;
                     break;
@@ -2662,22 +2771,21 @@ impl SavedTcState {
                 rfp = hash_u64_pair(rfp, u64::from(afp));
             }
             if all_rigid {
-                self.bank.set_rigid_fp(id, (rfp as u32) | 1);
+                self.bank.set_rigid_fp(vid, (rfp as u32) | 1);
             }
         }
-        self.it[1].insert_unique(h, id);
-        id
+        self.it[t][1].insert_unique(h, id);
+        vid
     }
 
-    pub(crate) fn mk_neu_core(
-        &mut self,
+    #[inline(always)]
+    fn neu_tw0_and_hash(
         head: Head,
         open_base: bool,
-        st1: u32,
-        len1: u32,
-        sp2: &[ValId],
-    ) -> ValId {
-        let (m, n) = (len1 as usize, len1 as usize + sp2.len());
+        s1: &[ValId],
+        s2: &[ValId],
+    ) -> (u64, bool, u64) {
+        let (m, n) = (s1.len(), s1.len() + s2.len());
         let lbits = (n as u64) << 5;
         let (tw0, seed) = match head {
             Head::Local(li) => {
@@ -2693,7 +2801,7 @@ impl SavedTcState {
                 pack_u64(s, i) ^ ((x as u64) << 17) ^ lbits,
             ),
         };
-        let (open, h) = match (len1, sp2) {
+        let (open, h) = match (m, s2) {
             (0, []) => (open_base, mix64(seed)),
             (0, &[a0]) => (
                 open_base || (a0 & OPEN_BIT) != 0,
@@ -2711,19 +2819,67 @@ impl SavedTcState {
                 open_base || ((a0 | a1 | a2 | a3) & OPEN_BIT) != 0,
                 hash_u64_pair(hash_u64_pair(seed, pack_u64(a0, a1)), pack_u64(a2, a3)),
             ),
+            _ if n <= 4 => {
+                let mut a = [0u32; 4];
+                let mut bits = 0u32;
+                let mut i = 0;
+                while i < m {
+                    a[i] = s1[i];
+                    bits |= s1[i];
+                    i += 1;
+                }
+                let mut j = 0;
+                while j < s2.len() {
+                    a[m + j] = s2[j];
+                    bits |= s2[j];
+                    j += 1;
+                }
+                let ob = open_base || (bits & OPEN_BIT) != 0;
+                let hv = match n {
+                    0 => mix64(seed),
+                    1 => hash_u64_pair(seed, a[0] as u64),
+                    2 => hash_u64_pair(seed, pack_u64(a[0], a[1])),
+                    3 => hash_u64_pair(hash_u64_pair(seed, pack_u64(a[0], a[1])), a[2] as u64),
+                    _ => hash_u64_pair(
+                        hash_u64_pair(seed, pack_u64(a[0], a[1])),
+                        pack_u64(a[2], a[3]),
+                    ),
+                };
+                (ob, hv)
+            }
             _ => (
-                open_base || (sp2.iter().fold(0u32, |o, &a| o | a) & OPEN_BIT) != 0,
-                hash_u32_pair_slices(seed, self.bank.spine(st1, len1), sp2),
+                open_base || (s2.iter().fold(0u32, |o, &a| o | a) & OPEN_BIT) != 0,
+                hash_u32_pair_slices(seed, s1, s2),
             ),
         };
+        (tw0, open, h)
+    }
+
+    pub(crate) fn mk_neu_core(
+        &mut self,
+        head: Head,
+        open_base: bool,
+        st1: u32,
+        len1: u32,
+        sp2: &[ValId],
+    ) -> ValId {
+        let (m, n) = (len1 as usize, len1 as usize + sp2.len());
+        let s1 = if len1 == 0 {
+            &[]
+        } else {
+            self.bank.spine(st1, len1)
+        };
+        let (tw0, open, h) = Self::neu_tw0_and_hash(head, open_base, s1, sp2);
+        let t = usize::from(open);
         let bank = &self.bank;
-        if let Some(hit) = self.it[1].find_id(h, |sid| {
-            let [w0, w1] = bank.raws[sid as usize].0;
+        let tier = &bank.tiers[t];
+        if let Some(hit) = self.it[t][1].find_id(h, |sid| {
+            let [w0, w1] = tier.raws[sid as usize].0;
             let h_ok = match head {
                 Head::Local(_) => w0 == tw0,
                 Head::Const(_, ls) => w0 == tw0 && (w1 >> 32) as u32 == ls,
                 Head::Proj(s, i, x) => {
-                    (w0 as u32) == (tw0 as u32) && bank.projs[(w0 >> 32) as usize] == (s, i, x)
+                    (w0 as u32) == (tw0 as u32) && tier.projs[(w0 >> 32) as usize] == (s, i, x)
                 }
             };
             h_ok && if n == 0 {
@@ -2738,8 +2894,7 @@ impl SavedTcState {
         }) {
             return hit | if open { OPEN_BIT } else { 0 };
         }
-        let raw = self.alloc_neu_insert(head, tw0, h, st1, len1, sp2);
-        raw | if open { OPEN_BIT } else { 0 }
+        self.alloc_neu_insert((open, tw0, h), head, st1, len1, sp2)
     }
 
     #[inline]
@@ -2780,7 +2935,7 @@ impl SavedTcState {
 
     #[inline(never)]
     fn push_env_miss(&mut self, env: VEnvId, v: ValId, open: bool, slot: usize, h: u64) -> VEnvId {
-        let VEnvNode(_, _, nbase, meta) = self.bank.venvs[(env & IDX_MASK) as usize];
+        let VEnvNode(_, _, nbase, meta) = self.bank.venv_node(env);
         let (base, depth) = if (meta & VENV_FRAME) == 0 && (meta & 0xFFFF) != 0 {
             (nbase, (meta & 0xFFFF) as u16)
         } else {
@@ -2791,9 +2946,9 @@ impl SavedTcState {
             vals.push(v);
             let mut cur = env;
             while cur != EMPTY_VENV {
-                let VEnvNode(a, b, _, cm) = self.bank.venvs[(cur & IDX_MASK) as usize];
+                let VEnvNode(a, b, _, cm) = self.bank.venv_node(cur);
                 if (cm & VENV_FRAME) != 0 {
-                    vals.extend_from_slice(&self.bank.frames_buf[a as usize..(a + b) as usize]);
+                    vals.extend_from_slice(self.bank.frame_slice(cur, a, b));
                     break;
                 }
                 vals.push(a);
@@ -2801,8 +2956,9 @@ impl SavedTcState {
             }
             self.mk_frame_in(&vals, open)
         } else {
-            let raw = self.bank.venvs.len() as u32;
-            self.bank
+            let t = usize::from(open);
+            let raw = self.bank.tiers[t].venvs.len() as u32;
+            self.bank.tiers[t]
                 .venvs
                 .push(VEnvNode(v, env, base, (depth + 1) as u32));
             raw | if open { OPEN_BIT } else { 0 }
@@ -2815,18 +2971,20 @@ impl SavedTcState {
         if vals.is_empty() {
             return EMPTY_VENV;
         }
-        let raw = self.it[2].intern_in(
-            &mut self.bank,
+        let t = usize::from(open);
+        let raw = self.it[t][2].intern_in(
+            &mut self.bank.tiers[t],
             hash_u32_pair_slices(30, vals, &[]),
-            |b, id| {
-                let VEnvNode(a, len, _, m) = b.venvs[id as usize];
-                (m & VENV_FRAME) != 0 && &b.frames_buf[a as usize..(a + len) as usize] == vals
+            |tier, id| {
+                let VEnvNode(a, len, _, m) = tier.venvs[id as usize];
+                (m & VENV_FRAME) != 0 && &tier.frames_buf[a as usize..(a + len) as usize] == vals
             },
-            |b| {
-                let st = b.frames_buf.len() as u32;
-                b.frames_buf.extend_from_slice(vals);
-                let id = b.venvs.len() as u32;
-                b.venvs.push(VEnvNode(st, vals.len() as u32, 0, VENV_FRAME));
+            |tier| {
+                let st = tier.frames_buf.len() as u32;
+                tier.frames_buf.extend_from_slice(vals);
+                let id = tier.venvs.len() as u32;
+                tier.venvs
+                    .push(VEnvNode(st, vals.len() as u32, 0, VENV_FRAME));
                 id
             },
         );
@@ -2847,7 +3005,7 @@ impl SavedTcState {
         let n = (64 - mask.leading_zeros()) as usize;
         if mask.count_ones() as usize == n
             && self.bank.env_size(env) == n
-            && (self.bank.venvs[(env & IDX_MASK) as usize].3 & 0xFFFF) <= 8
+            && (self.bank.venv_node(env).3 & 0xFFFF) <= 8
         {
             return Some(env);
         }
@@ -2876,10 +3034,7 @@ impl SavedTcState {
             return None;
         }
         if (mask & 1) == 0 {
-            let (na, nb) = (
-                self.bank.venvs[(a & IDX_MASK) as usize],
-                self.bank.venvs[(b & IDX_MASK) as usize],
-            );
+            let (na, nb) = (self.bank.venv_node(a), self.bank.venv_node(b));
             if ((na.3 | nb.3) & VENV_FRAME) == 0
                 && (na.3 & 0xFFFF) != 0
                 && (nb.3 & 0xFFFF) != 0
@@ -2909,9 +3064,26 @@ impl SavedTcState {
     }
 
     #[inline(always)]
+    pub(crate) fn get_inst_pi(&self, h: u64, p_val: ValId, x: ValId) -> Option<ValId> {
+        let slot = if ((p_val | x) & OPEN_BIT) == 0 { 3 } else { 1 };
+        self.ec2[slot].get_with_hash(h, [p_val, x])
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_inst_pi(&mut self, h: u64, p_val: ValId, x: ValId, v: ValId) {
+        let open_key = ((p_val | x) & OPEN_BIT) != 0;
+        if !open_key && (v & OPEN_BIT) != 0 {
+            return;
+        }
+        let slot = if open_key { 1 } else { 3 };
+        self.ec2[slot].insert_with_hash(h, [p_val, x], v);
+    }
+
+    #[inline(always)]
     pub(crate) fn lookup_verdict(&self, t: ValId, s: ValId, typed: bool) -> Option<bool> {
+        let tier = usize::from(((t | s) & OPEN_BIT) != 0);
         let key = pack_sym(t, s);
-        let b = *self.verdicts.get_with_hash(mix64(key), key)?;
+        let b = *self.verdicts[tier].get_with_hash(mix64(key), key)?;
         let (tb, fb) = if typed { (1 | 2, 4) } else { (2, 4 | 8) };
         if (b & tb) != 0 {
             Some(true)
@@ -2944,8 +3116,9 @@ impl SavedTcState {
             (true, false) => 12u8,
             (false, false) => 8u8,
         };
+        let tier = usize::from(((t | s) & OPEN_BIT) != 0);
         let key = pack_sym(t, s);
-        *self.verdicts.get_or_insert_with_hash(mix64(key), key, || 0) |= bits;
+        *self.verdicts[tier].get_or_insert_with_hash(mix64(key), key, || 0) |= bits;
     }
 
     pub(crate) fn push_dleaf(&mut self, r: ValId) -> u32 {
@@ -2982,10 +3155,35 @@ impl SavedTcState {
     ) -> bool {
         self.derivations = 0;
         self.flush_fvars(env);
-        let over_q = (exprs.has_base() && exprs.overlay_bytes() >= WORKER_QUOTA_BYTES)
-            || (self.bank.raws.len() > SENTINEL_VALS + 65_536
-                && self.approx_used_bytes() >= WORKER_QUOTA_BYTES);
-        if over_q || order_ceiling < self.last_ceiling || self.next_local_uid >= (1 << 29) {
+        let total_b = self.approx_used_bytes() + levels.overlay_bytes();
+        let open_b = self.open_used_bytes();
+        let ovl_over = exprs.has_base() && exprs.overlay_bytes() >= OPEN_QUOTA_BYTES;
+        let tier1_over = self.bank.tiers[1].raws.len() > 8_192 && open_b >= OPEN_QUOTA_BYTES;
+        let tot_over = self.bank.tiers[1].raws.len() > 8_192 && total_b >= WORKER_QUOTA_BYTES;
+        let uid_over = self.next_local_uid >= (1 << 29);
+        let over_open = ovl_over || tier1_over || tot_over || uid_over;
+        if order_ceiling < self.last_ceiling {
+            if exprs.has_base() {
+                exprs.reset_worker_overlay();
+                levels.reset_overlay();
+            }
+            self.reset_all();
+            self.last_prims = (env.nat_verified, env.bool_verified);
+        } else if over_open {
+            if exprs.has_base() {
+                exprs.reset_worker_overlay();
+            }
+            self.reset_open();
+            self.last_prims = (env.nat_verified, env.bool_verified);
+        }
+        const CLOSED_QUOTA_BYTES: usize = WORKER_QUOTA_BYTES - 4 * 1024 * 1024;
+        let closed_b = self
+            .approx_used_bytes()
+            .saturating_sub(self.open_used_bytes())
+            + levels.overlay_bytes();
+        let over_closed = self.bank.tiers[0].raws.len() > SENTINEL_VALS + 32_768
+            && closed_b >= CLOSED_QUOTA_BYTES;
+        if over_closed {
             if exprs.has_base() {
                 exprs.reset_worker_overlay();
                 levels.reset_overlay();
@@ -2995,7 +3193,7 @@ impl SavedTcState {
         }
         self.sealed_plans = env.sealed_plans.clone();
         self.last_ceiling = order_ceiling;
-        over_q
+        over_open || over_closed
     }
 
     pub(crate) fn relevant_mask64(
@@ -3068,7 +3266,7 @@ impl SavedTcState {
             let pos = num_params.saturating_add(idx);
             if pos < len {
                 *proj_steps += 1;
-                return self.bank.spines[(st + pos) as usize];
+                return self.bank.spine_at((st + pos) as usize);
             }
         }
         self.mk_neu(Head::Proj(sname, idx, sv), &[])
@@ -3084,7 +3282,7 @@ impl SavedTcState {
             Val::Neu(Head::Const(c, EMPTY_LSLICE), st, 1)
                 if env.nat_verified && c == env.wk.nat_succ =>
             {
-                Some(self.bank.spines[st as usize])
+                Some(self.bank.spine_at(st as usize))
             }
             _ => None,
         }
@@ -3154,8 +3352,8 @@ impl SavedTcState {
             return None;
         }
         let [a0, a1] = [
-            self.bank.spines[st as usize],
-            self.bank.spines[st as usize + 1],
+            self.bank.spine_at(st as usize),
+            self.bank.spine_at(st as usize + 1),
         ];
         for x in [a0, a1] {
             if matches!(self.bank.decode(x), Val::Neu(Head::Local(li), _, _) if self.bank.locals[li as usize].2 == NONE)
@@ -3175,7 +3373,7 @@ impl SavedTcState {
         v: ValId,
     ) {
         if closed {
-            if no_local {
+            if no_local && (v & OPEN_BIT) == 0 {
                 self.wm[1].insert_with_hash(h_key, pack_u64(e, sub), v);
             }
         } else if ko != u64::MAX {
@@ -3213,7 +3411,7 @@ impl SavedTcState {
         enc: u32,
     ) {
         if closed {
-            if no_local {
+            if no_local && (enc & OPEN_BIT) == 0 {
                 let kc = pack_u64(e, sub);
                 let prev = self.wm[0].get_with_hash(h_raw, kc).copied().unwrap_or(0) & CHECKED_BIT;
                 self.wm[0].insert_with_hash(h_raw, kc, enc | prev);
@@ -3337,4 +3535,137 @@ impl SavedTcState {
             _ => return None,
         })
     }
+}
+
+fn remap_open_venv(
+    bank: &ValueBank,
+    dst: &mut ValTier,
+    dst_locals: &mut Vec<(u32, ValId, ValId)>,
+    vmap: &mut [u32],
+    emap: &mut [u32],
+    lmap: &mut [u32],
+    env: VEnvId,
+) -> VEnvId {
+    if (env & OPEN_BIT) == 0 {
+        return env;
+    }
+    let idx = (env & IDX_MASK) as usize;
+    if emap[idx] != NONE {
+        return emap[idx];
+    }
+    let VEnvNode(a, b, base, meta) = bank.tiers[1].venvs[idx];
+    let raw = if (meta & VENV_FRAME) != 0 {
+        let mut vals = Vec::with_capacity(b as usize);
+        for &v in &bank.tiers[1].frames_buf[a as usize..(a + b) as usize] {
+            vals.push(remap_open_template(
+                bank, dst, dst_locals, vmap, emap, lmap, v,
+            ));
+        }
+        let st = dst.frames_buf.len() as u32;
+        dst.frames_buf.extend_from_slice(&vals);
+        let id = dst.venvs.len() as u32;
+        dst.venvs.push(VEnvNode(st, b, 0, VENV_FRAME));
+        id
+    } else {
+        let nv = remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, a);
+        let nt = remap_open_venv(bank, dst, dst_locals, vmap, emap, lmap, b);
+        let nb = if base == 0 {
+            0
+        } else {
+            remap_open_venv(bank, dst, dst_locals, vmap, emap, lmap, base)
+        };
+        let id = dst.venvs.len() as u32;
+        dst.venvs.push(VEnvNode(nv, nt, nb, meta));
+        id
+    };
+    let out = raw | OPEN_BIT;
+    emap[idx] = out;
+    out
+}
+
+fn remap_open_template(
+    bank: &ValueBank,
+    dst: &mut ValTier,
+    dst_locals: &mut Vec<(u32, ValId, ValId)>,
+    vmap: &mut [u32],
+    emap: &mut [u32],
+    lmap: &mut [u32],
+    v: ValId,
+) -> ValId {
+    if (v & OPEN_BIT) == 0 {
+        return v;
+    }
+    let idx = (v & IDX_MASK) as usize;
+    if vmap[idx] != NONE {
+        return vmap[idx];
+    }
+    let raw = match bank.decode(v) {
+        Val::Pi(dom, clo) => {
+            let nd = remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, dom);
+            let ne = remap_open_venv(bank, dst, dst_locals, vmap, emap, lmap, clo.env);
+            dst.push_raw(ValRaw::binder(VT_PI, nd, Clo { env: ne, ..clo }))
+        }
+        Val::Lam(de, clo) => {
+            let ne = remap_open_venv(bank, dst, dst_locals, vmap, emap, lmap, clo.env);
+            dst.push_raw(ValRaw::binder(VT_LAM, de, Clo { env: ne, ..clo }))
+        }
+        Val::Neu(head, st, len) => {
+            let nhead = match head {
+                Head::Const(c, ls) => Head::Const(c, ls),
+                Head::Proj(s, i, x) => {
+                    let nx = remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, x);
+                    Head::Proj(s, i, nx)
+                }
+                Head::Local(li) => {
+                    let nli = if lmap[li as usize] != NONE {
+                        lmap[li as usize]
+                    } else {
+                        let (uid, ty, lv) = bank.locals[li as usize];
+                        let nty = remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, ty);
+                        let nlv = if lv == NONE {
+                            NONE
+                        } else {
+                            remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, lv)
+                        };
+                        let id = dst_locals.len() as u32;
+                        dst_locals.push((uid, nty, nlv));
+                        lmap[li as usize] = id;
+                        id
+                    };
+                    Head::Local(nli)
+                }
+            };
+            let n = len as usize;
+            let nst = if n == 0 {
+                OPEN_BIT
+            } else {
+                let mut args = Vec::with_capacity(n);
+                for &a in bank.spine(st, len) {
+                    args.push(remap_open_template(
+                        bank, dst, dst_locals, vmap, emap, lmap, a,
+                    ));
+                }
+                let s = dst.spines.len() as u32;
+                dst.spines.extend_from_slice(&args);
+                s | OPEN_BIT
+            };
+            let lbits = (n as u64) << 5;
+            let enc = match nhead {
+                Head::Local(li) => ValRaw([((li as u64) << 32) | lbits | VT_NEU, nst as u64]),
+                Head::Const(c, ls) => {
+                    ValRaw([((c as u64) << 32) | lbits | 8 | VT_NEU, pack_u64(ls, nst)])
+                }
+                Head::Proj(s, i, x) => {
+                    let pid = dst.projs.len() as u64;
+                    dst.projs.push((s, i, x));
+                    ValRaw([(pid << 32) | lbits | 16 | VT_NEU, nst as u64])
+                }
+            };
+            dst.push_raw(enc)
+        }
+        _ => return v,
+    };
+    let out = raw | OPEN_BIT;
+    vmap[idx] = out;
+    out
 }

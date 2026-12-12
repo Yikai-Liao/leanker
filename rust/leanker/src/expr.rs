@@ -1421,7 +1421,7 @@ pub(crate) const fn pack_sym(a: u32, b: u32) -> u64 {
 
 #[inline(always)]
 pub(crate) const fn pack_open(e: ExprId, sub: SubId, env: VEnvId) -> u64 {
-    let ei = env & IDX_MASK;
+    let ei = ((env & IDX_MASK) << 1) | ((env >> 30) & 1);
     if ((e >> 26) | (sub >> 16) | (ei >> 22)) == 0 {
         ((e as u64) << 38) | ((sub as u64) << 22) | (ei as u64)
     } else {
@@ -1514,8 +1514,19 @@ pub(crate) struct VEnvNode(
     pub(crate) u32,
 );
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OpenPinMark {
+    pub(crate) raws: usize,
+    pub(crate) spines: usize,
+    pub(crate) projs: usize,
+    pub(crate) venvs: usize,
+    pub(crate) frames_buf: usize,
+    pub(crate) locals: usize,
+}
+
+#[repr(align(256))]
 #[derive(Default)]
-pub(crate) struct ValueBank {
+pub(crate) struct ValTier {
     pub(crate) raws: Vec<ValRaw>,
     pub(crate) memos: Vec<ValMemo>,
     pub(crate) rigid_fps: Vec<u32>,
@@ -1523,25 +1534,9 @@ pub(crate) struct ValueBank {
     pub(crate) projs: Vec<(NameId, u32, ValId)>,
     pub(crate) venvs: Vec<VEnvNode>,
     pub(crate) frames_buf: Vec<ValId>,
-    pub(crate) locals: Vec<(u32, ValId, ValId)>,
-    pub(crate) nats: Vec<NatLit>,
 }
 
-impl ValueBank {
-    pub(crate) fn new() -> Self {
-        let mut b = Self::default();
-        b.raws.reserve(SENTINEL_VALS + 1024);
-        b.memos.reserve(SENTINEL_VALS + 1024);
-        b.rigid_fps.reserve(SENTINEL_VALS + 1024);
-        b.venvs.push(VEnvNode(0, 0, 0, 0));
-        b.push_raw(ValRaw([(LevelArena::ZERO as u64) << 32, 0]));
-        b.push_raw(ValRaw([(LevelArena::ONE as u64) << 32, 0]));
-        for n in 0..SMALL_NAT_CAP {
-            b.push_raw(ValRaw([VT_NATS, n]));
-        }
-        b
-    }
-
+impl ValTier {
     #[inline(always)]
     pub(crate) fn push_raw(&mut self, raw: ValRaw) -> u32 {
         let id = self.raws.len() as u32;
@@ -1551,24 +1546,84 @@ impl ValueBank {
         id
     }
 
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.raws.len() * 36
+            + self.venvs.len() * 16
+            + self.projs.len() * 12
+            + (self.spines.len() + self.frames_buf.len()) * 4
+    }
+
+    pub(crate) fn clear_open(&mut self) {
+        self.raws.clear();
+        self.raws.shrink_to(65_536);
+        self.memos.clear();
+        self.memos.shrink_to(65_536);
+        self.rigid_fps.clear();
+        self.rigid_fps.shrink_to(65_536);
+        self.spines.clear();
+        self.spines.shrink_to(131_072);
+        self.projs.clear();
+        self.projs.shrink_to(4_096);
+        self.venvs.clear();
+        self.venvs.shrink_to(32_768);
+        self.frames_buf.clear();
+        self.frames_buf.shrink_to(65_536);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ValueBank {
+    pub(crate) tiers: [ValTier; 2],
+    pub(crate) locals: Vec<(u32, ValId, ValId)>,
+    pub(crate) nats: Vec<NatLit>,
+}
+
+impl ValueBank {
+    pub(crate) fn new() -> Self {
+        let mut b = Self::default();
+        let c = &mut b.tiers[0];
+        c.raws.reserve(SENTINEL_VALS + 1024);
+        c.memos.reserve(SENTINEL_VALS + 1024);
+        c.rigid_fps.reserve(SENTINEL_VALS + 1024);
+        c.venvs.push(VEnvNode(0, 0, 0, 0));
+        c.push_raw(ValRaw([(LevelArena::ZERO as u64) << 32, 0]));
+        c.push_raw(ValRaw([(LevelArena::ONE as u64) << 32, 0]));
+        for n in 0..SMALL_NAT_CAP {
+            c.push_raw(ValRaw([VT_NATS, n]));
+        }
+        b
+    }
+
+    #[inline(always)]
+    fn tier_of(id: u32) -> usize {
+        ((id >> 30) & 1) as usize
+    }
+
+    #[inline(always)]
+    fn can_memo(v: ValId, target: ValId) -> bool {
+        (v & OPEN_BIT) != 0 || (target & OPEN_BIT) == 0
+    }
+
     #[inline(always)]
     pub(crate) fn push_val(&mut self, v: ValRaw, open: bool) -> ValId {
-        self.push_raw(v) | if open { OPEN_BIT } else { 0 }
+        let t = usize::from(open);
+        self.tiers[t].push_raw(v) | if open { OPEN_BIT } else { 0 }
     }
 
     #[inline(always)]
     pub(crate) fn rigid_fp(&self, id: ValId) -> u32 {
-        self.rigid_fps[(id & IDX_MASK) as usize]
+        self.tiers[Self::tier_of(id)].rigid_fps[(id & IDX_MASK) as usize]
     }
 
     #[inline(always)]
     pub(crate) fn set_rigid_fp(&mut self, id: ValId, fp: u32) {
-        self.rigid_fps[(id & IDX_MASK) as usize] = fp;
+        self.tiers[Self::tier_of(id)].rigid_fps[(id & IDX_MASK) as usize] = fp;
     }
 
     #[inline(always)]
     pub(crate) fn decode(&self, id: ValId) -> Val {
-        let [w0, w1] = self.raws[(id & IDX_MASK) as usize].0;
+        let tier = &self.tiers[Self::tier_of(id)];
+        let [w0, w1] = tier.raws[(id & IDX_MASK) as usize].0;
         let hi = (w0 >> 32) as u32;
         match w0 & 7 {
             VT_SORT => Val::Sort(hi),
@@ -1583,7 +1638,7 @@ impl ValueBank {
                     0 => Val::Neu(Head::Local(hi), w1 as u32, len),
                     1 => Val::Neu(Head::Const(hi, (w1 >> 32) as u32), w1 as u32, len),
                     _ => {
-                        let (s, i, x) = self.projs[hi as usize];
+                        let (s, i, x) = tier.projs[hi as usize];
                         Val::Neu(Head::Proj(s, i, x), w1 as u32, len)
                     }
                 }
@@ -1593,22 +1648,78 @@ impl ValueBank {
 
     #[inline(always)]
     pub(crate) fn memo(&self, id: ValId) -> ValMemo {
-        self.memos[(id & IDX_MASK) as usize]
+        self.tiers[Self::tier_of(id)].memos[(id & IDX_MASK) as usize]
     }
 
     #[inline(always)]
-    pub(crate) fn memo_mut(&mut self, id: ValId) -> &mut ValMemo {
-        &mut self.memos[(id & IDX_MASK) as usize]
+    pub(crate) fn set_whnf_core(&mut self, v: ValId, r: ValId) {
+        if Self::can_memo(v, r) {
+            self.tiers[Self::tier_of(v)].memos[(v & IDX_MASK) as usize].whnf_core = r;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_whnf(&mut self, v: ValId, r: ValId) {
+        if Self::can_memo(v, r) {
+            self.tiers[Self::tier_of(v)].memos[(v & IDX_MASK) as usize].whnf = r;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_unfold(&mut self, v: ValId, r: ValId) {
+        if r == NONE - 1 || Self::can_memo(v, r) {
+            self.tiers[Self::tier_of(v)].memos[(v & IDX_MASK) as usize].unfold = r;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_ty_if_none(&mut self, v: ValId, t: ValId) {
+        if Self::can_memo(v, t) {
+            let m = &mut self.tiers[Self::tier_of(v)].memos[(v & IDX_MASK) as usize];
+            if m.ty == NONE {
+                m.ty = t;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_ty_checked(&mut self, v: ValId, pt: ValId, checked: bool) {
+        if Self::can_memo(v, pt) {
+            let m = &mut self.tiers[Self::tier_of(v)].memos[(v & IDX_MASK) as usize];
+            let cb = checked || (m.ty != NONE && (m.ty & CHECKED_BIT) != 0);
+            m.ty = pt | if cb { CHECKED_BIT } else { 0 };
+        }
     }
 
     #[inline(always)]
     pub(crate) fn spine(&self, st: u32, len: u32) -> &[ValId] {
-        &self.spines[st as usize..(st + len) as usize]
+        let s = (st & IDX_MASK) as usize;
+        &self.tiers[Self::tier_of(st)].spines[s..s + len as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn spine_at(&self, pos: usize) -> ValId {
+        self.tiers[(pos >> 30) & 1].spines[pos & (IDX_MASK as usize)]
+    }
+
+    #[inline(always)]
+    pub(crate) fn venv_node(&self, env: VEnvId) -> VEnvNode {
+        self.tiers[Self::tier_of(env)].venvs[(env & IDX_MASK) as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_at(&self, env: VEnvId, pos: u32) -> ValId {
+        self.tiers[Self::tier_of(env)].frames_buf[pos as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_slice(&self, env: VEnvId, st: u32, len: u32) -> &[ValId] {
+        &self.tiers[Self::tier_of(env)].frames_buf[st as usize..(st + len) as usize]
     }
 
     #[inline(always)]
     pub(crate) fn env_size(&self, env: VEnvId) -> usize {
-        let VEnvNode(_, b, base, meta) = self.venvs[(env & IDX_MASK) as usize];
+        let VEnvNode(_, b, base, meta) = self.venv_node(env);
         if (meta & VENV_FRAME) != 0 {
             b as usize
         } else {
@@ -1616,37 +1727,39 @@ impl ValueBank {
                 + if base == 0 {
                     0
                 } else {
-                    self.venvs[(base & IDX_MASK) as usize].1 as usize
+                    self.venv_node(base).1 as usize
                 }
         }
     }
 
     #[inline(always)]
     pub(crate) fn venv_get(&self, env: VEnvId, mut idx: u32) -> Option<ValId> {
-        let mut nd = self.venvs[(env & IDX_MASK) as usize];
+        let mut f_env = env;
+        let mut nd = self.venv_node(env);
         if (nd.3 & VENV_FRAME) == 0 {
             let d = nd.3 & 0xFFFF;
             if idx < d {
                 for _ in 0..idx {
-                    nd = self.venvs[(nd.1 & IDX_MASK) as usize];
+                    nd = self.venv_node(nd.1);
                 }
                 return Some(nd.0);
             }
             (nd.2 != 0).then_some(())?;
             idx -= d;
-            nd = self.venvs[(nd.2 & IDX_MASK) as usize];
+            f_env = nd.2;
+            nd = self.venv_node(f_env);
         }
-        (idx < nd.1).then(|| self.frames_buf[(nd.0 + idx) as usize])
+        (idx < nd.1).then(|| self.frame_at(f_env, nd.0 + idx))
     }
 
     #[inline(always)]
     pub(crate) fn adv_venv(&self, cur: &mut VEnvId, at: &mut u32, bit: u32) -> Option<ValId> {
         loop {
             (*cur != EMPTY_VENV).then_some(())?;
-            let VEnvNode(a, b, base, meta) = self.venvs[(*cur & IDX_MASK) as usize];
+            let VEnvNode(a, b, base, meta) = self.venv_node(*cur);
             if (meta & VENV_FRAME) != 0 {
                 let off = bit - *at;
-                return (off < b).then(|| self.frames_buf[(a + off) as usize]);
+                return (off < b).then(|| self.frame_at(*cur, a + off));
             }
             let d = meta & 0xFFFF;
             if bit - *at >= d {
@@ -1661,30 +1774,73 @@ impl ValueBank {
         }
     }
 
+    pub(crate) fn open_used_bytes(&self) -> usize {
+        self.tiers[1].used_bytes() + self.locals.len() * 12
+    }
+
     pub(crate) fn used_bytes(&self) -> usize {
-        self.raws.len() * 36
-            + self.venvs.len() * 16
-            + (self.locals.len() + self.projs.len()) * 12
-            + (self.spines.len() + self.frames_buf.len()) * 4
+        self.tiers[0].used_bytes()
+            + self.tiers[1].used_bytes()
+            + self.locals.len() * 12
             + self.nats.len() * 48
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.raws.truncate(SENTINEL_VALS);
-        self.memos.truncate(SENTINEL_VALS);
-        self.memos.fill(EMPTY_MEMO);
-        self.rigid_fps.truncate(SENTINEL_VALS);
-        self.spines.clear();
-        self.projs.clear();
-        self.venvs.truncate(1);
-        self.frames_buf.clear();
+    pub(crate) fn open_mark(&self) -> OpenPinMark {
+        let o = &self.tiers[1];
+        OpenPinMark {
+            raws: o.raws.len(),
+            spines: o.spines.len(),
+            projs: o.projs.len(),
+            venvs: o.venvs.len(),
+            frames_buf: o.frames_buf.len(),
+            locals: self.locals.len(),
+        }
+    }
+
+    pub(crate) fn truncate_open(&mut self, m: OpenPinMark) {
+        let o = &mut self.tiers[1];
+        o.raws.truncate(m.raws);
+        o.raws.shrink_to(m.raws.max(65_536));
+        o.memos.truncate(m.raws);
+        o.memos.fill(EMPTY_MEMO);
+        o.memos.shrink_to(m.raws.max(65_536));
+        o.rigid_fps.truncate(m.raws);
+        o.rigid_fps.shrink_to(m.raws.max(65_536));
+        o.spines.truncate(m.spines);
+        o.spines.shrink_to(m.spines.max(131_072));
+        o.projs.truncate(m.projs);
+        o.projs.shrink_to(m.projs.max(4_096));
+        o.venvs.truncate(m.venvs);
+        o.venvs.shrink_to(m.venvs.max(32_768));
+        o.frames_buf.truncate(m.frames_buf);
+        o.frames_buf.shrink_to(m.frames_buf.max(65_536));
+        self.locals.truncate(m.locals);
+        self.locals.shrink_to(m.locals.max(16_384));
+    }
+
+    pub(crate) fn reset_open(&mut self) {
+        self.tiers[1].clear_open();
         self.locals.clear();
+        self.locals.shrink_to(16_384);
+    }
+
+    pub(crate) fn reset(&mut self) {
+        let c = &mut self.tiers[0];
+        c.raws.truncate(SENTINEL_VALS);
+        c.memos.truncate(SENTINEL_VALS);
+        c.memos.fill(EMPTY_MEMO);
+        c.rigid_fps.truncate(SENTINEL_VALS);
+        c.spines.clear();
+        c.projs.clear();
+        c.venvs.truncate(1);
+        c.frames_buf.clear();
+        self.reset_open();
         self.nats.clear();
     }
 
     #[inline(always)]
     pub(crate) fn raw(&self, v: ValId) -> ValRaw {
-        self.raws[(v & IDX_MASK) as usize]
+        self.tiers[Self::tier_of(v)].raws[(v & IDX_MASK) as usize]
     }
 
     pub(crate) fn template_size(&self, v: ValId, count: &mut usize) -> usize {
@@ -1698,7 +1854,7 @@ impl ValueBank {
                     self.template_size(sv, count);
                 }
                 for i in 0..len {
-                    self.template_size(self.spines[(st + i) as usize], count);
+                    self.template_size(self.spine_at((st + i) as usize), count);
                 }
             }
             Val::Pi(d, c) => {
@@ -1716,7 +1872,7 @@ impl ValueBank {
             return true;
         }
         let (ra, rb) = (self.raw(a), self.raw(b));
-        if ra == rb {
+        if ((a ^ b) & OPEN_BIT) == 0 && ra == rb {
             return true;
         }
         if *fuel == 0 || (ra.0[0] & 7) != (rb.0[0] & 7) {
@@ -1770,8 +1926,8 @@ impl ValueBank {
             if a == b {
                 return true;
             }
-            let VEnvNode(aa, ab, _, am) = self.venvs[(a & IDX_MASK) as usize];
-            let VEnvNode(ba, bb, _, bm) = self.venvs[(b & IDX_MASK) as usize];
+            let VEnvNode(aa, ab, _, am) = self.venv_node(a);
+            let VEnvNode(ba, bb, _, bm) = self.venv_node(b);
             if ((am | bm) & VENV_FRAME) == 0 && (am & 0xFFFF) != 0 && (bm & 0xFFFF) != 0 {
                 if !self.same_val(aa, ba, fuel) {
                     return false;

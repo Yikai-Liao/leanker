@@ -2202,6 +2202,7 @@ struct ConeGroup {
     peer_names: Vec<NameId>,
     expr_ptrs: Vec<u64>,
     is_quot: bool,
+    is_axiom: bool,
 }
 
 struct ActiveConeModule {
@@ -2520,6 +2521,7 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: Vec::new(),
                             is_quot: false,
+                            is_axiom: false,
                         });
                         id
                     };
@@ -2586,6 +2588,7 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr],
                             is_quot: false,
+                            is_axiom: true,
                         });
                     }
                     OleanConstKind::Quot { .. } => {
@@ -2596,6 +2599,7 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr],
                             is_quot: true,
+                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Theorem { value_ptr, .. } => {
@@ -2606,6 +2610,7 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
+                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Opaque {
@@ -2625,6 +2630,7 @@ impl ConeBuilder {
                             peer_names: peers,
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
+                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Def {
@@ -2645,6 +2651,7 @@ impl ConeBuilder {
                             peer_names: peers,
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
+                            is_axiom: false,
                         });
                     }
                 }
@@ -2771,6 +2778,7 @@ fn topo_collect_active(
 
 fn verify_olean_cone(
     env: Environment,
+    pinned: Option<&Environment>,
     norm_paths: &[PathBuf],
     roots: &[PathBuf],
     opts: &CheckOptions,
@@ -2811,12 +2819,13 @@ fn verify_olean_cone(
 
     cb.ensure_public_indexed(root_mids.clone(), workers, &rt)?;
 
+    let expand_all_root = opts.required_constants.is_empty();
     let mut worklist: VecDeque<(usize, u32)> = VecDeque::new();
     for &rmid in &root_mids {
         cb.activate_module(rmid, true, workers, &rt)?;
         let act = cb.slots[rmid].active.as_mut().expect("root active");
-        for gid in 0..act.groups.len() {
-            if !act.group_expanded[gid] {
+        for (gid, grp) in act.groups.iter().enumerate() {
+            if (expand_all_root || grp.is_axiom) && !act.group_expanded[gid] {
                 act.group_expanded[gid] = true;
                 worklist.push_back((rmid, gid as u32));
             }
@@ -2826,7 +2835,34 @@ fn verify_olean_cone(
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
     for req in &opts.required_constants {
         let req_nid = cb.env.names.parse_dotted(req);
-        cb.request_const(req_nid, anchor_mid, &mut worklist, workers, &rt)?;
+        let mut from_mid = anchor_mid;
+        for &rmid in &root_mids {
+            if cb.slots[rmid]
+                .active
+                .as_ref()
+                .is_some_and(|a| a.const_to_group.contains_key(&req_nid))
+            {
+                from_mid = rmid;
+                break;
+            }
+        }
+        cb.request_const(req_nid, from_mid, &mut worklist, workers, &rt)?;
+    }
+    if let Some(ref_env) = pinned {
+        for decl in ref_env.declarations() {
+            let mut from_mid = anchor_mid;
+            for &rmid in &root_mids {
+                if cb.slots[rmid]
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.const_to_group.contains_key(&decl.name))
+                {
+                    from_mid = rmid;
+                    break;
+                }
+            }
+            cb.request_const(decl.name, from_mid, &mut worklist, workers, &rt)?;
+        }
     }
 
     while let Some((mid, gid)) = worklist.pop_front() {
@@ -2855,8 +2891,18 @@ fn verify_olean_cone(
                     | OleanExprStep::Sort(_) => {}
                     OleanExprStep::NatVal(_) => deps_to_request.push(cb.env.wk.nat),
                     OleanExprStep::StrVal(_) => {
-                        deps_to_request.push(cb.env.wk.nat);
-                        deps_to_request.push(cb.env.wk.string_ty);
+                        let w = &cb.env.wk;
+                        deps_to_request.extend_from_slice(&[
+                            w.nat,
+                            w.string_ty,
+                            w.string_mk,
+                            w.string_of_list,
+                            w.char_ty,
+                            w.char_of_nat,
+                            w.list_ty,
+                            w.list_nil,
+                            w.list_cons,
+                        ]);
                     }
                     OleanExprStep::Const(np, _) => {
                         let cn = intern_name_mut(
@@ -2927,7 +2973,7 @@ fn verify_olean_cone(
     for mid in active_order {
         let slot = &mut cb.slots[mid];
         let act = slot.active.take().expect("active slot");
-        let keep = if act.is_root {
+        let keep = if act.is_root && expand_all_root {
             None
         } else {
             let mut ks = HashSet::new();
@@ -3016,12 +3062,12 @@ fn load_olean_paths(
         });
     }
     let env = Environment::for_import(syntax, 4096);
-    if !any_imports {
+    if !any_imports && opts.required_constants.is_empty() {
         return verify_loaded_modules(env, &standalone_loaded, opts);
     }
     drop(standalone_loaded);
     if any_root_consts {
-        return verify_olean_cone(env, &norm_paths, &roots, opts);
+        return verify_olean_cone(env, syntax, &norm_paths, &roots, opts);
     }
 
     let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =

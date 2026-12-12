@@ -16,7 +16,7 @@ use stria::FlatMap;
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety, WfCache,
 };
-use crate::expr::{BinderInfo, ExprId};
+use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
@@ -310,6 +310,16 @@ impl ImporterSession {
         ndjson: &[u8],
         opts: &CheckOptions,
     ) -> Result<CheckReport, KernelError> {
+        self.ingest_batch_mode(ndjson, opts, None, false)
+    }
+
+    fn ingest_batch_mode(
+        &mut self,
+        ndjson: &[u8],
+        opts: &CheckOptions,
+        pinned: Option<&Environment>,
+        oneshot: bool,
+    ) -> Result<CheckReport, KernelError> {
         let mut scratch = Vec::with_capacity(256);
         let mut deferred: Vec<DeferredBody> = Vec::new();
         let mut kernel_err: Option<KernelError> = None;
@@ -332,6 +342,13 @@ impl ImporterSession {
             ));
         }
 
+        if oneshot {
+            self.clear_tables();
+            if !opts.required_constants.is_empty() && deferred.len() > opts.required_constants.len()
+            {
+                prune_deferred_cone(&self.env, &mut deferred, &opts.required_constants, pinned);
+            }
+        }
         self.finish_checks(&deferred, opts)
     }
     fn ingest_record(
@@ -1728,10 +1745,203 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
     Ok(writer.finish(LEANKER_MAGIC, LEANKER_VERSION))
 }
 
+fn capacities_for_bytes(file_bytes_hint: u64) -> (usize, usize) {
+    if file_bytes_hint >= 64 * 1024 * 1024 {
+        (
+            ((file_bytes_hint / 82) as usize).min(64_000_000),
+            ((file_bytes_hint / 54) as usize).min(96_000_000),
+        )
+    } else {
+        (4096, 4096)
+    }
+}
+
+fn push_cone_name(nm: NameId, seen: &mut Vec<u64>, stack: &mut Vec<NameId>) {
+    let i = nm as usize;
+    let word = i >> 6;
+    if word >= seen.len() {
+        seen.resize(word + 1, 0);
+    }
+    let bit = 1u64 << (i & 63);
+    if (seen[word] & bit) == 0 {
+        seen[word] |= bit;
+        stack.push(nm);
+    }
+}
+
+fn push_cone_expr(eid: ExprId, seen: &mut Vec<u64>, stack: &mut Vec<ExprId>) {
+    let i = eid as usize;
+    let word = i >> 6;
+    if word >= seen.len() {
+        seen.resize(word + 1, 0);
+    }
+    let bit = 1u64 << (i & 63);
+    if (seen[word] & bit) == 0 {
+        seen[word] |= bit;
+        stack.push(eid);
+    }
+}
+
+fn prune_deferred_cone(
+    env: &Environment,
+    deferred: &mut Vec<DeferredBody>,
+    required: &[String],
+    pinned: Option<&Environment>,
+) {
+    let mut seeds = Vec::with_capacity(required.len());
+    for req in required {
+        let Some(nid) = env.names.lookup_dotted(req) else {
+            return;
+        };
+        if env.get(nid).is_none() {
+            return;
+        }
+        seeds.push(nid);
+    }
+    if let Some(ref_env) = pinned {
+        for decl in ref_env.declarations() {
+            seeds.push(decl.name);
+        }
+    }
+
+    let n_names = deferred
+        .iter()
+        .map(|d| d.name as usize)
+        .chain(seeds.iter().map(|&n| n as usize))
+        .max()
+        .map_or(64, |m| m + 1);
+    let mut owner_decl = vec![u32::MAX; n_names];
+    for (idx, d) in deferred.iter().enumerate() {
+        owner_decl[d.name as usize] = idx as u32;
+    }
+
+    let mut keep_decl = vec![false; deferred.len()];
+    let mut seen_const = vec![0u64; n_names.div_ceil(64)];
+    let mut seen_expr = vec![0u64; env.exprs.len().div_ceil(64)];
+    let mut cstack = Vec::with_capacity(1024);
+    let mut estack = Vec::with_capacity(4096);
+
+    for nm in seeds {
+        push_cone_name(nm, &mut seen_const, &mut cstack);
+    }
+
+    while !cstack.is_empty() || !estack.is_empty() {
+        while let Some(cname) = cstack.pop() {
+            if let Some(&u) = owner_decl.get(cname as usize)
+                && u != u32::MAX
+                && !keep_decl[u as usize]
+            {
+                keep_decl[u as usize] = true;
+                let d = &deferred[u as usize];
+                push_cone_expr(d.ty, &mut seen_expr, &mut estack);
+                push_cone_expr(d.value, &mut seen_expr, &mut estack);
+            }
+            if let Some(info) = env.get(cname) {
+                push_cone_expr(info.ty, &mut seen_expr, &mut estack);
+                match &info.kind {
+                    DeclKind::Def { value: Some(v), .. } => {
+                        push_cone_expr(*v, &mut seen_expr, &mut estack);
+                    }
+                    DeclKind::Inductive { ctors, all, .. } => {
+                        for &t in all {
+                            push_cone_name(t, &mut seen_const, &mut cstack);
+                            if let Some(rn) = env.names.lookup_str(t, "rec") {
+                                push_cone_name(rn, &mut seen_const, &mut cstack);
+                            }
+                        }
+                        for &c in ctors {
+                            push_cone_name(c, &mut seen_const, &mut cstack);
+                        }
+                    }
+                    DeclKind::Constructor { induct, .. } => {
+                        push_cone_name(*induct, &mut seen_const, &mut cstack);
+                    }
+                    DeclKind::Recursor { all, rules, .. } => {
+                        for &t in all {
+                            push_cone_name(t, &mut seen_const, &mut cstack);
+                        }
+                        for rl in rules {
+                            push_cone_name(rl.ctor, &mut seen_const, &mut cstack);
+                            push_cone_expr(rl.rhs, &mut seen_expr, &mut estack);
+                        }
+                    }
+                    DeclKind::Quot(_) => {
+                        for qn in [
+                            env.wk.quot,
+                            env.wk.quot_mk,
+                            env.wk.quot_lift,
+                            env.wk.quot_ind,
+                        ] {
+                            push_cone_name(qn, &mut seen_const, &mut cstack);
+                        }
+                        if let Some(eq_id) = env.names.lookup_str(0, "Eq") {
+                            push_cone_name(eq_id, &mut seen_const, &mut cstack);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(eid) = estack.pop() {
+            match env.exprs.kind(eid) {
+                ExprKind::Const(nm, _) => push_cone_name(nm, &mut seen_const, &mut cstack),
+                ExprKind::App(a, b) => {
+                    push_cone_expr(a, &mut seen_expr, &mut estack);
+                    push_cone_expr(b, &mut seen_expr, &mut estack);
+                }
+                ExprKind::Lam(_, _, a, b) => {
+                    push_cone_expr(a, &mut seen_expr, &mut estack);
+                    push_cone_expr(b, &mut seen_expr, &mut estack);
+                }
+                ExprKind::Pi(_, _, a, b) => {
+                    push_cone_expr(a, &mut seen_expr, &mut estack);
+                    push_cone_expr(b, &mut seen_expr, &mut estack);
+                }
+                ExprKind::Let(_, a, b, c) => {
+                    push_cone_expr(a, &mut seen_expr, &mut estack);
+                    push_cone_expr(b, &mut seen_expr, &mut estack);
+                    push_cone_expr(c, &mut seen_expr, &mut estack);
+                }
+                ExprKind::Proj(nm, _, inner) => {
+                    push_cone_name(nm, &mut seen_const, &mut cstack);
+                    push_cone_expr(inner, &mut seen_expr, &mut estack);
+                }
+                ExprKind::NatVal(_) => push_cone_name(env.wk.nat, &mut seen_const, &mut cstack),
+                ExprKind::StrVal(_) => {
+                    let w = &env.wk;
+                    for nm in [
+                        w.nat,
+                        w.string_ty,
+                        w.string_mk,
+                        w.string_of_list,
+                        w.char_ty,
+                        w.char_of_nat,
+                        w.list_ty,
+                        w.list_nil,
+                        w.list_cons,
+                    ] {
+                        push_cone_name(nm, &mut seen_const, &mut cstack);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut kept = Vec::with_capacity(deferred.len());
+    for (idx, body) in deferred.drain(..).enumerate() {
+        if keep_decl[idx] {
+            kept.push(body);
+        }
+    }
+    *deferred = kept;
+}
+
 /// Verifies a raw `lean4export` NDJSON stream in a fresh kernel environment.
 pub fn check_ndjson(ndjson: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
-    let mut session = ImporterSession::new();
-    session.ingest_batch(ndjson, opts)
+    let (unique_cap, export_id_cap) = capacities_for_bytes(ndjson.len() as u64);
+    let mut session = ImporterSession::with_capacities(unique_cap, export_id_cap);
+    session.ingest_batch_mode(ndjson, opts, None, true)
 }
 
 /// Streams and verifies a `lean4export` NDJSON [`std::io::BufRead`] line by line,
@@ -1760,14 +1970,7 @@ pub(crate) fn load_ndjson_reader(
     opts: &CheckOptions,
     syntax: Option<&Environment>,
 ) -> Result<VerifiedExport, KernelError> {
-    let (unique_cap, export_id_cap) = if file_bytes_hint >= 64 * 1024 * 1024 {
-        (
-            ((file_bytes_hint / 82) as usize).min(64_000_000),
-            ((file_bytes_hint / 54) as usize).min(96_000_000),
-        )
-    } else {
-        (4096, 4096)
-    };
+    let (unique_cap, export_id_cap) = capacities_for_bytes(file_bytes_hint);
     let mut session = ImporterSession::start(syntax, unique_cap, export_id_cap);
     let mut deferred: Vec<DeferredBody> = Vec::new();
     let mut line = Vec::with_capacity(8192);
@@ -1801,6 +2004,14 @@ pub(crate) fn load_ndjson_reader(
     }
 
     session.clear_tables();
+    if !opts.required_constants.is_empty() && deferred.len() > opts.required_constants.len() {
+        prune_deferred_cone(
+            &session.env,
+            &mut deferred,
+            &opts.required_constants,
+            syntax,
+        );
+    }
     let report = session.finish_checks(&deferred, opts)?;
     Ok(VerifiedExport {
         env: session.env,
@@ -1883,8 +2094,10 @@ pub(crate) fn load_bytes(
     if flexser::is_olean_bytes(bytes) {
         return crate::olean::load_olean_bytes(bytes, opts, syntax);
     }
-    let mut session = ImporterSession::start(syntax, 4096, 4096);
-    let report = session.ingest_batch(export_records(bytes)?, opts)?;
+    let records = export_records(bytes)?;
+    let (unique_cap, export_id_cap) = capacities_for_bytes(records.len() as u64);
+    let mut session = ImporterSession::start(syntax, unique_cap, export_id_cap);
+    let report = session.ingest_batch_mode(records, opts, syntax, true)?;
     Ok(VerifiedExport {
         env: session.env,
         report,

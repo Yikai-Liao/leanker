@@ -107,3 +107,57 @@ fn serial_and_parallel_checks_agree_on_dependent_bodies() {
         check_ndjson(&rejected, &opts).unwrap_err();
     }
 }
+
+#[test]
+fn causal_cone_prunes_unrelated_oneshot_bodies_while_enforcing_axioms_and_sessions() {
+    use leanker::{ImporterSession, check_ndjson_reader};
+
+    let unrelated_bad_and_valid_second = [
+        BASE,
+        br#"{"in":3,"str":{"pre":0,"str":"Unrelated"}}"#,
+        b"\n",
+        br#"{"thm":{"name":3,"levelParams":[],"type":4,"value":0}}"#,
+        b"\n",
+        FIRST,
+        b"\n",
+        SECOND,
+    ]
+    .concat();
+
+    let target_opts = CheckOptions {
+        jobs: 2,
+        allowed_axioms: Some(vec![]),
+        required_constants: vec!["Second".to_owned()],
+    };
+    check_ndjson(&unrelated_bad_and_valid_second, &target_opts).unwrap();
+    check_ndjson_reader(unrelated_bad_and_valid_second.as_slice(), &target_opts).unwrap();
+
+    // Whole-export verification without `--require` must still reject `Unrelated`.
+    let full_opts = CheckOptions {
+        jobs: 2,
+        allowed_axioms: Some(vec![]),
+        required_constants: vec![],
+    };
+    check_ndjson(&unrelated_bad_and_valid_second, &full_opts).unwrap_err();
+
+    // Multi-batch sessions and frame packing must still verify every declaration.
+    let mut session = ImporterSession::new();
+    session
+        .ingest_ndjson(&unrelated_bad_and_valid_second, &target_opts)
+        .unwrap_err();
+    pack_ndjson_to_leanker(&unrelated_bad_and_valid_second, &target_opts).unwrap_err();
+
+    // An unauthorized axiom anywhere in the export must still be rejected under `--require`.
+    let with_sneaky_axiom = [
+        BASE,
+        FIRST,
+        b"\n",
+        SECOND,
+        b"\n",
+        br#"{"in":4,"str":{"pre":0,"str":"SneakyAx"}}"#,
+        b"\n",
+        br#"{"axiom":{"name":4,"levelParams":[],"type":0}}"#,
+    ]
+    .concat();
+    check_ndjson(&with_sneaky_axiom, &target_opts).unwrap_err();
+}

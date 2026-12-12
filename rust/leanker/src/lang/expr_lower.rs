@@ -11,10 +11,10 @@ use crate::lang::synth::{
 };
 use crate::lang::{CompileError, CompileMode, Span, TODO_HOLE_BIT};
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::nat::NatLit;
 use crate::solve::{
     HypEntry, linarith::prove_linarith, prove_refl, ring::prove_ring, simp::prove_simp,
 };
+use crate::syntax::{NatLit, parse_decimal_nat};
 
 impl<'a> LowerCtx<'a> {
     pub(super) fn lower_level(&mut self, ast: &Expr) -> Result<LevelId, CompileError> {
@@ -601,7 +601,7 @@ impl<'a> LowerCtx<'a> {
                     [Expr::IntLit(s, _)] | [Expr::StrLit(s, _)] => s.as_str(),
                     _ => return Err(CompileError::new(Some(sp), "bad `nat_lit` arg")),
                 };
-                let nl = NatLit::from_decimal_str(dec)
+                let nl = parse_decimal_nat(dec)
                     .ok_or_else(|| CompileError::new(Some(sp), "invalid decimal nat_lit"))?;
                 Ok(self.env.exprs.intern_nat(nl))
             }
@@ -852,7 +852,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn build_nat_ofnat(&mut self, dec: &str, sp: Span) -> Result<ExprId, CompileError> {
-        let nl = NatLit::from_decimal_str(dec)
+        let nl = parse_decimal_nat(dec)
             .ok_or_else(|| CompileError::new(Some(sp), "invalid integer literal"))?;
         let raw_lit = self.env.exprs.intern_nat(nl);
         if let Some(inst_id) = self.env.names.lookup_dotted("instOfNatNat")

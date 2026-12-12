@@ -13,7 +13,7 @@ use crate::io::lift::{
     RawCtorRec, RawDeclRec, RawIndTypeRec, RawRecRec, RawRecRuleRec, map_ie, res_level, res_name,
 };
 use crate::level::{LevelId, NameId};
-use crate::nat::NatLit;
+use crate::syntax::parse_decimal_nat;
 
 #[inline]
 fn trap_kerr<T>(
@@ -479,8 +479,8 @@ pub(super) fn pass2_ie_record(
             env.exprs.mk_proj(nid, idx, es)
         }
         Pass2ExprOp::Nat(s) => {
-            let nl = NatLit::from_decimal_str(&s)
-                .ok_or_else(|| KernelError::new(None, "invalid natVal"))?;
+            let nl =
+                parse_decimal_nat(&s).ok_or_else(|| KernelError::new(None, "invalid natVal"))?;
             env.exprs.intern_nat(nl)
         }
         Pass2ExprOp::Str(s) => env.exprs.intern_str(&s),

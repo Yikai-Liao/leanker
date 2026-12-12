@@ -4,7 +4,7 @@
 
 ## 1. Stratified Narrow-Waist Architecture and Paradigm P3
 
-Every newly extracted module conforms to the 4-stratum DAG (`S0 -> S1 -> S2 -> S3`), while remaining flat root modules (`nat.rs`, `level.rs`, `expr.rs`, `env.rs`, `induct.rs`, `tc.rs`, `import.rs`, `olean.rs`) sit under strictly decreasing `legacy-quarantine-*` SLOC ratchets in `policy.toml` until emptied and deleted:
+Every newly extracted module conforms to the 4-stratum DAG (`S0 -> S1 -> S2 -> S3`), while remaining flat root modules (`level.rs`, `expr.rs`, `env.rs`, `induct.rs`, `tc.rs`, `import.rs`, `olean.rs`) sit under strictly decreasing `legacy-quarantine-*` SLOC ratchets in `policy.toml` until emptied and deleted:
 
 1. **`S0 syntax/` (`mod, nat, level, name, expr, theory`; TCB `<= 1,800` SLOC, `<= 550` SLOC/file)**:
    - Pure closed De Bruijn syntax (`16`-byte alpha-invariant `ExprEntry` + `8`-byte `bvar_mask63` and `loose_bvar_range`), BigNat literal algebra, universe level decision procedure, and append-only `Theory`.

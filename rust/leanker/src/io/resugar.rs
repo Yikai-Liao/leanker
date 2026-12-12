@@ -18,7 +18,7 @@ use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
 use crate::level::{LevelArena, LevelData, LevelId, NameId};
-use crate::nat::NatLit;
+use crate::syntax::{NatLit, nat_div_rem};
 
 const STRUCTURED_NODE_CAP: usize = 96;
 
@@ -695,7 +695,7 @@ fn fmt_nat_lit(n: &NatLit) -> String {
     let mut cur = n.clone();
     let mut chunks = Vec::new();
     while !cur.is_zero() {
-        let (q, r) = cur.div_rem(&rad);
+        let (q, r) = nat_div_rem(&cur, &rad);
         chunks.push(r.as_u64().unwrap_or(0));
         cur = q;
     }

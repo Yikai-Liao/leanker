@@ -16,7 +16,7 @@ use std::fmt;
 use crate::env::Environment;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::nat::NatLit;
+use crate::syntax::NatLit;
 use crate::tc::ScopedTcSession;
 
 pub use linarith::prove_linarith;

@@ -15,10 +15,10 @@ pub mod induct;
 pub mod io;
 pub mod lang;
 pub mod level;
-pub mod nat;
 pub mod olean;
 pub mod perf;
 pub mod solve;
+pub mod syntax;
 pub mod tc;
 
 pub use audit::ClaimSet;
@@ -32,7 +32,7 @@ pub use import::{
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,
 };
 pub use level::{LevelArena, LevelData, LevelId, NameId};
-pub use nat::NatLit;
 pub use olean::{check_olean_bytes, check_olean_paths, check_path_auto};
 pub use perf::{ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters};
+pub use syntax::NatLit;
 pub use tc::{ScopedTcSession, TypeChecker, WorkerTcSession};

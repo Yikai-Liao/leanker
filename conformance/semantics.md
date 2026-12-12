@@ -2,7 +2,7 @@
 
 `leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a `#![forbid(unsafe_code)]` stratified narrow-waist architecture:
 
-- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/` — migrating from `nat`, `level`, `expr`, `env`, `induct`, `tc`; target `<= 5,400` Production SLOC)**: deterministic, pure safe Rust with zero upward imports from I/O, tactics, or surface frontends; sole trust anchor for well-formedness, universe algebra, NbE operational reduction, definitional equality, and inductive positivity/elimination.
+- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/` — migrating from `level`, `expr`, `env`, `induct`, `tc`; target `<= 5,400` Production SLOC)**: deterministic, pure safe Rust with zero upward imports from I/O, tactics, or surface frontends; sole trust anchor for well-formedness, universe algebra, NbE operational reduction, definitional equality, and inductive positivity/elimination.
 - **Certifying Toolchain and Differential Auditors (`S3 io/`, `open/`, `solve/`, `lang/`, plus `driver` and `perf` — migrating from `import`, `olean`, `io`, `solve`, `lang`)**: untrusted term producers, wire decoders, and external anti-masking equivalence auditors (`io/equiv.rs`); every declaration must pass TCB well-formedness and CIC typing before admission.
 
 ## 1. Universe Algebra (`level.rs`, `tc.rs`)

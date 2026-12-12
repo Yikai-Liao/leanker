@@ -20,8 +20,8 @@ use crate::expr::{
     pack_open, pack_sym, pack_u64,
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, LevelArena, LevelId, NameId, SUB_ID, SubId};
-use crate::nat::{NatLit, NatOp};
 use crate::perf::TcCounters;
+use crate::syntax::{NatOp, eval_nat_pool_bin, eval_nat_pool_shr_land, eval_nat_pool_succ};
 
 macro_rules! flow_inc {
     ($tc:expr, $k:ident) => {
@@ -1778,7 +1778,7 @@ impl<'env> TypeChecker<'env> {
                 return Ok(None);
             };
             self.counters.nat_evals += 1;
-            return Ok(Some(match NatLit::eval_pool_succ(x, &self.s.bank.nats) {
+            return Ok(Some(match eval_nat_pool_succ(x, &self.s.bank.nats) {
                 Ok(s) => self.s.mk_nat_u64(s),
                 Err(lit) => self.s.mk_nat(lit),
             }));
@@ -1807,7 +1807,7 @@ impl<'env> TypeChecker<'env> {
                 self.extract_nat_opt(sa0, deep)?,
                 self.extract_nat_opt(sa1, deep)?,
             )
-            && let Some(w) = NatLit::eval_pool_shr_land(x, sh, mask, &self.s.bank.nats)
+            && let Some(w) = eval_nat_pool_shr_land(x, sh, mask, &self.s.bank.nats)
         {
             self.counters.nat_evals += 2;
             return Ok(Some(self.s.mk_nat_u64(w)));
@@ -1818,7 +1818,7 @@ impl<'env> TypeChecker<'env> {
         ) else {
             return Ok(None);
         };
-        let Some(res) = NatLit::eval_pool_bin(op, lhs, rhs, &self.s.bank.nats) else {
+        let Some(res) = eval_nat_pool_bin(op, lhs, rhs, &self.s.bank.nats) else {
             return Ok(None);
         };
         self.counters.nat_evals += 1;

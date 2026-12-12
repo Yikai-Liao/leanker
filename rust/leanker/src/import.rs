@@ -25,10 +25,10 @@ use crate::induct::{
     try_admit_inductive_deferred, verify_inductive_deferred,
 };
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::nat::NatLit;
 use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
 };
+use crate::syntax::{NatLit, parse_decimal_nat};
 use crate::tc::WorkerTcSession;
 
 /// Binary magic header for `.leanker` columnar environment frames.
@@ -2454,7 +2454,7 @@ impl ImporterSession {
             }
             "natVal" => {
                 let s = c.read_str()?;
-                match NatLit::from_decimal_str(s.as_str()) {
+                match parse_decimal_nat(s.as_str()) {
                     Some(nl) => {
                         expr_built = Some(self.env.exprs.intern_nat(nl));
                         Ok(())

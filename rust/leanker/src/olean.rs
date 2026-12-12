@@ -30,8 +30,8 @@ use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::nat::NatLit;
 use crate::perf::{ArenaStats, PerfReport, StageTimings, TcCounters};
+use crate::syntax::{NatLit, nat_from_u32_limbs};
 use crate::tc::TypeChecker;
 
 struct LoadedModule {
@@ -152,7 +152,7 @@ fn decode_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
 fn olean_nat_to_lit(n: OleanNat) -> NatLit {
     match n {
         OleanNat::Small(v) => NatLit::Small(v),
-        OleanNat::Big(limbs) => NatLit::from_u32_limbs(&limbs),
+        OleanNat::Big(limbs) => nat_from_u32_limbs(&limbs),
     }
 }
 

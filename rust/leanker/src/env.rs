@@ -1577,8 +1577,8 @@ impl Environment {
     }
 
     #[inline]
-    pub(crate) fn nat_binop(&self, cname: NameId) -> Option<crate::nat::NatOp> {
-        use crate::nat::NatOp;
+    pub(crate) fn nat_binop(&self, cname: NameId) -> Option<crate::syntax::NatOp> {
+        use crate::syntax::NatOp;
         let wk = &self.wk;
         Some(match cname {
             c if c == wk.nat_add => NatOp::Add,
@@ -2205,8 +2205,8 @@ use crate::expr::{
     ValTier, ValueBank, pack_open, pack_sym, pack_u64,
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, SUB_ID, SubBank, SubId};
-use crate::nat::NatLit;
 use crate::perf::TcCounters;
+use crate::syntax::{NatLit, NatOp, nat_pred};
 use stria::{EpochCache, IdTable, WordMap, hash_u32_pair_slices, hash_u32x2, mix64};
 
 pub(crate) const HOT_NEVER: u32 = 1 << 30;
@@ -3316,7 +3316,7 @@ impl SavedTcState {
         match self.bank.decode(v) {
             Val::NatSmall(n) if n > 0 => Some(self.mk_nat_u64(n - 1)),
             Val::NatBig(ni) => {
-                let p = self.bank.nats[ni as usize].pred_checked()?;
+                let p = nat_pred(&self.bank.nats[ni as usize])?;
                 Some(self.mk_nat(p))
             }
             Val::Neu(Head::Const(c, EMPTY_LSLICE), st, 1)
@@ -3384,9 +3384,9 @@ impl SavedTcState {
         ceil: u32,
         cname: NameId,
         st: u32,
-    ) -> Option<(crate::nat::NatOp, ValId, ValId)> {
+    ) -> Option<(NatOp, ValId, ValId)> {
         let op = env.nat_binop(cname)?;
-        if (matches!(op, crate::nat::NatOp::Beq | crate::nat::NatOp::Ble) && !env.bool_verified)
+        if (matches!(op, NatOp::Beq | NatOp::Ble) && !env.bool_verified)
             || !env.valid_nat_def(local, ceil, cname)
         {
             return None;

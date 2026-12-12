@@ -26,7 +26,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/env.rs",
@@ -40,7 +39,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/env.rs",
@@ -52,7 +50,6 @@ exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**"]
 [code.languages.rust.subsystems]
 syntax = [
   "rust/leanker/src/syntax/**/*.rs",
-  "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
 ]
@@ -362,7 +359,6 @@ reason = "TCB strata (S0..S2) must remain 100% deterministic, allocation-bounded
 [[boundaries]]
 name = "legacy-tcb-isolation"
 files = [
-  "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/env.rs",
@@ -480,12 +476,6 @@ name = "legacy-quarantine-lang-mod"
 files = ["rust/leanker/src/lang/mod.rs"]
 max_lines = 89
 reason = "Quarantine ratchet for lang/mod.rs (shrinks to <= 45 SLOC zero-logic facade)."
-
-[[max_loc]]
-name = "legacy-quarantine-nat"
-files = ["rust/leanker/src/nat.rs"]
-max_lines = 643
-reason = "Quarantine ratchet for flat src/nat.rs (migrating to S0 syntax/nat.rs <= 550 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-level"

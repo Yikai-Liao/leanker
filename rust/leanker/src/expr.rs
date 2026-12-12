@@ -33,7 +33,7 @@ impl<T> BankSlice<T> {
 use stria::{FlatMap, FlatSet, InternTable, hash_u64_pair};
 
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::nat::NatLit;
+use crate::syntax::NatLit;
 
 /// Identifier of an expression node in [`ExprArena`].
 pub type ExprId = u32;

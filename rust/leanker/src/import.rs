@@ -1282,10 +1282,8 @@ const DEP_MANY: u32 = 1 << 31;
 
 struct DepRecorder {
     expr_start: u32,
-    pin_unit: u32,
     unit_of_const: Vec<u32>,
     unit_spans: Vec<(u32, u32)>,
-    pending: Vec<(u32, NameId)>,
     stamp: Vec<u32>,
     edges: Vec<u32>,
     edge_ends: Vec<u32>,
@@ -1302,10 +1300,8 @@ impl DepRecorder {
     fn new(decl_cap: usize) -> Self {
         Self {
             expr_start: 0,
-            pin_unit: 0,
             unit_of_const: Vec::with_capacity(decl_cap),
             unit_spans: Vec::with_capacity(decl_cap),
-            pending: Vec::new(),
             stamp: vec![0],
             edges: Vec::with_capacity(decl_cap * 8),
             edge_ends: {
@@ -1348,7 +1344,6 @@ impl DepRecorder {
             }
             0
         } else {
-            self.pending.push((here, cname));
             here + 1
         }
     }
@@ -1499,15 +1494,11 @@ impl DepRecorder {
         self.expr_start = expr_len;
     }
 
-    fn finish_non_deferred(&mut self, lo: usize, hi: usize, expr_len: u32, here: u32) {
+    fn finish_non_deferred(&mut self, lo: usize, hi: usize, expr_len: u32, _here: u32) {
         self.set_span(lo, hi, u32::MAX);
         if let Some(&last) = self.edge_ends.last() {
             self.edges.truncate(last as usize);
         }
-        while self.pending.last().is_some_and(|p| p.0 == here) {
-            self.pending.pop();
-        }
-        self.pin_unit = here;
         self.expr_start = expr_len;
     }
 }
@@ -1664,8 +1655,8 @@ impl ImporterSession {
     }
 
     fn prepare_and_clear(&mut self, deferred: &mut Vec<DeferredBody>, opts: &CheckOptions) {
-        if resolve_worker_count(opts.jobs) > 1 && deferred.len() >= 512 {
-            reorder_deferred(&mut self.env, deferred, &self.dep_rec);
+        if deferred.len() >= 512 {
+            reorder_deferred(&self.env, deferred, &self.dep_rec);
         }
         if !opts.required_constants.is_empty() && deferred.len() > opts.required_constants.len() {
             prune_deferred_cone(&self.env, deferred, &opts.required_constants);
@@ -1816,8 +1807,8 @@ impl ImporterSession {
         let ingest_total_ns = t_total.elapsed().as_nanos() as u64;
         if oneshot {
             self.prepare_and_clear(&mut deferred, opts);
-        } else if resolve_worker_count(opts.jobs) > 1 && deferred.len() >= 512 {
-            reorder_deferred(&mut self.env, &mut deferred, &self.dep_rec);
+        } else if deferred.len() >= 512 {
+            reorder_deferred(&self.env, &mut deferred, &self.dep_rec);
         }
         let sub_ns = self.wf_ns.saturating_add(self.ind_serial_ns);
         let parse_ns = ingest_total_ns.saturating_sub(sub_ns);
@@ -3630,33 +3621,20 @@ fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, requ
     });
 }
 
-fn reorder_deferred(env: &mut Environment, deferred: &mut Vec<DeferredBody>, rec: &DepRecorder) {
+fn reorder_deferred(env: &Environment, deferred: &mut Vec<DeferredBody>, rec: &DepRecorder) {
     let m = deferred.len();
     if rec.broken || m < 2 || rec.unit_spans.len() != m || rec.edge_ends.len() != m + 1 {
         return;
     }
     let pin_ceil = env.pin_order_ceiling();
-    let mut pin = rec.pin_unit as usize;
+    let mut pin = 0usize;
     for (u, &(_, hi)) in rec.unit_spans.iter().enumerate() {
-        if hi <= pin_ceil {
-            pin = pin.max(u + 1);
+        if hi <= pin_ceil || deferred[u].order_ceiling < pin_ceil {
+            pin = u + 1;
         }
     }
     if pin + 1 >= m {
         return;
-    }
-    for &(u, cname) in &rec.pending {
-        let Some(info) = env.get(cname) else {
-            return;
-        };
-        let owner = rec
-            .unit_of_const
-            .get(info.order_id as usize)
-            .copied()
-            .unwrap_or(u32::MAX);
-        if owner != u && (u as usize) >= pin {
-            return;
-        }
     }
     let mut indeg = vec![0u32; m];
     let mut ustart = vec![0u32; m + 1];
@@ -3707,38 +3685,10 @@ fn reorder_deferred(env: &mut Environment, deferred: &mut Vec<DeferredBody>, rec
     if order.len() != m {
         return;
     }
-    let n_consts = env.len();
-    let mut old_to_new = Vec::with_capacity(n_consts);
-    old_to_new.extend(0..n_consts as u32);
-    let base_const = rec.unit_spans[pin].0;
-    if rec.unit_spans[pin..].windows(2).any(|w| w[0].1 != w[1].0)
-        || rec.unit_spans[m - 1].1 as usize != n_consts
-    {
-        return;
-    }
-    let mut cur_oid = base_const;
     let mut old_defs: Vec<Option<DeferredBody>> = deferred.drain(..).map(Some).collect();
     for &u in &order {
-        let ui = u as usize;
-        let mut d = old_defs[ui].take().expect("unique unit");
-        if ui >= pin {
-            let (old_lo, old_hi) = rec.unit_spans[ui];
-            let cnt = old_hi - old_lo;
-            let new_lo = cur_oid;
-            let new_hi = new_lo + cnt;
-            for k in 0..cnt {
-                old_to_new[(old_lo + k) as usize] = new_lo + k;
-            }
-            let self_inc = matches!(d.task, DeferredTask::Body { .. }) && d.order_ceiling > old_lo;
-            d.order_ceiling = if self_inc { new_hi } else { new_lo };
-            if let DeferredTask::Inductive(ind) = &mut d.task {
-                ind.order_ceiling = new_lo;
-            }
-            cur_oid = new_hi;
-        }
-        deferred.push(d);
+        deferred.push(old_defs[u as usize].take().expect("unique unit"));
     }
-    env.permute_constants(&old_to_new);
 }
 
 #[cfg(test)]

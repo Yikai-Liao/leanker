@@ -156,7 +156,12 @@ impl<'env> TypeChecker<'env> {
         if allow_reset && local_consts.is_none() {
             tc.prepare_for_decl(ceil);
         } else {
-            if ceil < tc.s.last_ceiling {
+            let non_mono_reset = ceil < tc.s.last_ceiling
+                && env
+                    .sealed_plans
+                    .as_deref()
+                    .is_none_or(|p| ceil < p.pin_ceiling || tc.s.last_ceiling < p.pin_ceiling);
+            if non_mono_reset {
                 tc.s.reset_all();
             }
             (tc.order_ceiling, tc.s.last_ceiling) = (ceil, ceil);
@@ -1140,7 +1145,7 @@ impl<'env> TypeChecker<'env> {
             && let Some(ref plans) = self.env.sealed_plans
             && let Some(&oid) = plans.name_to_order.get(cname as usize)
             && oid < self.order_ceiling
-            && oid >= self.env.pin_order_ceiling()
+            && oid >= plans.pin_ceiling
             && (oid as usize) < plans.mono_ground.len()
         {
             let g = plans.mono_ground[oid as usize].load(AtomicOrd::Relaxed);

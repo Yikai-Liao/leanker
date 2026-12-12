@@ -529,6 +529,7 @@ pub(crate) struct StructFieldPlan {
 
 #[derive(Debug)]
 pub(crate) struct SealedPlans {
+    pub(crate) pin_ceiling: u32,
     pub(crate) name_to_order: Vec<u32>,
     pub(crate) ind_total_arity: Vec<u16>,
     pub(crate) def_lam_arity: Vec<u8>,
@@ -976,6 +977,7 @@ impl Environment {
         }
 
         SealedPlans {
+            pin_ceiling: self.pin_order_ceiling(),
             name_to_order: self.const_idx.clone(),
             ind_total_arity,
             def_lam_arity,
@@ -1012,29 +1014,20 @@ impl Environment {
             w.bool_ty,
             w.bool_false,
             w.bool_true,
-            w.quot,
-            w.quot_mk,
-            w.quot_lift,
-            w.quot_ind,
+            w.string_ty,
+            w.string_mk,
+            w.string_of_list,
+            w.char_ty,
+            w.char_of_nat,
+            w.list_ty,
+            w.list_nil,
+            w.list_cons,
         ] {
             if let Some(i) = self.get(nm) {
                 pin = pin.max(i.order_id + 1);
             }
         }
         pin
-    }
-
-    pub(crate) fn permute_constants(&mut self, old_to_new: &[u32]) {
-        self.sealed_plans = None;
-        let mut slots: Vec<Option<ConstantInfo>> = Vec::with_capacity(self.const_vec.len());
-        slots.resize_with(self.const_vec.len(), || None);
-        for mut info in self.const_vec.drain(..) {
-            let ni = old_to_new[info.order_id as usize];
-            self.const_idx[info.name as usize] = ni;
-            info.order_id = ni;
-            slots[ni as usize] = Some(info);
-        }
-        self.const_vec.extend(slots.into_iter().map(|s| s.unwrap()));
     }
 
     /// Captures a single-owner [`EnvMark`] watermark for O(|delta|) rollback.
@@ -3162,7 +3155,12 @@ impl SavedTcState {
         let tot_over = self.bank.tiers[1].raws.len() > 8_192 && total_b >= WORKER_QUOTA_BYTES;
         let uid_over = self.next_local_uid >= (1 << 29);
         let over_open = ovl_over || tier1_over || tot_over || uid_over;
-        if order_ceiling < self.last_ceiling {
+        let non_mono_reset = order_ceiling < self.last_ceiling
+            && env
+                .sealed_plans
+                .as_deref()
+                .is_none_or(|p| order_ceiling < p.pin_ceiling || self.last_ceiling < p.pin_ceiling);
+        if non_mono_reset {
             if exprs.has_base() {
                 exprs.reset_worker_overlay();
                 levels.reset_overlay();

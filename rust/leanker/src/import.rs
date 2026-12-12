@@ -114,6 +114,7 @@ pub struct ImporterSession {
     expr_map: ExportIdTable,
     wf_cache: WfCache,
     decl_count: usize,
+    rejected: bool,
     pool: Option<(usize, Arc<UnifiedRuntime>)>,
 }
 
@@ -154,6 +155,7 @@ impl ImporterSession {
             expr_map,
             wf_cache,
             decl_count: 0,
+            rejected: false,
             pool: None,
         }
     }
@@ -250,8 +252,45 @@ impl ImporterSession {
         })
     }
 
-    /// Streams and verifies an NDJSON buffer into `self.env` using `opts`.
+    /// Starts a session with a verified NDJSON or packed export, including
+    /// its export IDs, so subsequent declarations can refer to the base.
+    pub fn from_base(bytes: &[u8], opts: &CheckOptions) -> Result<Self, KernelError> {
+        let mut session = Self::new();
+        let records = if bytes.starts_with(&LEANKER_MAGIC) {
+            frame_payload(bytes)?
+        } else {
+            bytes
+        };
+        session.ingest_batch(records, opts)?;
+        Ok(session)
+    }
+
+    /// Verifies one batch against previously accepted declarations.
+    /// Any error discards the entire environment. Start a new session to retry.
     pub fn ingest_ndjson(
+        &mut self,
+        ndjson: &[u8],
+        opts: &CheckOptions,
+    ) -> Result<CheckReport, KernelError> {
+        if self.rejected {
+            return Err(KernelError::new(
+                None,
+                "previous import failed, start a new session",
+            ));
+        }
+        let result = self.ingest_batch(ndjson, opts);
+        if result.is_err() {
+            // Bodies are checked after insertion. Drop all provisional entries,
+            // export IDs and cached facts together, including earlier batches.
+            *self = Self {
+                rejected: true,
+                ..Self::new()
+            };
+        }
+        result
+    }
+
+    fn ingest_batch(
         &mut self,
         ndjson: &[u8],
         opts: &CheckOptions,
@@ -1627,7 +1666,7 @@ const SEC_RECORD_OFFSETS: u32 = 2;
 /// columnar binary frame (`LNKR` v1) via `flexser::ColumnFrameWriter`.
 pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<u8>, KernelError> {
     let mut session = ImporterSession::new();
-    let _ = session.ingest_ndjson(ndjson, opts)?;
+    session.ingest_batch(ndjson, opts)?;
     let workers = resolve_worker_count(opts.jobs);
     let chunks = split_ndjson_chunks(ndjson, workers * 4);
 
@@ -1682,7 +1721,7 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
 /// Verifies a raw `lean4export` NDJSON stream in a fresh kernel environment.
 pub fn check_ndjson(ndjson: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
     let mut session = ImporterSession::new();
-    session.ingest_ndjson(ndjson, opts)
+    session.ingest_batch(ndjson, opts)
 }
 
 /// Streams and verifies a `lean4export` NDJSON [`std::io::BufRead`] line by line,
@@ -1748,6 +1787,10 @@ pub fn check_ndjson_reader_sized(
 
 /// Verifies a zero-copy `.leanker` binary columnar frame (`LNKR` v1).
 pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+    check_ndjson(frame_payload(frame)?, opts)
+}
+
+fn frame_payload(frame: &[u8]) -> Result<&[u8], KernelError> {
     let reader = ColumnFrameReader::open(frame, LEANKER_MAGIC)
         .map_err(|e| KernelError::new(None, format!("invalid .leanker columnar frame: {e}")))?;
     if reader.version() != LEANKER_VERSION {
@@ -1765,7 +1808,7 @@ pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckRep
     if offsets.count != payload.count + 1 && offsets.count != payload.count {
         return Err(KernelError::new(None, "mismatched .leanker record count"));
     }
-    check_ndjson(payload.bytes, opts)
+    Ok(payload.bytes)
 }
 
 /// Auto-detects `.leanker` binary frames (`LNKR` magic), Lean 4 `.olean` images,

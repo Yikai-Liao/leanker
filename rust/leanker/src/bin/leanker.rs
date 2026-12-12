@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use leanker::{
-    CheckOptions, ImporterSession, LEANKER_MAGIC, check_bytes_auto, check_path_auto,
-    pack_ndjson_to_leanker,
-};
+use leanker::{CheckOptions, ImporterSession, check_path_auto, pack_ndjson_to_leanker};
 
 fn usage() -> &'static str {
     "Usage:
@@ -237,25 +234,24 @@ fn cmd_serve(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let mut base_session = ImporterSession::new();
-    if let Some(ref bp) = base_path {
-        let bytes = match fs::read(bp) {
+    let mut base_session = if let Some(bp) = base_path {
+        let bytes = match fs::read(&bp) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("error reading base {bp}: {e}");
                 return ExitCode::from(1);
             }
         };
-        if bytes.starts_with(&LEANKER_MAGIC) {
-            if let Err(ke) = check_bytes_auto(&bytes, &opts) {
+        match ImporterSession::from_base(&bytes, &opts) {
+            Ok(session) => session,
+            Err(ke) => {
                 eprintln!("base verification failed: {ke}");
                 return ExitCode::from(1);
             }
-        } else if let Err(ke) = base_session.ingest_ndjson(&bytes, &opts) {
-            eprintln!("base verification failed: {ke}");
-            return ExitCode::from(1);
         }
-    }
+    } else {
+        ImporterSession::new()
+    };
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -269,7 +265,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             break;
         }
         let t0 = Instant::now();
-        let res = if let Some(path) = trimmed.strip_prefix("CHECK ") {
+        let standalone = trimmed.strip_prefix("CHECK ");
+        let res = if let Some(path) = standalone {
             check_path_auto(Path::new(path.trim()), &[], &opts)
         } else {
             base_session.ingest_ndjson(trimmed.as_bytes(), &opts)
@@ -289,6 +286,10 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     "{{\"ok\":false,\"elapsedMs\":{ms:.3},\"error\":{}}}",
                     json_escape(&ke.to_string())
                 );
+                if standalone.is_none() {
+                    let _ = stdout.flush();
+                    return ExitCode::from(1);
+                }
             }
         }
         let _ = stdout.flush();

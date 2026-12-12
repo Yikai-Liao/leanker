@@ -56,3 +56,56 @@ fn arena_smoke_if_present() {
     let bad = fs::read(arena.join("bad/tutorial/100_ruleKbad.ndjson")).unwrap();
     assert!(check_ndjson(&bad, &opts).is_err());
 }
+
+const BASE: &[u8] = br#"{"in":1,"str":{"pre":0,"str":"First"}}
+{"in":2,"str":{"pre":0,"str":"Second"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
+"#;
+
+const FIRST: &[u8] = br#"{"thm":{"name":1,"levelParams":[],"type":4,"value":6}}"#;
+const INVALID: &[u8] = br#"{"thm":{"name":1,"levelParams":[],"type":4,"value":0}}"#;
+const SECOND: &[u8] = br#"{"ie":7,"const":{"name":1,"us":[]}}
+{"thm":{"name":2,"levelParams":[],"type":4,"value":7}}"#;
+
+#[test]
+fn a_rejected_body_cannot_supply_a_later_proof() {
+    use leanker::ImporterSession;
+
+    let opts = CheckOptions {
+        jobs: 1,
+        allowed_axioms: Some(vec![]),
+        required_constants: vec![],
+    };
+    let packed = pack_ndjson_to_leanker(BASE, &opts).unwrap();
+    for base in [BASE, packed.as_slice()] {
+        let mut session = ImporterSession::from_base(base, &opts).unwrap();
+        session.ingest_ndjson(INVALID, &opts).unwrap_err();
+        assert!(session.env.is_empty());
+        session.ingest_ndjson(SECOND, &opts).unwrap_err();
+
+        let mut clean = ImporterSession::from_base(base, &opts).unwrap();
+        clean.ingest_ndjson(FIRST, &opts).unwrap();
+        clean.ingest_ndjson(SECOND, &opts).unwrap();
+    }
+}
+
+#[test]
+fn serial_and_parallel_checks_agree_on_dependent_bodies() {
+    let accepted = [BASE, FIRST, b"\n", SECOND].concat();
+    let rejected = [BASE, INVALID, b"\n", SECOND].concat();
+    for jobs in [1, 2] {
+        let opts = CheckOptions {
+            jobs,
+            allowed_axioms: Some(vec![]),
+            required_constants: vec!["Second".to_owned()],
+        };
+        check_ndjson(&accepted, &opts).unwrap();
+        check_ndjson(&rejected, &opts).unwrap_err();
+    }
+}

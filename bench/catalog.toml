@@ -53,7 +53,7 @@ label = "Python 3.12+ lk Frontend & Tactic Lowering"
 reference = "leanker"
 unit = "items"
 primary_display = "throughput"
-description = "Lexing, parsing, DeclSigMeta-guided lowering, certifying solvers, and kernel admission on EnvMark rollback & dct8::Heap."
+description = "Lexing, parsing, DeclSigMeta-guided lowering, certifying solvers, and kernel admission on prefix-watermark arena rollback."
 
 [[operations]]
 id = "lk_resugar_lift"

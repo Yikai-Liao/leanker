@@ -1,4 +1,13 @@
 # SPDX-License-Identifier: BSD-2-Clause
+#
+# First-Principles Mechanical Governance for leanker (4-Stratum TCB + Paradigm P3)
+#
+# Production SLOC Budgets (measured via Foundry AST extractProductionLines, comments/tests free):
+#   - Soundness TCB (S0 syntax + S1 nbe + S2 check): <= 5,400 SLOC
+#       * S0 syntax <= 1,800 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
+#       * S1 nbe    <= 1,700 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
+#       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
+#   - Non-TCB S3 Peer Subsystems (io, open, solve, lang, driver, perf): <= 6,000 SLOC (<= 750 SLOC/file)
 schema = 1
 
 [license]
@@ -14,45 +23,344 @@ exclude = ["bench/rust/src/benchkit_sdk.rs"]
 
 [code]
 core = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/env.rs",
   "rust/leanker/src/induct.rs",
   "rust/leanker/src/tc.rs",
-  "rust/leanker/src/io/equiv.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**"]
 
 [code.languages.rust]
 core = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/env.rs",
   "rust/leanker/src/induct.rs",
   "rust/leanker/src/tc.rs",
-  "rust/leanker/src/io/equiv.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**"]
 
 [code.languages.rust.subsystems]
-nat = ["rust/leanker/src/nat.rs"]
-level = ["rust/leanker/src/level.rs"]
-expr = ["rust/leanker/src/expr.rs"]
-env = ["rust/leanker/src/env.rs"]
-induct = ["rust/leanker/src/induct.rs"]
-tc = ["rust/leanker/src/tc.rs"]
-equiv = ["rust/leanker/src/io/equiv.rs"]
+syntax = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nat.rs",
+  "rust/leanker/src/level.rs",
+  "rust/leanker/src/expr.rs",
+]
+nbe = [
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/env.rs",
+]
+check = [
+  "rust/leanker/src/check/**/*.rs",
+  "rust/leanker/src/induct.rs",
+  "rust/leanker/src/tc.rs",
+]
+io = [
+  "rust/leanker/src/io/**/*.rs",
+  "rust/leanker/src/import.rs",
+  "rust/leanker/src/olean.rs",
+  "rust/leanker/src/audit.rs",
+]
+open = ["rust/leanker/src/open/**/*.rs"]
+solve = ["rust/leanker/src/solve/**/*.rs"]
+lang = ["rust/leanker/src/lang/**/*.rs"]
+driver = [
+  "rust/leanker/src/lib.rs",
+  "rust/leanker/src/driver.rs",
+  "rust/leanker/src/perf.rs",
+]
+
+# ============================================================================
+# Directory Allowlists (Zero Unauthorized Files or Subdirectories in Strata)
+# ============================================================================
+
+[[directory_allowlists]]
+name = "s0-syntax-allowlist"
+dir = "rust/leanker/src/syntax"
+extensions = [".rs"]
+allow_files = ["mod.rs", "nat.rs", "level.rs", "name.rs", "expr.rs", "theory.rs"]
+reason = "S0 syntax contains strictly the 5 closed De Bruijn substrate modules plus mod.rs."
+
+[[directory_allowlists]]
+name = "s1-nbe-allowlist"
+dir = "rust/leanker/src/nbe"
+extensions = [".rs"]
+allow_files = ["mod.rs", "val.rs", "stack.rs", "memo.rs", "whnf.rs", "dtree.rs"]
+reason = "S1 nbe contains strictly the 5 operational reduction VM modules plus mod.rs."
+
+[[directory_allowlists]]
+name = "s2-check-allowlist"
+dir = "rust/leanker/src/check"
+extensions = [".rs"]
+allow_files = ["mod.rs", "conv.rs", "infer.rs", "induct.rs", "recursor.rs", "checker.rs"]
+reason = "S2 check contains strictly the 5 CIC judgment modules plus mod.rs."
+
+[[directory_allowlists]]
+name = "s3-open-allowlist"
+dir = "rust/leanker/src/open"
+extensions = [".rs"]
+allow_files = ["mod.rs", "ctx.rs", "quote.rs"]
+reason = "S3 open contains strictly the thread-local open-expression overlay and quotation modules."
+
+# ============================================================================
+# Mechanical Boundaries (4-Stratum DAG, Capability Sealing, Paradigm P3)
+# ============================================================================
 
 [[boundaries]]
-name = "zero-unsafe-kernel"
+name = "zero-unsafe-and-lint-downgrade"
 files = ["rust/leanker/src/**/*.rs"]
-forbid_patterns = ["unsafe\\s*\\{", "unsafe\\s+fn", "unsafe\\s+impl"]
-reason = "The Lean 4 verification kernel and certifying toolchain in leanker must remain 100% safe Rust (#![forbid(unsafe_code)])."
+forbid_patterns = [
+  '\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)',
+  '\bextern\s+"C"',
+  '\btransmute(?:_copy)?\b',
+  '(?:allow|deny|warn)\s*\(\s*unsafe_code\s*\)',
+]
+reason = "The Lean 4 verification kernel and certifying toolchain must remain 100% safe Rust (#![forbid(unsafe_code)])."
 
 [[boundaries]]
-name = "kernel-tcb-isolation"
+name = "no-retired-gc-or-fast-identifiers"
+files = ["rust/**/*.rs", "bench/**/*.rs", "bench/catalog.toml"]
+forbid_patterns = [
+  '(?:dct8|pulsegc)',
+  '\bfast_[a-zA-Z0-9_]*',
+  '[a-zA-Z0-9_]+_fast\b',
+  '\bFast[A-Z][a-zA-Z0-9_]*',
+  '\blet\s+(?:mut\s+)?fast\b',
+  '\bfn\s+fast\b',
+  '\bmod\s+fast\b',
+  '[a-z0-9]_v2\s*[(<]',
+  '\bmod\s+v2\b',
+  '\blegacy_[a-zA-Z0-9_]*',
+  '[a-zA-Z0-9_]+_legacy\b',
+]
+reason = "Retired dct8/pulsegc substrates, [Ff]ast prefixes, and versioned/legacy patch identifiers are permanently banned."
+
+[[boundaries]]
+name = "no-path-splicing-or-crate-aliasing"
+files = ["rust/leanker/src/**/*.rs"]
+forbid_patterns = [
+  '#!?\[path\b',
+  '\binclude(?:_str|_bytes)?!\s*\(',
+  '\bextern\s+crate\b',
+  '\buse\s+(?:crate|self)\s+as\b',
+  '\bsuper::super\b',
+]
+reason = "Blocks relative multi-hop super::super, crate aliasing, and filesystem include/#[path] boundary evasion."
+
+[[boundaries]]
+name = "b0-lib-root-manifest-only"
+files = ["rust/leanker/src/lib.rs"]
+forbid_patterns = [
+  '^\s*#\[test\]',
+  '^\s*(?:pub\s+)?(?:fn|struct|enum|union|trait|impl|static|const|macro_rules!)\b',
+]
+reason = "src/lib.rs is a module manifest with zero inline tests, functions, or type definitions."
+
+[[boundaries]]
+name = "b1-s0-syntax-upward-blind"
+files = ["rust/leanker/src/syntax/**/*.rs"]
+forbid_imports = [
+  '^crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+forbid_patterns = [
+  '\bsuper::',
+  '::\*',
+  '\bTAG_FVAR\b',
+  'crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+reason = "S0 syntax owns pure 10-tag closed De Bruijn syntax and Theory with zero upward or legacy back-edge dependencies."
+
+[[boundaries]]
+name = "b2-s1-nbe-policy-free-vm"
+files = ["rust/leanker/src/nbe/**/*.rs"]
+forbid_imports = [
+  '^crate::(?:check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+forbid_patterns = [
+  '\bsuper::',
+  '::\*',
+  '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
+  '\b(?:type_of_val|val_type|is_prop|TAG_FVAR)\b',
+  'crate::(?:check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theory with zero CIC typing or upward perf coupling."
+
+[[boundaries]]
+name = "b3-s2-check-tcb-firewall"
+files = ["rust/leanker/src/check/**/*.rs"]
+forbid_imports = [
+  '^crate::(?:io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+forbid_patterns = [
+  '\bsuper::',
+  '::\*',
+  '\bTAG_FVAR\b',
+  'crate::(?:io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+reason = "S2 check CIC judgments depend solely on S0 syntax and S1 nbe with zero S3, perf, or legacy back-edge coupling."
+
+[[boundaries]]
+name = "b3a-s2-conv-internal-dag"
+files = ["rust/leanker/src/check/conv.rs"]
+forbid_imports = ['^crate::check::(?:infer|induct|recursor|checker)\b']
+forbid_patterns = ['crate::check::(?:infer|induct|recursor|checker)\b']
+reason = "check/conv.rs sits at the bottom of S2 and must remain acyclic (conv <- infer <- {induct, recursor} <- checker)."
+
+[[boundaries]]
+name = "b3b-s2-infer-internal-dag"
+files = ["rust/leanker/src/check/infer.rs"]
+forbid_imports = ['^crate::check::(?:induct|recursor|checker)\b']
+forbid_patterns = ['crate::check::(?:induct|recursor|checker)\b']
+reason = "check/infer.rs sits below induct/recursor/checker in the S2 internal DAG."
+
+[[boundaries]]
+name = "b4-s3-open-peer-isolation"
+files = ["rust/leanker/src/open/**/*.rs"]
+forbid_imports = [
+  '^crate::(?:io|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+forbid_patterns = [
+  'crate::(?:io|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+]
+reason = "S3 open depends solely on S0..S2 and never couples upward to io, solve, lang, or driver."
+
+[[boundaries]]
+name = "b5-verified-decl-sole-minter"
+files = [
+  "rust/leanker/src/syntax/mod.rs",
+  "rust/leanker/src/syntax/nat.rs",
+  "rust/leanker/src/syntax/level.rs",
+  "rust/leanker/src/syntax/name.rs",
+  "rust/leanker/src/syntax/expr.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/mod.rs",
+  "rust/leanker/src/check/conv.rs",
+  "rust/leanker/src/check/infer.rs",
+  "rust/leanker/src/check/induct.rs",
+  "rust/leanker/src/check/recursor.rs",
+  "rust/leanker/src/io/**/*.rs",
+  "rust/leanker/src/open/**/*.rs",
+  "rust/leanker/src/solve/**/*.rs",
+  "rust/leanker/src/lang/**/*.rs",
+  "rust/leanker/src/lib.rs",
+  "rust/leanker/src/driver.rs",
+  "rust/leanker/src/perf.rs",
+  "rust/leanker/src/audit.rs",
+  "rust/leanker/src/import.rs",
+  "rust/leanker/src/olean.rs",
+]
+forbid_patterns = ['\bseal_verified\b']
+reason = "Only syntax/theory.rs (definition) and check/checker.rs (sole caller) may mint VerifiedDecl tokens."
+
+[[boundaries]]
+name = "b6-wf-expr-and-capability-sealing"
+files = ["rust/leanker/src/**/*.rs"]
+forbid_patterns = [
+  '\b(?:wf_unchecked|verified_unchecked|new_unchecked)\b',
+  'pub\s+struct\s+(?:WfExpr|StagedExpr|VerifiedDecl)\s*\(\s*pub\b',
+  'impl\s+Default\s+for\s+(?:WfExpr|StagedExpr|VerifiedDecl)\b',
+]
+reason = "Capability tokens (WfExpr, StagedExpr, VerifiedDecl) must keep private fields with zero unchecked or Default constructors."
+
+[[boundaries]]
+name = "b6b-wf-expr-sole-minter"
+files = [
+  "rust/leanker/src/syntax/mod.rs",
+  "rust/leanker/src/syntax/nat.rs",
+  "rust/leanker/src/syntax/level.rs",
+  "rust/leanker/src/syntax/name.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
+  "rust/leanker/src/io/**/*.rs",
+  "rust/leanker/src/open/**/*.rs",
+  "rust/leanker/src/solve/**/*.rs",
+  "rust/leanker/src/lang/**/*.rs",
+  "rust/leanker/src/lib.rs",
+  "rust/leanker/src/driver.rs",
+  "rust/leanker/src/perf.rs",
+]
+forbid_patterns = ['\bmint_wf_expr\b']
+reason = "Only syntax/expr.rs and syntax/theory.rs may mint WfExpr tokens."
+
+[[boundaries]]
+name = "b6c-open-bit-sole-owner"
+files = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/mod.rs",
+  "rust/leanker/src/nbe/stack.rs",
+  "rust/leanker/src/nbe/memo.rs",
+  "rust/leanker/src/nbe/whnf.rs",
+  "rust/leanker/src/nbe/dtree.rs",
+  "rust/leanker/src/check/**/*.rs",
+  "rust/leanker/src/open/**/*.rs",
+]
+forbid_patterns = ['\bOPEN_BIT\b']
+reason = "nbe/val.rs is the sole authority over ValId MSB/OPEN_BIT bit-packing across the 4-stratum architecture."
+
+[[boundaries]]
+name = "b7-staged-decls-and-readonly-theory"
+files = [
+  "rust/leanker/src/check/mod.rs",
+  "rust/leanker/src/check/conv.rs",
+  "rust/leanker/src/check/infer.rs",
+  "rust/leanker/src/check/recursor.rs",
+]
+forbid_patterns = [
+  '\b(?:begin_stage|rollback_stage|commit_stage)\b',
+  '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
+  '\bsyntax::commit\b',
+]
+reason = "check/{mod,conv,infer,recursor}.rs operate over strictly read-only &Theory without staging mutation."
+
+[[boundaries]]
+name = "b8-paradigm-p3-and-no-inline-tests"
+files = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
+  "rust/leanker/src/open/**/*.rs",
+]
+forbid_patterns = [
+  '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|LSliceId|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
+  "struct\\s+(?:Checker|Theory|NbeState|EvalStack|MemoTables|ValBank|ExprBank|OpenCtx|OpenState|Conv|ConvCtx|Infer|InferCtx|CheckCtx|Whnf|WhnfCtx)\\s*<'",
+  '^\s*#\[test\]',
+  '\bmod\s+tests\s*\{',
+]
+reason = "Enforces Paradigm P3 (passive lifetime-free stores + pure module free functions), canonical stems, and out-of-line tests."
+
+[[boundaries]]
+name = "b9-tcb-purity-and-determinism"
+files = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
+]
+forbid_imports = [
+  '^(?:std|core|alloc)::(?:collections::(?:HashMap|HashSet|hash_map|hash_set)|hash::(?:RandomState|DefaultHasher)|thread|sync|cell|rc|fs|io|net|env|path|process|time|ptr|ffi)\b',
+  '^(?:rayon|tokio|parking_lot|crossbeam|dashmap|once_cell|lazy_static|rand|getrandom|libc|serde)\b',
+]
+forbid_patterns = [
+  '#!?\[allow\s*\(',
+  '\b(?:thread_local!|OnceLock|LazyLock|OnceCell|LazyCell|RefCell|UnsafeCell|Mutex|RwLock|RandomState|DefaultHasher|Instant|SystemTime|println!|eprintln!|dbg!)\b',
+  '\b(?:Cell|Rc|Arc|HashMap|HashSet)\s*<',
+  '\bAtomic[A-Z]',
+  '\bBox\s*<\s*dyn\b',
+  '&(?:mut\s+)?dyn\b',
+]
+reason = "TCB strata (S0..S2) must remain 100% deterministic, allocation-bounded, single-threaded, and free of interior mutability or lint suppressions."
+
+[[boundaries]]
+name = "legacy-tcb-isolation"
 files = [
   "rust/leanker/src/nat.rs",
   "rust/leanker/src/level.rs",
@@ -65,14 +373,16 @@ forbid_imports = [
   "crate::lang",
   "crate::solve",
   "crate::io",
+  "crate::open",
   "crate::olean",
   "crate::import",
   "crate::driver",
+  "crate::audit",
 ]
 forbid_patterns = [
-  "crate::(?:lang|solve|io|olean|import|driver)\\b",
+  'crate::(?:lang|solve|io|open|olean|import|driver|audit)\b',
 ]
-reason = "Layer 0 Soundness TCB modules must never depend on Layer 1 frontend, tactics, lifter, binary readers, or driver."
+reason = "Surviving flat TCB modules under migration must never depend on S3 frontend, tactics, I/O readers, or driver."
 
 [[boundaries]]
 name = "no-domain-intrinsics-in-compiler"
@@ -98,27 +408,177 @@ files = ["rust/**/*.rs", "bench/rust/**/*.rs", "python/**/*.py", "proofs/**/*.py
 forbid_patterns = ["/Users/", "/home/runner/work/"]
 reason = "Source code and workflows must remain host-path agnostic."
 
-[[max_loc]]
-name = "layer1-modular-cap"
-files = [
-  "rust/leanker/src/lang/*.rs",
-  "rust/leanker/src/solve/*.rs",
-  "rust/leanker/src/io/*.rs",
-  "rust/leanker/src/audit.rs",
-  "rust/leanker/src/driver.rs",
-]
-max_lines = 1500
-reason = "Every Layer 1 compiler, solver, lifter/resugarer, auditor, and driver module must stay modular and under 1,500 Production SLOC."
+# ============================================================================
+# Production SLOC Ceilings (Foundry AST extractProductionLines — 100% Coverage)
+# ============================================================================
 
 [[max_loc]]
-name = "layer0-tcb-ceiling"
+name = "lib-root-manifest-cap"
+files = ["rust/leanker/src/lib.rs"]
+max_lines = 30
+reason = "Crate root is a pure module manifest (ratchets to <= 20 SLOC once flat root re-exports retire)."
+
+[[max_loc]]
+name = "zero-logic-facade-cap"
 files = [
-  "rust/leanker/src/nat.rs",
-  "rust/leanker/src/level.rs",
-  "rust/leanker/src/expr.rs",
-  "rust/leanker/src/env.rs",
-  "rust/leanker/src/induct.rs",
-  "rust/leanker/src/tc.rs",
+  "rust/leanker/src/syntax/mod.rs",
+  "rust/leanker/src/nbe/mod.rs",
+  "rust/leanker/src/check/mod.rs",
+  "rust/leanker/src/open/mod.rs",
+  "rust/leanker/src/io/mod.rs",
 ]
-max_lines = 4050
-reason = "Layer 0 Soundness TCB modules are frozen against unbudgeted growth."
+max_lines = 45
+reason = "Stratum mod.rs facades hold only //! contracts, pub mod, and pub use declarations (<= 45 Production SLOC)."
+
+[[max_loc]]
+name = "tcb-stratum-module-cap"
+files = [
+  "rust/leanker/src/syntax/**/*.rs",
+  "rust/leanker/src/nbe/**/*.rs",
+  "rust/leanker/src/check/**/*.rs",
+]
+max_lines = 550
+reason = "Every S0/S1/S2 TCB module is capped at <= 550 Production SLOC (comments and tests cost 0 lines)."
+
+[[max_loc]]
+name = "root-driver-perf-audit-cap"
+files = [
+  "rust/leanker/src/driver.rs",
+  "rust/leanker/src/perf.rs",
+  "rust/leanker/src/audit.rs",
+  "rust/leanker/src/bin/**/*.rs",
+]
+max_lines = 460
+reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (ratchets to <= 350 SLOC)."
+
+[[max_loc]]
+name = "s3-modular-cap"
+files = [
+  "rust/leanker/src/open/**/*.rs",
+  "rust/leanker/src/io/equiv.rs",
+  "rust/leanker/src/io/mangle.rs",
+  "rust/leanker/src/io/cone_scan.rs",
+  "rust/leanker/src/io/lift_parse.rs",
+  "rust/leanker/src/solve/simp.rs",
+  "rust/leanker/src/lang/synth.rs",
+  "rust/leanker/src/lang/inductive.rs",
+  "rust/leanker/src/lang/lexer.rs",
+]
+max_lines = 750
+reason = "Every non-TCB S3 subsystem module is capped at <= 750 Production SLOC."
+
+[[max_loc]]
+name = "test-suite-file-cap"
+files = ["rust/leanker/tests/**/*.rs"]
+max_lines = 600
+reason = "Integration and adversarial test targets stay modular (<= 600 SLOC/file)."
+
+# Monotone Stage-A Legacy Quarantine Ratchets (strictly decrease to 0 and delete upon split):
+
+[[max_loc]]
+name = "legacy-quarantine-lang-mod"
+files = ["rust/leanker/src/lang/mod.rs"]
+max_lines = 89
+reason = "Quarantine ratchet for lang/mod.rs (shrinks to <= 45 SLOC zero-logic facade)."
+
+[[max_loc]]
+name = "legacy-quarantine-nat"
+files = ["rust/leanker/src/nat.rs"]
+max_lines = 643
+reason = "Quarantine ratchet for flat src/nat.rs (migrating to S0 syntax/nat.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-level"
+files = ["rust/leanker/src/level.rs"]
+max_lines = 735
+reason = "Quarantine ratchet for flat src/level.rs (migrating to S0 syntax/{level,name}.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-io-resugar"
+files = ["rust/leanker/src/io/resugar.rs"]
+max_lines = 751
+reason = "Quarantine ratchet for io/resugar.rs (migrating to S3 lang/resugar.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-solve-mod"
+files = ["rust/leanker/src/solve/mod.rs"]
+max_lines = 1075
+reason = "Quarantine ratchet for solve/mod.rs (splitting logic out of mod.rs down to <= 45 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-lang-expr-lower"
+files = ["rust/leanker/src/lang/expr_lower.rs"]
+max_lines = 1092
+reason = "Quarantine ratchet for lang/expr_lower.rs (splitting to <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-lang-parser"
+files = ["rust/leanker/src/lang/parser.rs"]
+max_lines = 1106
+reason = "Quarantine ratchet for lang/parser.rs (splitting to parse_decl.rs & parse_expr.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-io-lift"
+files = ["rust/leanker/src/io/lift.rs"]
+max_lines = 1178
+reason = "Quarantine ratchet for io/lift.rs (splitting & relocating to S3 lang/ <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-solve-linarith"
+files = ["rust/leanker/src/solve/linarith.rs"]
+max_lines = 1240
+reason = "Quarantine ratchet for solve/linarith.rs (extracting simplex.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-lang-lower"
+files = ["rust/leanker/src/lang/lower.rs"]
+max_lines = 1333
+reason = "Quarantine ratchet for lang/lower.rs (splitting to lower_decl.rs & lower_expr.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-solve-ring"
+files = ["rust/leanker/src/solve/ring.rs"]
+max_lines = 1415
+reason = "Quarantine ratchet for solve/ring.rs (extracting poly.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-induct"
+files = ["rust/leanker/src/induct.rs"]
+max_lines = 1571
+reason = "Quarantine ratchet for flat src/induct.rs (migrating to S2 check/{induct,recursor}.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-expr"
+files = ["rust/leanker/src/expr.rs"]
+max_lines = 1734
+reason = "Quarantine ratchet for flat src/expr.rs (migrating to S0 syntax/expr.rs & S1 nbe/val.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-olean"
+files = ["rust/leanker/src/olean.rs"]
+max_lines = 3226
+reason = "Quarantine ratchet for flat src/olean.rs (migrating to S3 io/{olean,pack}.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-env"
+files = ["rust/leanker/src/env.rs"]
+max_lines = 3359
+reason = "Quarantine ratchet for flat src/env.rs (migrating to S0 syntax/theory.rs & S1 nbe/{stack,memo}.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-tc"
+files = ["rust/leanker/src/tc.rs"]
+max_lines = 3811
+reason = "Quarantine ratchet for flat src/tc.rs (migrating to S1 nbe/whnf.rs & S2 check/{conv,infer,checker}.rs <= 550 SLOC)."
+
+[[max_loc]]
+name = "legacy-quarantine-import"
+files = ["rust/leanker/src/import.rs"]
+max_lines = 3953
+reason = "Quarantine ratchet for flat src/import.rs (migrating to S3 io/{dag,chunk,ndjson,dtree}.rs <= 750 SLOC)."
+
+[[max_loc]]
+name = "universal-src-backstop"
+files = ["rust/leanker/src/**/*.rs"]
+max_lines = 3953
+reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src/; ratchets down to 750 as quarantine entries delete."

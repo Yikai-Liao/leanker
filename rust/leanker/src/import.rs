@@ -4200,31 +4200,32 @@ mod tests {
             br#"{"ie":8,"natVal":"18446744073709551615"}"#,
             br#"{"strVal":"plain","ie":9}"#,
         ];
-        let mut fast = ImporterSession::new();
-        let mut slow = ImporterSession::new();
+        let mut direct = ImporterSession::new();
+        let mut linewise = ImporterSession::new();
         let mut scratch = Vec::new();
         for &record in records {
             let mut words = Vec::new();
             let scanned = scan_line(record, 0, &mut words).unwrap();
-            fast.apply_scanned(scanned, record, &words, &mut Vec::new(), &mut scratch)
+            direct
+                .apply_scanned(scanned, record, &words, &mut Vec::new(), &mut scratch)
                 .unwrap();
             for_each_ndjson_line(record, &mut scratch, |_, c| {
-                slow.ingest_record(c, &mut Vec::new()).unwrap();
+                linewise.ingest_record(c, &mut Vec::new()).unwrap();
                 Ok(())
             })
             .unwrap();
         }
         assert_eq!(
-            (fast.name_map.identity_len, &fast.name_map.dense),
-            (slow.name_map.identity_len, &slow.name_map.dense)
+            (direct.name_map.identity_len, &direct.name_map.dense),
+            (linewise.name_map.identity_len, &linewise.name_map.dense)
         );
         assert_eq!(
-            (fast.level_map.identity_len, &fast.level_map.dense),
-            (slow.level_map.identity_len, &slow.level_map.dense)
+            (direct.level_map.identity_len, &direct.level_map.dense),
+            (linewise.level_map.identity_len, &linewise.level_map.dense)
         );
         assert_eq!(
-            (fast.expr_map.identity_len, &fast.expr_map.dense),
-            (slow.expr_map.identity_len, &slow.expr_map.dense)
+            (direct.expr_map.identity_len, &direct.expr_map.dense),
+            (linewise.expr_map.identity_len, &linewise.expr_map.dense)
         );
         for &record in records {
             for end in 0..record.len() {

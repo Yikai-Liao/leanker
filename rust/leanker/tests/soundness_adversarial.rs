@@ -1048,7 +1048,7 @@ class TempPair(lk.Struct):
 // ============================================================================
 
 #[test]
-fn positive_solvers_struct_and_match_under_dct8_gc_pressure() {
+fn positive_solvers_struct_and_match_under_arena_rollback_pressure() {
     let mut env = build_comm_ring_test_env();
     let mut masks = HashMap::new();
     let mut ax_names = Vec::new();

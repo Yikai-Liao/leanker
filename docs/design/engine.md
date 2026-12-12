@@ -1,20 +1,37 @@
 # Engine Architecture
 
-`leanker` separates its formal verification engine into a `#![forbid(unsafe_code)]` **Soundness TCB** (`nat.rs`, `level.rs`, `expr.rs`, `env.rs`, `induct.rs`, `tc.rs`) and a modular **Certifying Toolchain** (`import.rs`, `olean.rs`, `lang/`, `solve/`, `io/`).
+`leanker` separates its `#![forbid(unsafe_code)]` formal verification engine into a **Soundness TCB** (`<= 5,400` target Production SLOC) and an untrusted **Certifying Toolchain**, governed mechanically by [`policy.toml`](../../policy.toml) under **Paradigm P3 (Algebraic Data-Oriented Functional Core)**.
 
-## 1. Compact De Bruijn Syntax Arena and Dual-Tier NbE Value Bank
+## 1. Stratified Narrow-Waist Architecture and Paradigm P3
 
-- **16-Byte Alpha-Invariant `ExprEntry` + 63-Bit Free-`BVar` Mask (`expr.rs`)**: Every admitted CIC syntax node (`BVar`, `FVar`, `Sort`, `Const`, `App`, `Lam`, `Pi`, `Let`, `Lit`, `Proj`) occupies 16 bytes in `ExprArena` (`stria` SIMD intern tables) paired with an 8-byte exact free-`BVar` bitmask (`bvar_mask63`) and precomputed `loose_bvar_range`, `has_fvar`, and `has_level_param` summary bits. Binder names are erased from `Lam`/`Pi`/`Let` hash-consing keys so alpha-equivalent sub-DAGs share one `u32` `ExprId`.
-- **Dual-Tier Normalization-by-Evaluation (`ValueBank` with `OPEN_BIT`, `expr.rs` & `env.rs`)**: Closed values (`Tier 0`) persist across declarations within a worker session, while open/binder-scoped values (`Tier 1`, tagged by bit 30 `OPEN_BIT`) recycle in `O(1)` when the `4 MiB` per-scope open watermark triggers without invalidating closed values or closed conversion verdicts.
-- **Single-Table `Environment` and `EnvMark` Rollback (`env.rs`, `driver.rs`)**: `NameArena`, `ConstantInfo`, and `DeclSigMeta` use flat `stria` tables. Once a foundation library is verified and sealed (`seal_shared`), interactive `lk.check` / `lk.verify` sessions roll back delta constants and names via `env.rollback(&base_mark)` in microseconds.
+Every newly extracted module conforms to the 4-stratum DAG (`S0 -> S1 -> S2 -> S3`), while remaining flat root modules (`nat.rs`, `level.rs`, `expr.rs`, `env.rs`, `induct.rs`, `tc.rs`, `import.rs`, `olean.rs`) sit under strictly decreasing `legacy-quarantine-*` SLOC ratchets in `policy.toml` until emptied and deleted:
 
-## 2. Unified Batched Verification and Zero-Distortion Kirchhoff Telemetry (`import.rs`, `perf.rs`)
+1. **`S0 syntax/` (`mod, nat, level, name, expr, theory`; TCB `<= 1,800` SLOC, `<= 550` SLOC/file)**:
+   - Pure closed De Bruijn syntax (`16`-byte alpha-invariant `ExprEntry` + `8`-byte `bvar_mask63` and `loose_bvar_range`), BigNat literal algebra, universe level decision procedure, and append-only `Theory`.
+   - Entry-validated `WfExpr` (`mint_wf_expr`) and sealed `VerifiedDecl` (`seal_verified`, callable only by `check/checker.rs`).
+2. **`S1 nbe/` (`mod, val, stack, memo, whnf, dtree`; TCB `<= 1,700` SLOC, `<= 550` SLOC/file)**:
+   - Policy-free operational reduction VM over read-only `&Theory` and worker-local `NbeState` (zero CIC typing judgments, zero upward `perf` imports).
+   - Unboxed MSB `ValId(u32)` immediates (`VConst0`, `VLocal0`, `VSort`, small `Nat`) + birth-time `OPEN_BIT` (`bit 30`) `[ValTier; 2]` split, flat LIFO `EvalStack`, 4 worker-local `MemoTables`, and 6-condition `verify_dtree` bytecode validator.
+3. **`S2 check/` (`mod, conv, infer, induct, recursor, checker`; TCB `<= 1,900` SLOC, `<= 550` SLOC/file)**:
+   - Defines **zero** mutable state structs of its own. Pure CIC judgments ordered acyclically (`conv <- infer <- {induct, recursor} <- checker`), with tentative inductive blocks isolated in `Tier 1` (`OPEN_BIT = 1`) and purged on rollback.
+4. **`S3` Peer Subsystems (`<= 6,000` SLOC total, `<= 750` SLOC/file)**:
+   - `io/` (NDJSON, `.olean`, packed `.leanker`, causal-cone DAG scheduler, `dtree` compiler, and `equiv.rs` external differential auditor; `io -> {S0..S2}`), `open/` (thread-local MSB-tagged `OpenExprBank` + commit-time `zonk` lowering; `open -> {S0..S2}`), `solve/` (certifying `simp`, `ring`, `linarith` tactics over `u32` scratch arenas; `solve -> {S0..S2, open}`), and `lang/` (Python 3.12+ frontend and surface resugar/lifter; `lang -> {S0..S2, open, solve}`).
 
-- **Single Batched Execution Loop**: Single-threaded (`-j1`), multi-worker (`-jN`), and profiled (`--profile`) runs execute one identical batched verification loop (`worker.with_tc` for bodies/axioms and an isolated `ind_worker` session for inductive blocks so temporary local constants never trigger global `verdicts` clears).
-- **Kirchhoff Flow-Conserved NbE Gates (`--features tc-stats`)**: Compile-time boundary counters partition every `eval_raw`, `infer_raw`, `check_term`, and `env_projects` transition into mutually exclusive, exhaustive buckets verified by `TcCounters::assert_conservation()` (`0` residual), surfacing derived diagnostic ratios (`ptr_eq` 1-cycle hit rate, `OpenAppSlot` environment-mismatch thrash, neutral hash-consing hit rate, and spine copy amplification) with zero overhead in default release builds.
+### Paradigm P3 Grammar (Values + Passive Lifetime-Free Stores + Module Free Functions)
 
-## 3. Certifying Python Frontend, Algebraic Solvers, and Resugarer (`lang/`, `solve/`, `io/`)
+- **Values (`Copy` `u32` handles and `*View<'a>` enums)**: Expose only `const fn` / by-value bit projections (`val.is_open()`, `ValId::const0(decl)`).
+- **Passive Stores (`Theory`, `NbeState`, `OpenCtx`)**: Carry **zero** lifetime parameters (`struct Foo<'a>` engine/cursor wrappers are banned) and hold no nested store references.
+- **Stateless Module Free Functions**: Every multi-table lookup, reduction, universe decision, and CIC judgment is a module-scoped free function `stratum::verb(theory: &Theory, st: &mut NbeState, ...)` over explicit disjoint borrows.
 
-- **Domain-Agnostic Python 3.12+ Frontend (`lang/`)**: Lowers restricted `lk.Struct` records, closed `type U = A | B` unions + `match/case`, `@lk.prop` propositions, `@lk.theorem(implements=...)`, lexical `with lk.using(dict):` dictionary scopes, and `DeclSigMeta`-backed implicit/instance synthesis into explicit CIC terms over `ScopedTcSession`.
-- **Certifying Solvers (`solve/`)**: `prove_refl`, `prove_simp`, `prove_ring`, and `prove_linarith` emit explicit CIC proof terms (`ExprId`) verified end-to-end by the kernel `TypeChecker`.
-- **Direct-on-`ExprArena` Resugarer (`io/resugar.rs`)**: Performs single-pass DAG CSE and structural resugaring directly over `ExprArena` + `DeclSigMeta` and emits `# pyright: strict`-compatible `.pyi` stubs.
+## 2. Deterministic Zero-GC Memory Lifetimes
+
+`leanker` uses **zero** tracing GC or `mmap` virtual cages (`0` `unsafe` lines across the workspace):
+
+- **Permanent Closed Theory (`S0`)**: Immutable hash-consed `stria` tables with prefix-watermark rollback (`EnvMark` / `TheoryMark`) for interactive sessions.
+- **Dual-Tier Worker NbE Arena (`S1`)**: Closed evaluations (`Tier 0`, `OPEN_BIT == 0`) satisfy Closed Subject Reduction (`0` `Tier 0 -> Tier 1` edges) and persist up to a `32 MiB` per-worker epoch cap; binder-dependent values (`Tier 1`, `OPEN_BIT == 1`) never escape declaration verification and truncate in `O(1)` at declaration boundaries once exceeding `4 MiB`.
+- **Tactic Scratch Arenas (`S3`)**: Algebraic solvers (`ring`, `linarith`, `simp`) run on flat `u32`-indexed `Vec` tables cleared in `O(1)` after emitting a closed kernel proof term.
+
+## 3. Distortion-Free Batched Verification and Kirchhoff Telemetry (`--profile`, `--features tc-stats`)
+
+- **Identical Batched Execution Path**: Single-threaded (`-j1`), multi-worker (`-jN`), and profiled (`--profile`) verification share one batched execution loop (`ind_worker` isolates tentative inductive blocks from main worker caches), eliminating Heisenberg profiling distortion.
+- **Conserved NbE Flow Accounting (`--features tc-stats`)**: Passive write-only `u64` counters partition every `eval`, `infer`, `check_term`, and `env_projects` transition into mutually exclusive, exhaustive buckets verified by `TcCounters::assert_conservation()` (`residual == 0`), with zero overhead in default release builds.

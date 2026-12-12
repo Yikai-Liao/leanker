@@ -1,9 +1,9 @@
 # Conformance and Soundness Specification
 
-`leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a strict two-tier De Bruijn architecture:
+`leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a `#![forbid(unsafe_code)]` stratified narrow-waist architecture:
 
-- **Layer 0 Soundness TCB (`nat`, `level`, `expr`, `env`, `induct`, `tc`, and `io/equiv.rs`)**: `#![forbid(unsafe_code)]`, zero external `crates.io` dependencies, responsible for well-formedness, universe algebra, inductive positivity/elimination, definitional equality, and anti-masking equivalence auditing.
-- **Layer 1 Certifying Toolchain (`lang`, `solve`, `io/lift`, `io/resugar`, `olean`, `import`, `driver`)**: untrusted term producers and format readers; every constant produced by Layer 1 must pass Layer 0 before admission into `Environment`.
+- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/` — migrating from `nat`, `level`, `expr`, `env`, `induct`, `tc`; target `<= 5,400` Production SLOC)**: deterministic, pure safe Rust with zero upward imports from I/O, tactics, or surface frontends; sole trust anchor for well-formedness, universe algebra, NbE operational reduction, definitional equality, and inductive positivity/elimination.
+- **Certifying Toolchain and Differential Auditors (`S3 io/`, `open/`, `solve/`, `lang/`, plus `driver` and `perf` — migrating from `import`, `olean`, `io`, `solve`, `lang`)**: untrusted term producers, wire decoders, and external anti-masking equivalence auditors (`io/equiv.rs`); every declaration must pass TCB well-formedness and CIC typing before admission.
 
 ## 1. Universe Algebra (`level.rs`, `tc.rs`)
 
@@ -30,7 +30,7 @@
 ## 4. Definitional Equality, Proof Irrelevance, and Anti-Masking (`tc.rs`, `io/equiv.rs`)
 
 1. **Reduction and proof irrelevance**: `is_def_eq` decides beta, delta (respecting `Reducibility` hints and `Theorem`/`Opaque` opacity barriers), zeta (`let`), iota (recursor rules), structure eta, `Proj` reduction, `Quot.lift` (`Quot.mk`), kernel `Nat` literal arithmetic, and **proof irrelevance** (any two inhabitants `p, q : P` where `P : Prop` are definitionally equal).
-2. **Scoped open-term invariance (`ScopedTcSession`)**: `TypeChecker` public entry points require `loose_bvar_range == 0`. `ScopedTcSession` opens bound variables into fresh high-bit `FVarId`s (`1 << 31 | slot`) when pushing binders and abstracts them back on exit while preserving `closed_whnf`, `closed_infer`, and `equiv` caches across scopes (`FVar`-free terms remain valid across `pop_binder`).
+2. **Dual-tier open/closed NbE isolation**: Closed global declarations evaluate in `Tier 0` (`OPEN_BIT == 0`), while binder-opened local variables and tentative inductive block constants route at birth to `Tier 1` (`OPEN_BIT == 1`) and truncate in `O(1)` at declaration boundaries without polluting closed caches or conversion verdicts.
 3. **Anti-masking equivalence auditing (`io/equiv.rs`)**:
    - `audit_against_challenge_ndjson` loads the trusted challenge environment independently, imports the candidate's target type into the verified solution environment, checks `is_def_eq(candidate_ty, target_ty)` across a fresh `TypeChecker`, verifies `DeclKind::Theorem` and `Safety::Safe`, and checks that the transitive axiom bitmask is a subset of `permitted_axioms` (`sorryAx` and `UNSAFE_OR_PARTIAL_BIT` are unconditionally rejected).
    - `audit_strict_olean_equivalence` decodes upstream Lean 4 `.olean` binaries directly and certifies `typeDefEq` and `valueDefEq` for every target and withheld declaration.

@@ -22,7 +22,7 @@ use crate::env::{
     WfCache,
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId};
-use crate::import::{CheckOptions, CheckReport, check_batches};
+use crate::import::{CheckOptions, CheckReport, VerifiedExport, check_batches};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
@@ -1783,17 +1783,10 @@ fn decl_ns(env: &Environment, mut id: NameId) -> NameId {
 }
 
 fn verify_loaded_modules(
-    modules: &[LoadedModule],
-    opts: &CheckOptions,
-) -> Result<CheckReport, KernelError> {
-    verify_loaded_modules_with_env(Environment::new(), modules, opts)
-}
-
-fn verify_loaded_modules_with_env(
     mut env: Environment,
     modules: &[LoadedModule],
     opts: &CheckOptions,
-) -> Result<CheckReport, KernelError> {
+) -> Result<VerifiedExport, KernelError> {
     let slice_vecs: Vec<Vec<&[u8]>> = modules
         .iter()
         .map(|m| m.parts.iter().map(Vec::as_slice).collect())
@@ -1861,40 +1854,8 @@ fn verify_loaded_modules_with_env(
         })?;
     }
 
-    let axioms = env.axiom_names();
-    if let Some(ref allowed) = opts.allowed_axioms {
-        for ax in &axioms {
-            if !allowed.iter().any(|a| a == ax) {
-                return Err(KernelError::new(
-                    Some(ax.clone()),
-                    "unauthorized axiom used outside manifest whitelist",
-                ));
-            }
-        }
-    }
-    for req in &opts.required_constants {
-        let nid = env.names.parse_dotted(req);
-        match env.get(nid) {
-            Some(info) if info.safety == Safety::Safe && !matches!(info.kind, DeclKind::Axiom) => {}
-            Some(_) => {
-                return Err(KernelError::new(
-                    Some(req.clone()),
-                    "required constant must be a Safe non-axiom definition or theorem",
-                ));
-            }
-            None => {
-                return Err(KernelError::new(
-                    Some(req.clone()),
-                    "required constant missing from verified environment",
-                ));
-            }
-        }
-    }
-    Ok(CheckReport {
-        constants: env.len(),
-        declarations: decl_count,
-        axioms,
-    })
+    let report = opts.report(&env, decl_count)?;
+    Ok(VerifiedExport { env, report })
 }
 
 fn normalize_base_olean(path: &Path) -> PathBuf {
@@ -2809,10 +2770,11 @@ fn topo_collect_active(
 }
 
 fn verify_olean_cone(
+    env: Environment,
     norm_paths: &[PathBuf],
     roots: &[PathBuf],
     opts: &CheckOptions,
-) -> Result<CheckReport, KernelError> {
+) -> Result<VerifiedExport, KernelError> {
     let workers = if opts.jobs > 0 {
         opts.jobs
     } else {
@@ -2820,7 +2782,7 @@ fn verify_olean_cone(
     };
     let rt = UnifiedRuntime::new(workers);
     let mut cb = ConeBuilder {
-        env: Environment::new(),
+        env,
         roots: roots.to_vec(),
         slots: Vec::new(),
         path_to_mid: HashMap::new(),
@@ -2983,12 +2945,21 @@ fn verify_olean_cone(
         });
     }
 
-    verify_loaded_modules_with_env(cb.env, &loaded, opts)
+    verify_loaded_modules(cb.env, &loaded, opts)
 }
 
 /// Verifies a standalone single-file `.olean` byte buffer directly via [`flexser::OleanArchive`].
 pub fn check_olean_bytes(bytes: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+    Ok(load_olean_bytes(bytes, opts, None)?.report)
+}
+
+pub(crate) fn load_olean_bytes(
+    bytes: &[u8],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, KernelError> {
     verify_loaded_modules(
+        Environment::for_import(syntax, 4096),
         &[LoadedModule {
             label: "<memory.olean>".to_owned(),
             parts: vec![bytes.to_vec()],
@@ -3005,6 +2976,15 @@ pub fn check_olean_paths(
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
 ) -> Result<CheckReport, KernelError> {
+    Ok(load_olean_paths(paths, extra_roots, opts, None)?.report)
+}
+
+fn load_olean_paths(
+    paths: &[PathBuf],
+    extra_roots: &[PathBuf],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, KernelError> {
     if paths.is_empty() {
         return Err(KernelError::new(None, "no .olean files provided"));
     }
@@ -3035,12 +3015,13 @@ pub fn check_olean_paths(
             keep: None,
         });
     }
+    let env = Environment::for_import(syntax, 4096);
     if !any_imports {
-        return verify_loaded_modules(&standalone_loaded, opts);
+        return verify_loaded_modules(env, &standalone_loaded, opts);
     }
     drop(standalone_loaded);
     if any_root_consts {
-        return verify_olean_cone(&norm_paths, &roots, opts);
+        return verify_olean_cone(env, &norm_paths, &roots, opts);
     }
 
     let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =
@@ -3059,7 +3040,7 @@ pub fn check_olean_paths(
             &mut modules,
         )?;
     }
-    verify_loaded_modules(&modules, opts)
+    verify_loaded_modules(env, &modules, opts)
 }
 
 /// Auto-detects `.olean` bundles (resolving multi-part `.olean.private` and transitive imports),
@@ -3069,9 +3050,18 @@ pub fn check_path_auto(
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
 ) -> Result<CheckReport, KernelError> {
+    Ok(load_path(path, extra_roots, opts, None)?.report)
+}
+
+pub(crate) fn load_path(
+    path: &Path,
+    extra_roots: &[PathBuf],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, KernelError> {
     let s = path.to_string_lossy();
     if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
-        return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
+        return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
     }
     let mut probe = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
@@ -3093,17 +3083,17 @@ pub fn check_path_auto(
     drop(probe);
     let head = &head_buf[..filled];
     if flexser::is_olean_bytes(head) {
-        return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
+        return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
     }
     if head.starts_with(&crate::import::LEANKER_MAGIC) {
         let bytes = fs::read(path).map_err(|e| {
             KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
         })?;
-        return crate::import::check_leanker_frame(&bytes, opts);
+        return crate::import::load_bytes(&bytes, opts, syntax);
     }
     let file = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
     let file_len = file.metadata().map_or(0, |m| m.len());
     let reader = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
-    crate::import::check_ndjson_reader_sized(reader, file_len, opts)
+    crate::import::load_ndjson_reader(reader, file_len, opts, syntax)
 }

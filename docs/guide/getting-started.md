@@ -4,10 +4,12 @@ The Rust executable accepts Lean export NDJSON, packed `.leanker` frames and sup
 
 ```sh
 cargo build --locked -p leanker --bin leanker
-target/debug/leanker check --jobs 1 --allow-axioms '' --require PropId proofs/prop_id.leanker
+target/debug/leanker audit --against proofs/prop_id.claim.ndjson --jobs 1 --require PropId proofs/prop_id.leanker
 ```
 
-The [sample](../../proofs/prop_id.leanker) contains the identity proof `∀ P : Prop, P → P`. Expect one declaration, one constant and zero axioms. Replacing `PropId` with `Missing` exercises rejection. An empty axiom list forbids all imported axioms. Omitting the option leaves the list unrestricted.
+The [sample](../../proofs/prop_id.leanker) contains the identity proof `∀ P : Prop, P → P`. Expect one declaration, one constant and zero axioms. Replacing `PropId` with `Missing` exercises rejection. The [reference](../../proofs/prop_id.claim.ndjson) states what to prove. Protect the reference separately from the candidate. A reviewer can approve its signature before a proof exists. Never generate the expected statement from the candidate during verification.
+
+`audit` requires a reference and at least one target. It accepts a different valid proof of the same statement. It rejects a different proposition under the same name, a definition in place of a theorem, or a changed supporting definition. Candidate axioms are forbidden by default. To permit one, declare it with its type in the reference and pass its name in `--allow-axioms`. See [the audit contract](../../conformance/semantics.md#claim-audits) for supported declarations and scope.
 
 ## Use the CLI from Python
 
@@ -18,7 +20,8 @@ import json
 import subprocess
 
 run = subprocess.run(
-    ["target/debug/leanker", "check", "--json", "--jobs", "1",
+    ["target/debug/leanker", "audit", "--against", "proofs/prop_id.claim.ndjson",
+     "--json", "--jobs", "1",
      "--allow-axioms", "", "--require", "PropId", "proofs/prop_id.leanker"],
     capture_output=True, text=True, check=True,
 )
@@ -28,7 +31,7 @@ print(result["ok"], result["declarations"], result["axioms"])
 
 Expected output is `True 1 []`. A failed check exits with code 1. With `check=True` inspect `CalledProcessError.stdout` for a JSON diagnostic. Invalid CLI options can exit with code 2 and diagnostics on standard error.
 
-`--require` checks for a safe non-axiom declaration by name. A different valid theorem can carry the same name. The proposed [claim audit](../design/checked-claims.md) describes the stronger check a consumer needs to rely on a specific proposition.
+For a general import check, `leanker check --require PropId proofs/prop_id.leanker` checks the submitted declaration by name. This accepts other valid statements under the same name. With `check`, omitting `--allow-axioms` leaves axioms unrestricted and an empty list forbids them. JSON reports identify the mode as `check` or `audit`.
 
 ## Use the Rust library
 

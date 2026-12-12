@@ -1,0 +1,7 @@
+{"in":1,"str":{"pre":0,"str":"PropId"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+{"axiom":{"name":1,"levelParams":[],"type":4,"isUnsafe":false}}

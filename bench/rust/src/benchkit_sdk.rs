@@ -32,6 +32,8 @@ pub(crate) trait Kernel {
     fn verify(&mut self, batch: usize) -> VerifyResult;
 }
 
+type Prepare = dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>;
+
 pub(crate) struct CaseDef {
     pub id: String,
     pub operation: String,
@@ -39,7 +41,7 @@ pub(crate) struct CaseDef {
     pub work_units: u64,
     pub unit: String,
     pub columns: Vec<String>,
-    pub prepare: Box<dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>>,
+    pub prepare: Box<Prepare>,
 }
 
 #[derive(Clone)]

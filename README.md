@@ -13,14 +13,14 @@
 ## Try it
 
 ```sh
-cargo run --locked -p leanker --bin leanker -- check --jobs 1 --allow-axioms '' --require PropId proofs/prop_id.leanker
+cargo run --locked -p leanker --bin leanker -- audit --against proofs/prop_id.claim.ndjson --jobs 1 --require PropId proofs/prop_id.leanker
 ```
 
 The [getting started guide](docs/guide/getting-started.md) explains this check, calling the CLI from Python and working with packed exports. The executable checks exported terms. To elaborate Lean source, use the matching Lean toolchain.
 
 ## Status
 
-The repository contains a Rust library and the `leanker` executable. The [Python authoring front end](docs/design/lk-proposal.md) and [independent claim audit](docs/design/checked-claims.md) are proposals. See [the roadmap](ROADMAP.md) for the proposed first Python release.
+Use `check` to verify an export and `audit` to verify a theorem against an independent reference. The [Python authoring front end](docs/design/lk-proposal.md) and [binding claims to a running program](docs/design/checked-claims.md) remain proposals. See [the roadmap](ROADMAP.md) for the proposed first Python release.
 
 ## Learn more
 

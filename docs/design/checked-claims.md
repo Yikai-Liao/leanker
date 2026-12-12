@@ -1,6 +1,6 @@
 # Checking the claim that a caller intended
 
-**Proposal for `lk audit`.** The existing [checker](../guide/getting-started.md) checks the type of a submitted proof against its submitted declaration. A consumer also needs to know whether that declaration proves the statement it commissioned, about the artifact it actually used. Keep those decisions separate.
+**Current scope.** [`leanker audit`](../../conformance/semantics.md#claim-audits) checks separately supplied propositions and the pinned context. Per-root dependency evidence, cached trust summaries and binding to a deployed program remain proposals. The existing [checker](../guide/getting-started.md) checks the type of a submitted proof against its submitted declaration. A consumer also needs to know whether that declaration proves the statement it commissioned, about the artifact it actually used. Keep those decisions separate.
 
 ## One author per fact
 
@@ -14,9 +14,9 @@
 
 Keep expected behavior independent of the implementation. For example, deriving both a comparison and its reference from the same conversion routine would preserve the same rounding error in both. A change to an optimization must be checkable with the specification unchanged. Regenerating the expected statement from each candidate would defeat the audit.
 
-## One check across formats
+## Extending the current audit
 
-Extend the existing [architecture proposal](lk-proposal.md) with one operation shared by the CLI and future Python surface. NDJSON, packed exports and `.olean` imports feed the same kernel-level decision. Keep the current `--require` name filter for callers who need it.
+Extend the existing Rust and CLI audit to the [proposed Python surface](lk-proposal.md). NDJSON, packed exports and `.olean` imports feed the same kernel-level decision. Keep the current `--require` name filter for callers who need it.
 
 | Input or result | Contract |
 |---|---|

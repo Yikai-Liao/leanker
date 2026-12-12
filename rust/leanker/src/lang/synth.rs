@@ -9,6 +9,7 @@ use crate::lang::lower::{LowerCtx, UsingDict};
 use crate::lang::parser::{BinOp, CallArg, Expr, UnaryOp};
 use crate::lang::{CompileError, Span};
 use crate::level::{LevelArena, LevelData, LevelId, NameId};
+use crate::syntax::{format_name, lookup_dotted_name};
 use crate::tc::ScopedTcSession;
 
 impl<'a> LowerCtx<'a> {
@@ -182,7 +183,7 @@ impl<'a> LowerCtx<'a> {
                         Some(sp),
                         format!(
                             "`{}` applied to too many arguments",
-                            sess.tc.env.names.display(cid)
+                            format_name(&sess.tc.env.names, cid)
                         ),
                     ));
                 };
@@ -197,7 +198,7 @@ impl<'a> LowerCtx<'a> {
                         format!(
                             "cannot synthesize implicit parameter #{} of `{}`",
                             slot_k + 1,
-                            sess.tc.env.names.display(cid)
+                            format_name(&sess.tc.env.names, cid)
                         ),
                     ));
                 };
@@ -369,7 +370,7 @@ pub(super) fn resolve_instance_open(
     if let ExprKind::Const(cls_id, _) = sess.tc.exprs.kind(thead)
         && let Some(&carrier_open) = targs.first()
     {
-        let cls_nm = sess.tc.env.names.display(cls_id);
+        let cls_nm = format_name(&sess.tc.env.names, cls_id);
         let mut cargs = Vec::new();
         let mut chead = sess.tc.exprs.unfold_apps(carrier_open, &mut cargs);
         if !matches!(sess.tc.exprs.kind(chead), ExprKind::Const(_, _))
@@ -379,9 +380,9 @@ pub(super) fn resolve_instance_open(
             chead = sess.tc.exprs.unfold_apps(cw, &mut cargs);
         }
         if let ExprKind::Const(ccid, _) = sess.tc.exprs.kind(chead) {
-            let cnm = sess.tc.env.names.display(ccid);
+            let cnm = format_name(&sess.tc.env.names, ccid);
             for direct in [format!("{cnm}.inst{cls_nm}"), format!("inst{cls_nm}{cnm}")] {
-                if let Some(id) = sess.tc.env.names.lookup_dotted(&direct)
+                if let Some(id) = lookup_dotted_name(&sess.tc.env.names, &direct)
                     && sess.tc.env.contains(id)
                 {
                     let e = sess.tc.exprs.mk_const(&sess.tc.levels, id, &[]);
@@ -406,7 +407,7 @@ pub(super) fn resolve_instance_open(
             ];
             for rb in RICH_BASES {
                 for cand_nm in [format!("{cnm}.inst{rb}"), format!("inst{rb}{cnm}")] {
-                    if let Some(id) = sess.tc.env.names.lookup_dotted(&cand_nm)
+                    if let Some(id) = lookup_dotted_name(&sess.tc.env.names, &cand_nm)
                         && sess.tc.env.contains(id)
                     {
                         let e = sess.tc.exprs.mk_const(&sess.tc.levels, id, &[]);
@@ -453,8 +454,8 @@ fn project_superclass_open(
         .first()
         .copied()
         .unwrap_or(LevelArena::ZERO);
-    let src = sess.tc.env.names.display(sid);
-    let dst = sess.tc.env.names.display(did);
+    let src = format_name(&sess.tc.env.names, sid);
+    let dst = format_name(&sess.tc.env.names, did);
     if src == dst {
         return Some(inst_open);
     }
@@ -554,7 +555,7 @@ fn project_superclass_open(
             let mut cur = inst_open;
             let mut ok = true;
             for &step in &ch[si..=ei] {
-                let Some(pid) = sess.tc.env.names.lookup_dotted(step) else {
+                let Some(pid) = lookup_dotted_name(&sess.tc.env.names, step) else {
                     ok = false;
                     break;
                 };
@@ -576,7 +577,7 @@ fn project_superclass_open(
     }
 
     let direct = format!("{src}.to{dst}");
-    let pid = sess.tc.env.names.lookup_dotted(&direct)?;
+    let pid = lookup_dotted_name(&sess.tc.env.names, &direct)?;
     if !sess.tc.env.contains(pid) {
         return None;
     }

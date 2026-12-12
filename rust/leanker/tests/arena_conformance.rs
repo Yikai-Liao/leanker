@@ -213,8 +213,8 @@ fn wasm_budget_512kib_stack_handles_50k_deep_terms() {
             sess.ingest_ndjson(seed, &CheckOptions::default())
                 .expect("seed env");
             let mut env = sess.env;
-            let p_name = env.names.parse_dotted("P");
-            let wrap_name = env.names.parse_dotted("wrap");
+            let p_name = leanker::syntax::intern_dotted_name(&mut env.names, "P");
+            let wrap_name = leanker::syntax::intern_dotted_name(&mut env.names, "wrap");
             let p_const = env.exprs.mk_const(&env.levels, p_name, &[]);
             let p_to_p = env.exprs.mk_pi(0, BinderInfo::Default, p_const, p_const);
             let wrap_c = env.exprs.mk_const(&env.levels, wrap_name, &[]);

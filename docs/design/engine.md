@@ -7,7 +7,7 @@
 Every newly extracted module conforms to the 4-stratum DAG (`S0 -> S1 -> S2 -> S3`), while remaining flat root modules (`level.rs`, `expr.rs`, `env.rs`, `induct.rs`, `tc.rs`, `import.rs`, `olean.rs`) sit under strictly decreasing `legacy-quarantine-*` SLOC ratchets in `policy.toml` until emptied and deleted:
 
 1. **`S0 syntax/` (`mod, nat, level, name, expr, theory`; TCB `<= 1,800` SLOC, `<= 550` SLOC/file)**:
-   - Pure closed De Bruijn syntax (`16`-byte alpha-invariant `ExprEntry` + `8`-byte `bvar_mask63` and `loose_bvar_range`), BigNat literal algebra, universe level decision procedure, and append-only `Theory`.
+   - Pure closed De Bruijn syntax (`16`-byte alpha-invariant `ExprEntry` + `8`-byte `bvar_mask63` and `loose_bvar_range`), TLS-free `NatLit` BigNat algebra (`syntax/nat.rs`), contiguous UTF-8 slab hierarchical `NameBank` (`syntax/name.rs` with iterative `O(depth)` `format_name` and tombstone-free `rewind_names`), universe level decision procedure, and append-only `Theory`.
    - Entry-validated `WfExpr` (`mint_wf_expr`) and sealed `VerifiedDecl` (`seal_verified`, callable only by `check/checker.rs`).
 2. **`S1 nbe/` (`mod, val, stack, memo, whnf, dtree`; TCB `<= 1,700` SLOC, `<= 550` SLOC/file)**:
    - Policy-free operational reduction VM over read-only `&Theory` and worker-local `NbeState` (zero CIC typing judgments, zero upward `perf` imports).

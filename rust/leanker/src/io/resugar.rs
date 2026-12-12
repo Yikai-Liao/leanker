@@ -18,7 +18,7 @@ use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
 use crate::level::{LevelArena, LevelData, LevelId, NameId};
-use crate::syntax::{NatLit, nat_div_rem};
+use crate::syntax::{NatLit, format_name, lookup_dotted_name, nat_div_rem};
 
 const STRUCTURED_NODE_CAP: usize = 96;
 
@@ -45,7 +45,7 @@ pub fn generate_pyi_stubs(env: &Environment, targets: &[String]) -> String {
         targets.to_vec()
     };
     for raw in &names_to_emit {
-        let Some(nid) = env.names.lookup_dotted(raw) else {
+        let Some(nid) = lookup_dotted_name(&env.names, raw) else {
             continue;
         };
         let Some(info) = env.get(nid) else {
@@ -73,7 +73,7 @@ fn collect_stub_params(env: &Environment, nid: NameId, mut ty: ExprId) -> Vec<St
             .and_then(|m| m.params.get(idx).copied())
             .map_or((p_name, p_bi), |pm| (pm.name, pm.bi));
         let raw = if nm_id != 0 {
-            env.names.display(nm_id)
+            format_name(&env.names, nm_id)
         } else {
             format!("arg_{idx}")
         };
@@ -137,7 +137,7 @@ fn try_resugar_structured_decl(
             });
         let dom_py = render_clean_expr(env, pdom, &scope_names, &mut used_names)?;
         let raw_nm = if pm.name != 0 {
-            env.names.display(pm.name)
+            format_name(&env.names, pm.name)
         } else {
             format!("p_{idx}")
         };
@@ -157,7 +157,7 @@ fn try_resugar_structured_decl(
 
     let ty_py = render_clean_expr(env, ty, &scope_names, &mut used_names)?;
     let val_py = render_clean_expr(env, val, &scope_names, &mut used_names)?;
-    let raw_name = env.names.display(decl.info.name);
+    let raw_name = format_name(&env.names, decl.info.name);
 
     match &decl.info.kind {
         DeclKind::Theorem => {
@@ -208,7 +208,7 @@ fn render_clean_expr(
             py_escape_str(env.exprs.string(sid))
         )),
         ExprKind::Const(name, sl) => {
-            let nstr = py_escape_str(&env.names.display(name));
+            let nstr = py_escape_str(&format_name(&env.names, name));
             let lvls = env.exprs.level_slice(sl);
             if lvls.is_empty() {
                 Some(format!("lk._raw.const({nstr})"))
@@ -221,7 +221,7 @@ fn render_clean_expr(
             let ss = render_clean_expr(env, s, scope, used)?;
             Some(format!(
                 "lk._raw.proj({}, {idx}, {ss})",
-                py_escape_str(&env.names.display(sname))
+                py_escape_str(&format_name(&env.names, sname))
             ))
         }
         ExprKind::App(_, _) => {
@@ -245,7 +245,7 @@ fn render_clean_expr(
                 return Some(format!("lk.implies({ds}, {bs})"));
             }
             let raw = if nm != 0 {
-                env.names.display(nm)
+                format_name(&env.names, nm)
             } else {
                 format!("x_{}", scope.len())
             };
@@ -270,7 +270,7 @@ fn render_clean_expr(
         ExprKind::Lam(nm, bi, dom, body) => {
             let ds = render_clean_expr(env, dom, scope, used)?;
             let raw = if nm != 0 {
-                env.names.display(nm)
+                format_name(&env.names, nm)
             } else {
                 format!("x_{}", scope.len())
             };
@@ -288,7 +288,7 @@ fn render_clean_expr(
             let ts = render_clean_expr(env, ty, scope, used)?;
             let vs = render_clean_expr(env, val, scope, used)?;
             let raw = if nm != 0 {
-                env.names.display(nm)
+                format_name(&env.names, nm)
             } else {
                 format!("let_{}", scope.len())
             };
@@ -315,7 +315,7 @@ fn try_render_logical_app(
         return None;
     };
     let lvls = env.exprs.level_slice(sl);
-    match (env.names.display(cname).as_str(), args) {
+    match (format_name(&env.names, cname).as_str(), args) {
         ("Not", [p]) if lvls.is_empty() => {
             Some(format!("(~{})", render_clean_expr(env, *p, scope, used)?))
         }
@@ -348,13 +348,13 @@ fn is_bare_lit(env: &Environment, e: ExprId) -> bool {
 }
 
 fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
-    let raw_name = env.names.display(decl.info.name);
+    let raw_name = format_name(&env.names, decl.info.name);
     let fn_ident = encode_name(&env.names, decl.info.name);
     let lvls_py: Vec<String> = decl
         .info
         .level_params
         .iter()
-        .map(|&p| py_escape_str(&env.names.display(p)))
+        .map(|&p| py_escape_str(&format_name(&env.names, p)))
         .collect();
     let lvls_list = format!("[{}]", lvls_py.join(", "));
 
@@ -480,7 +480,7 @@ fn render_dag_node(
         ExprKind::Sort(LevelArena::ZERO) => ("lk.Prop".to_owned(), 1),
         ExprKind::Sort(l) => (format!("lk._raw.sort({})", fmt_level(env, l)), 2),
         ExprKind::Const(name, sl) => {
-            let nstr = py_escape_str(&env.names.display(name));
+            let nstr = py_escape_str(&format_name(&env.names, name));
             let lvls = env.exprs.level_slice(sl);
             if lvls.is_empty() {
                 (format!("lk._raw.const({nstr})"), 1)
@@ -510,7 +510,7 @@ fn render_dag_node(
             if let ExprKind::Const(cname, sl) = env.exprs.kind(cur_f)
                 && env.exprs.level_slice(sl).is_empty()
             {
-                match (env.names.display(cname).as_str(), rev_args.as_slice()) {
+                match (format_name(&env.names, cname).as_str(), rev_args.as_slice()) {
                     ("Not", [p]) => {
                         let (ps, pd) = &table[p];
                         return (format!("(~{ps})"), pd + 1);
@@ -544,7 +544,7 @@ fn render_dag_node(
             (
                 format!(
                     "lk._raw.raw_lam({}, {}, {ds}, {bs})",
-                    py_escape_str(&env.names.display(nm)),
+                    py_escape_str(&format_name(&env.names, nm)),
                     bi_tag(bi)
                 ),
                 (*dd).max(*bd) + 1,
@@ -556,7 +556,7 @@ fn render_dag_node(
             (
                 format!(
                     "lk._raw.raw_pi({}, {}, {ds}, {bs})",
-                    py_escape_str(&env.names.display(nm)),
+                    py_escape_str(&format_name(&env.names, nm)),
                     bi_tag(bi)
                 ),
                 (*dd).max(*bd) + 1,
@@ -569,7 +569,7 @@ fn render_dag_node(
             (
                 format!(
                     "lk._raw.raw_let({}, {ts}, {vs}, {bs})",
-                    py_escape_str(&env.names.display(nm))
+                    py_escape_str(&format_name(&env.names, nm))
                 ),
                 (*td).max(*vd).max(*bd) + 1,
             )
@@ -579,7 +579,7 @@ fn render_dag_node(
             (
                 format!(
                     "lk._raw.proj({}, {idx}, {ss})",
-                    py_escape_str(&env.names.display(sname))
+                    py_escape_str(&format_name(&env.names, sname))
                 ),
                 sd + 1,
             )
@@ -647,7 +647,7 @@ fn fmt_level(env: &Environment, lid: LevelId) -> String {
     match env.levels.get(cur) {
         LevelData::Zero => format!("{k}"),
         LevelData::Param(p) => {
-            let ps = py_escape_str(&env.names.display(p));
+            let ps = py_escape_str(&format_name(&env.names, p));
             if k == 0 {
                 ps
             } else {

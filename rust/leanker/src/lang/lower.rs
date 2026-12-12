@@ -17,6 +17,7 @@ use crate::lang::inductive::{
 use crate::lang::parser::{CallArg, Decorator, Expr, FnDef, Item, MatchArm, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
 use crate::level::{LevelArena, LevelId, NameId};
+use crate::syntax::{format_name, intern_dotted_name, intern_name_str, lookup_dotted_name};
 use crate::tc::ScopedTcSession;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,11 +215,11 @@ fn lower_ind_field_ty(
         depth: 0,
     };
     for tp in tparams {
-        let pid = ctx.env.names.mk_str(0, tp);
+        let pid = intern_name_str(&mut ctx.env.names, 0, tp);
         ctx.push_binder(tp.clone(), pid, BinderInfo::Default, type0);
     }
     for (fnm, _bref) in prev_fields {
-        let fid = ctx.env.names.mk_str(0, fnm);
+        let fid = intern_name_str(&mut ctx.env.names, 0, fnm);
         ctx.push_binder(fnm.clone(), fid, BinderInfo::Default, type0);
     }
     ctx.lower_expr_expected(ty_ast, None)
@@ -300,13 +301,13 @@ fn lower_fn_def(
     }
 
     let decl_name_id = if let Some(ref raw) = export_name {
-        env.names.parse_dotted(raw)
+        intern_dotted_name(&mut env.names, raw)
     } else if let Ok(decoded) = decode_name(&mut env.names, &fdef.name) {
         decoded
     } else {
-        env.names.parse_dotted(&fdef.name)
+        intern_dotted_name(&mut env.names, &fdef.name)
     };
-    let export_str = env.names.display(decl_name_id);
+    let export_str = format_name(&env.names, decl_name_id);
     if env.contains(decl_name_id) {
         return Err(CompileError::new(
             Some(fdef.span),
@@ -317,7 +318,7 @@ fn lower_fn_def(
     let mut lparams = Vec::new();
     for lp in fdef.level_params.iter().chain(dec_levels.iter()) {
         if !lparams.iter().any(|(s, _)| s == lp) {
-            let nid = env.names.parse_dotted(lp);
+            let nid = intern_dotted_name(&mut env.names, lp);
             lparams.push((lp.clone(), nid));
         }
     }
@@ -347,7 +348,7 @@ fn lower_fn_def(
     for p in &fdef.params {
         let (bi, inner_ty_ast) = unwrap_param_binder(&p.ty);
         let dom = ctx.lower_expr_expected(inner_ty_ast, None)?;
-        let pname_id = ctx.env.names.mk_str(0, &p.name);
+        let pname_id = intern_name_str(&mut ctx.env.names, 0, &p.name);
         ctx.push_binder(p.name.clone(), pname_id, bi, dom);
     }
 
@@ -913,7 +914,7 @@ impl<'a> LowerCtx<'a> {
                             let prop_sort =
                                 self.env.exprs.mk_sort(&self.env.levels, LevelArena::ZERO);
                             let dom = self.lower_expr_expected(hexpr, Some(prop_sort))?;
-                            let h_id = self.env.names.mk_str(0, &hname);
+                            let h_id = intern_name_str(&mut self.env.names, 0, &hname);
                             self.push_binder(hname, h_id, BinderInfo::Default, dom);
                         }
                     } else if is_lk_call(expr, "goal_type") {
@@ -951,7 +952,7 @@ impl<'a> LowerCtx<'a> {
                         };
                         let (ty_ast, bi) = parse_param_call_args(args, *span)?;
                         let dom = self.lower_expr_expected(ty_ast, None)?;
-                        let pid = self.env.names.mk_str(0, target);
+                        let pid = intern_name_str(&mut self.env.names, 0, target);
                         self.push_binder(target.clone(), pid, bi, dom);
                     } else {
                         let e = self.lower_expr_expected(value, None)?;
@@ -969,7 +970,7 @@ impl<'a> LowerCtx<'a> {
                 } => {
                     let lty = self.lower_expr_expected(ty_ast, None)?;
                     let lval = self.lower_expr_expected(value, Some(lty))?;
-                    let lid = self.env.names.mk_str(0, target);
+                    let lid = intern_name_str(&mut self.env.names, 0, target);
                     acc.let_wrappers.push((lid, lty, lval));
                     self.push_binder(target.clone(), lid, BinderInfo::Default, lty);
                     if let Some(last) = self.binder_frames.last_mut() {
@@ -987,7 +988,7 @@ impl<'a> LowerCtx<'a> {
                     };
                     let pr_val = self.lower_expr_expected(pr_ast, Some(p_ty))?;
                     if idx + 1 < stmts.len() {
-                        let hid = self.env.names.mk_str(0, "_have");
+                        let hid = intern_name_str(&mut self.env.names, 0, "_have");
                         acc.let_wrappers.push((hid, p_ty, pr_val));
                         self.push_binder("_have".to_owned(), hid, BinderInfo::Default, p_ty);
                     } else {
@@ -1071,7 +1072,7 @@ impl<'a> LowerCtx<'a> {
         let mut ordered_arms: Vec<Option<&MatchArm>> = vec![None; plan.ctors.len()];
         for arm in arms {
             let cand_id = if arm.ctor_path.len() == 1 {
-                let direct = self.env.names.mk_str(plan.ind_name, &arm.ctor_path[0]);
+                let direct = intern_name_str(&mut self.env.names, plan.ind_name, &arm.ctor_path[0]);
                 if self.env.contains(direct) {
                     direct
                 } else {
@@ -1081,35 +1082,24 @@ impl<'a> LowerCtx<'a> {
                 let joined = arm.ctor_path.join(".");
                 self.lookup_const_by_ident(&joined).unwrap_or(0)
             };
+            let arm_err = |msg| Err(CompileError::new(Some(arm.span), msg));
             let Some(cidx) = plan.ctors.iter().position(|&(cid, _)| cid == cand_id) else {
-                return Err(CompileError::new(
-                    Some(arm.span),
-                    format!(
-                        "`{}` is not a constructor of `{}`",
-                        arm.ctor_path.join("."),
-                        self.env.names.display(plan.ind_name)
-                    ),
+                let ind_s = format_name(&self.env.names, plan.ind_name);
+                return arm_err(format!(
+                    "`{}` is not a constructor of `{ind_s}`",
+                    arm.ctor_path.join(".")
                 ));
             };
             if ordered_arms[cidx].is_some() {
-                return Err(CompileError::new(
-                    Some(arm.span),
-                    format!(
-                        "duplicate `case` arm for `{}`",
-                        self.env.names.display(cand_id)
-                    ),
-                ));
+                let cand_s = format_name(&self.env.names, cand_id);
+                return arm_err(format!("duplicate `case` arm for `{cand_s}`"));
             }
             let expected_fields = plan.ctors[cidx].1 as usize;
             if arm.binders.len() != expected_fields {
-                return Err(CompileError::new(
-                    Some(arm.span),
-                    format!(
-                        "constructor `{}` expects {} field binder(s), got {}",
-                        self.env.names.display(cand_id),
-                        expected_fields,
-                        arm.binders.len()
-                    ),
+                let cand_s = format_name(&self.env.names, cand_id);
+                return arm_err(format!(
+                    "constructor `{cand_s}` expects {expected_fields} field binder(s), got {}",
+                    arm.binders.len()
                 ));
             }
             ordered_arms[cidx] = Some(arm);
@@ -1118,7 +1108,7 @@ impl<'a> LowerCtx<'a> {
         let mut missing = Vec::new();
         for (cidx, &(cid, _)) in plan.ctors.iter().enumerate() {
             if ordered_arms[cidx].is_none() {
-                missing.push(self.env.names.display(cid));
+                missing.push(format_name(&self.env.names, cid));
             }
         }
         if !missing.is_empty() {
@@ -1159,7 +1149,7 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     format!("_ih_{step}")
                 };
-                let bid = self.env.names.mk_str(0, &bname);
+                let bid = intern_name_str(&mut self.env.names, 0, &bname);
                 self.push_binder(bname, bid, BinderInfo::Default, dom_bvar);
                 cur_mty = next_body_bvar;
                 step += 1;
@@ -1318,7 +1308,7 @@ impl<'a> LowerCtx<'a> {
         dotted: &str,
         us: &[LevelId],
     ) -> Result<ExprId, CompileError> {
-        let Some(nid) = self.env.names.lookup_dotted(dotted) else {
+        let Some(nid) = lookup_dotted_name(&self.env.names, dotted) else {
             return Err(CompileError::new(
                 None,
                 format!("unknown kernel constant `{dotted}`"),
@@ -1364,7 +1354,7 @@ impl<'a> LowerCtx<'a> {
             && !self.is_local_name(s)
         {
             if let Some((self_id, _)) = self.self_ind_type
-                && self.env.names.display(self_id) == *s
+                && format_name(&self.env.names, self_id) == *s
             {
                 return Some(self_id);
             }
@@ -1380,12 +1370,12 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn lookup_const_by_ident(&mut self, ident: &str) -> Option<NameId> {
         if let Some(mapped) = self.mstate.imports.get(ident).cloned()
-            && let Some(nid) = self.env.names.lookup_dotted(&mapped)
+            && let Some(nid) = lookup_dotted_name(&self.env.names, &mapped)
             && self.env.contains(nid)
         {
             return Some(nid);
         }
-        if let Some(nid) = self.env.names.lookup_dotted(ident)
+        if let Some(nid) = lookup_dotted_name(&self.env.names, ident)
             && self.env.contains(nid)
         {
             return Some(nid);

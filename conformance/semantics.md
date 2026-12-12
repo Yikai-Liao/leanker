@@ -13,13 +13,14 @@
    - For polymorphic `Pi (x : A) -> B` with `A : Sort u` and `B : Sort v`, the product inhabits `Sort (imax u v)`. A polymorphic level expression `l1 <= l2` holds iff normalization and assignment check pass across concrete substitutions (preventing `imax(u, v)` from collapsing to `0` while `v` may instantiate to `succ _`).
 3. **Closed universe parameter discipline**: every `LevelData::Param(p)` occurring in a declaration's type or value must belong to that declaration's deduplicated `level_params` list.
 
-## 2. Closed-Term Admission, Safety Lattice, and Acyclicity (`env.rs`, `expr.rs`)
+## 2. Closed-Term Admission, Hierarchical Names, Safety Lattice, and Acyclicity (`syntax/name.rs`, `env.rs`, `expr.rs`)
 
 1. **Zero loose De Bruijn variables at admission**: `Environment::check_expr_wf` rejects any root expression with `loose_bvar_range > 0` or any lingering `ExprKind::FVar` (`has_fvar == true`).
-2. **Safety lattice (`Safe < Partial < Unsafe`)**:
+2. **Hierarchical `NameBank` discipline (`syntax/name.rs`)**: `NameId(0)` (`ANON_NAME`) is permanently reserved for `NameView::Anon`; policy name lookups (`lookup_policy_name`) require strictly non-empty string segments so numeric segments (`Nat.0`) cannot spoof policy identifiers, and string segment lengths are guarded below the `u32` kind sentinel ceiling.
+3. **Safety lattice (`Safe < Partial < Unsafe`)**:
    - `Safety::Safe` declarations (and all `Theorem`s) may only reference `Safety::Safe` constants.
    - `Safety::Partial` declarations may not reference `Safety::Unsafe` constants.
-3. **Topological `order_id` acyclicity**: constants receive strictly monotonic `order_id`s upon `Environment::insert` (except mutual inductive blocks checked atomically by `induct.rs`); any constant reference outside the admitted environment or violating `order_id` ordering is rejected.
+4. **Topological `order_id` acyclicity**: constants receive strictly monotonic `order_id`s upon `Environment::insert` (except mutual inductive blocks checked atomically by `induct.rs`); any constant reference outside the admitted environment or violating `order_id` ordering is rejected.
 
 ## 3. Inductive Types, Strict Positivity, and Large Elimination (`induct.rs`)
 

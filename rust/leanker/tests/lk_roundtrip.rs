@@ -15,24 +15,24 @@ fn mangle_bijection_covers_keywords_math_hygiene_and_dots() {
     let mut env = Environment::new();
     let mut ids = vec![
         0,
-        env.names.mk_str(0, ""),
-        env.names.mk_str(0, "def"),
-        env.names.mk_str(0, "from"),
-        env.names.mk_str(0, "lk"),
-        env.names.mk_str(0, "_"),
-        env.names.mk_str(0, "__a"),
-        env.names.mk_str(0, "1leading"),
-        env.names.mk_str(0, "a.b"),
-        env.names.parse_dotted("a.b"),
-        env.names.parse_dotted("New.Main.star_inequality"),
-        env.names.parse_dotted("DirichletCharacter.LFunction"),
-        env.names.mk_str(0, "ζ'"),
-        env.names.mk_str(0, "χ₀"),
-        env.names.mk_str(0, "ℂ"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, ""),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "def"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "from"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "lk"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "_"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "__a"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "1leading"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "a.b"),
+        leanker::syntax::intern_dotted_name(&mut env.names, "a.b"),
+        leanker::syntax::intern_dotted_name(&mut env.names, "New.Main.star_inequality"),
+        leanker::syntax::intern_dotted_name(&mut env.names, "DirichletCharacter.LFunction"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "ζ'"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "χ₀"),
+        leanker::syntax::intern_name_str(&mut env.names, 0, "ℂ"),
     ];
-    let hyg = env.names.parse_dotted("Main._hyg");
-    ids.push(env.names.mk_num(hyg, 8));
-    ids.push(env.names.mk_str(hyg, "8"));
+    let hyg = leanker::syntax::intern_dotted_name(&mut env.names, "Main._hyg");
+    ids.push(leanker::syntax::intern_name_num(&mut env.names, hyg, 8));
+    ids.push(leanker::syntax::intern_name_str(&mut env.names, hyg, "8"));
 
     let mut seen_encoded = std::collections::HashSet::new();
     for id in ids {
@@ -58,8 +58,8 @@ fn lift_and_compile_roundtrip_with_dag_sharing_and_open_aliases() {
     let mut env = sess.env;
 
     // Build a deep diamond DAG proof of `(Q : Prop) -> Q -> Q` and lift it to Python `lk`.
-    let q_id = env.names.mk_str(0, "Q");
-    let h_id = env.names.mk_str(0, "h");
+    let q_id = leanker::syntax::intern_name_str(&mut env.names, 0, "Q");
+    let h_id = leanker::syntax::intern_name_str(&mut env.names, 0, "h");
     let prop_e = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
@@ -70,7 +70,7 @@ fn lift_and_compile_roundtrip_with_dag_sharing_and_open_aliases() {
         .exprs
         .mk_lam(q_id, BinderInfo::Default, prop_e, inner_lam);
 
-    let thm_name = env.names.parse_dotted("Demo.prop_id");
+    let thm_name = leanker::syntax::intern_dotted_name(&mut env.names, "Demo.prop_id");
     let extracted = vec![ExtractedDecl {
         info: ConstantInfo {
             name: thm_name,
@@ -117,4 +117,52 @@ def bad_proof(A: lk.prop, B: lk.prop) -> None:
         compile_module(&mut env, bogus_py).is_err(),
         "kernel TypeChecker must reject invalid proof"
     );
+}
+
+#[test]
+fn name_bank_iterative_format_policy_lookup_and_rewind() {
+    use leanker::syntax::{
+        ANON_NAME, NameBank, format_name, intern_dotted_name, intern_name_num, intern_name_str,
+        lookup_dotted_name, lookup_policy_name, rewind_names,
+    };
+
+    let mut bank = NameBank::new();
+    assert_eq!(format_name(&bank, ANON_NAME), "[anonymous]");
+
+    // Policy lookup must match strictly non-empty string segments and reject numeric spoofing.
+    let nat = intern_name_str(&mut bank, ANON_NAME, "Nat");
+    let nat_num = intern_name_num(&mut bank, nat, 0);
+    assert_eq!(lookup_dotted_name(&bank, "Nat.0"), Some(nat_num));
+    assert_eq!(lookup_policy_name(&bank, "Nat.0"), None);
+    assert_eq!(lookup_policy_name(&bank, "Nat..add"), None);
+    let nat_str0 = intern_name_str(&mut bank, nat, "0");
+    assert_eq!(lookup_policy_name(&bank, "Nat.0"), Some(nat_str0));
+
+    // Tombstone-free rewind and deterministic re-interning.
+    let mark = bank.mark();
+    let tmp = intern_dotted_name(&mut bank, "Speculative.Branch.Theorem");
+    assert_eq!(
+        lookup_dotted_name(&bank, "Speculative.Branch.Theorem"),
+        Some(tmp)
+    );
+    rewind_names(&mut bank, mark);
+    assert_eq!(
+        lookup_dotted_name(&bank, "Speculative.Branch.Theorem"),
+        None
+    );
+    let re = intern_dotted_name(&mut bank, "Speculative.Branch.Theorem");
+    assert_eq!(re, tmp);
+
+    // 25,000-deep hierarchical chain must format in O(depth) without recursion stack overflow.
+    let mut deep = ANON_NAME;
+    for i in 0..25_000u64 {
+        deep = if i % 2 == 0 {
+            intern_name_str(&mut bank, deep, "seg")
+        } else {
+            intern_name_num(&mut bank, deep, i)
+        };
+    }
+    let rendered = format_name(&bank, deep);
+    assert!(rendered.starts_with("seg.1.seg.3."));
+    assert!(rendered.ends_with(".seg.24999"));
 }

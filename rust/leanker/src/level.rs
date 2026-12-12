@@ -8,8 +8,7 @@ use stria::{
     hash_u64_pair, mix64,
 };
 
-/// Identifier of an interned hierarchical `Name` (`0` = anonymous).
-pub type NameId = u32;
+pub use crate::syntax::NameId;
 /// Identifier of an interned universe `Level` (`0` = `LevelData::Zero`).
 pub type LevelId = u32;
 

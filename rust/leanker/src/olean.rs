@@ -21,8 +21,7 @@ use rayon::prelude::*;
 use stria::FlatMap;
 
 use crate::env::{
-    ConstantInfo, DeclKind, Environment, KernelError, NameArena, RecRule, Reducibility, Safety,
-    WfCache,
+    ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety, WfCache,
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId};
 use crate::import::{CheckOptions, CheckReport, VerifiedExport};
@@ -31,7 +30,10 @@ use crate::induct::{
 };
 use crate::level::{LevelArena, LevelId, NameId};
 use crate::perf::{ArenaStats, PerfReport, StageTimings, TcCounters};
-use crate::syntax::{NatLit, nat_from_u32_limbs};
+use crate::syntax::{
+    ANON_NAME, NameBank, NameView, NatLit, format_name, intern_dotted_name, intern_name_num,
+    intern_name_str, lookup_name_num, lookup_name_str, name_view, nat_from_u32_limbs,
+};
 use crate::tc::TypeChecker;
 
 struct LoadedModule {
@@ -159,7 +161,7 @@ fn olean_nat_to_lit(n: OleanNat) -> NatLit {
 fn intern_name_mut(
     label: &str,
     arch: &OleanArchive<'_>,
-    names: &mut NameArena,
+    names: &mut NameBank,
     cache: &mut FlatMap<u64, NameId>,
     root_ptr: u64,
 ) -> Result<NameId, KernelError> {
@@ -173,7 +175,7 @@ fn intern_name_mut(
     }
     let mut chain: Vec<(u64, Seg<'_>)> = Vec::new();
     let mut cur_ptr = root_ptr;
-    let mut base_id = NameArena::ANON;
+    let mut base_id = ANON_NAME;
     loop {
         let key = arch.node_key(cur_ptr).map_err(|e| ser_err(label, e))?;
         if let Some(&id) = cache.get(&key) {
@@ -185,7 +187,7 @@ fn intern_name_mut(
             .map_err(|e| ser_err(label, e))?
         {
             OleanNameStep::Anon => {
-                cache.insert(key, NameArena::ANON);
+                cache.insert(key, ANON_NAME);
                 break;
             }
             OleanNameStep::Str(pre, s) => {
@@ -209,8 +211,8 @@ fn intern_name_mut(
     }
     for (key, seg) in chain.into_iter().rev() {
         base_id = match seg {
-            Seg::Str(s) => names.mk_str(base_id, s),
-            Seg::Num(v) => names.mk_num(base_id, v),
+            Seg::Str(s) => intern_name_str(names, base_id, s),
+            Seg::Num(v) => intern_name_num(names, base_id, v),
         };
         cache.insert(key, base_id);
     }
@@ -221,7 +223,7 @@ fn lookup_name_readonly(
     label: &str,
     mod_idx: u32,
     arch: &OleanArchive<'_>,
-    names: &NameArena,
+    names: &NameBank,
     cache: &mut FlatMap<(u32, u64), Option<NameId>>,
     root_ptr: u64,
 ) -> Result<Option<NameId>, KernelError> {
@@ -235,7 +237,7 @@ fn lookup_name_readonly(
     }
     let mut chain: Vec<(u64, Seg<'_>)> = Vec::new();
     let mut cur_ptr = root_ptr;
-    let mut base_opt = Some(NameArena::ANON);
+    let mut base_opt = Some(ANON_NAME);
     loop {
         let key = arch.node_key(cur_ptr).map_err(|e| ser_err(label, e))?;
         if let Some(&ans) = cache.get(&(mod_idx, key)) {
@@ -247,7 +249,7 @@ fn lookup_name_readonly(
             .map_err(|e| ser_err(label, e))?
         {
             OleanNameStep::Anon => {
-                cache.insert((mod_idx, key), Some(NameArena::ANON));
+                cache.insert((mod_idx, key), Some(ANON_NAME));
                 break;
             }
             OleanNameStep::Str(pre, s) => {
@@ -272,8 +274,8 @@ fn lookup_name_readonly(
     }
     for (key, seg) in chain.into_iter().rev() {
         base_opt = base_opt.and_then(|pre| match seg {
-            Seg::Str(s) => names.lookup_str(pre, s),
-            Seg::Num(v) => names.lookup_num(pre, v),
+            Seg::Str(s) => lookup_name_str(names, pre, s),
+            Seg::Num(v) => lookup_name_num(names, pre, v),
         });
         cache.insert((mod_idx, key), base_opt);
     }
@@ -489,7 +491,7 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                         b.expr_cached(dk).expect("dom"),
                         b.expr_cached(bk).expect("body"),
                     );
-                    b.arenas_mut().1.mk_lam(NameArena::ANON, bi, de, be)
+                    b.arenas_mut().1.mk_lam(ANON_NAME, bi, de, be)
                 }
                 OleanExprStep::ForallE(_, d, body, bi_raw) => {
                     let bi = decode_binder_info(bi_raw)?;
@@ -499,7 +501,7 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                         b.expr_cached(dk).expect("dom"),
                         b.expr_cached(bk).expect("body"),
                     );
-                    b.arenas_mut().1.mk_pi(NameArena::ANON, bi, de, be)
+                    b.arenas_mut().1.mk_pi(ANON_NAME, bi, de, be)
                 }
                 OleanExprStep::LetE(_, t, v, body, _) => {
                     let tk = b.arch().node_key(t).map_err(|e| ser_err(b.label(), e))?;
@@ -510,7 +512,7 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                         b.expr_cached(vk).expect("val"),
                         b.expr_cached(bk).expect("body"),
                     );
-                    b.arenas_mut().1.mk_let(NameArena::ANON, te, ve, be)
+                    b.arenas_mut().1.mk_let(ANON_NAME, te, ve, be)
                 }
                 _ => unreachable!(),
             };
@@ -584,7 +586,7 @@ impl OleanDecodeBackend for ModBackend<'_, '_> {
     }
     fn resolve_level_param(&mut self, name_ptr: u64) -> Result<NameId, KernelError> {
         let pid = self.name(name_ptr)?;
-        if pid == NameArena::ANON {
+        if pid == ANON_NAME {
             return Err(KernelError::new(
                 None,
                 "anonymous universe parameter in .olean",
@@ -656,7 +658,7 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
                 "undeclared universe parameter in .olean body",
             ));
         };
-        if pid == NameArena::ANON || !self.level_params.contains(&pid) {
+        if pid == ANON_NAME || !self.level_params.contains(&pid) {
             return Err(KernelError::new(
                 None,
                 "undeclared universe parameter in .olean body",
@@ -698,48 +700,36 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
                 .unwrap_or_else(|_| "<unknown>".to_owned());
             return Err(KernelError::new(None, format!("unknown constant `{raw}`")));
         };
+        let fail_c = |msg: String| Err(KernelError::new(None, msg));
         let Some(info) = self.env.get(cname) else {
-            return Err(KernelError::new(
-                None,
-                format!("unknown constant `{}`", self.env.names.display(cname)),
+            return fail_c(format!(
+                "unknown constant `{}`",
+                format_name(&self.env.names, cname)
             ));
         };
         if info.order_id >= self.wf_ceiling && !self.allowed_self.contains(&cname) {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "forward reference to constant `{}`",
-                    self.env.names.display(cname)
-                ),
+            return fail_c(format!(
+                "forward reference to constant `{}`",
+                format_name(&self.env.names, cname)
             ));
         }
         if self.caller_safety == Safety::Safe && info.safety == Safety::Partial {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "safe declaration references partial constant `{}`",
-                    self.env.names.display(cname)
-                ),
+            return fail_c(format!(
+                "safe declaration references partial constant `{}`",
+                format_name(&self.env.names, cname)
             ));
         }
         if self.caller_safety != Safety::Unsafe && info.safety == Safety::Unsafe {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "non-unsafe declaration references unsafe constant `{}`",
-                    self.env.names.display(cname)
-                ),
+            return fail_c(format!(
+                "non-unsafe declaration references unsafe constant `{}`",
+                format_name(&self.env.names, cname)
             ));
         }
         if num_levels != info.level_params.len() {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "universe level arity mismatch on `{}`: expected {}, got {}",
-                    self.env.names.display(cname),
-                    info.level_params.len(),
-                    num_levels
-                ),
+            return fail_c(format!(
+                "universe level arity mismatch on `{}`: expected {}, got {num_levels}",
+                format_name(&self.env.names, cname),
+                info.level_params.len(),
             ));
         }
         Ok(cname)
@@ -771,7 +761,7 @@ fn scan_local_deps_expr(
     label: &str,
     mod_idx: u32,
     arch: &OleanArchive<'_>,
-    names: &NameArena,
+    names: &NameBank,
     const_to_unit: &FlatMap<NameId, u32>,
     name_cache: &mut FlatMap<(u32, u64), Option<NameId>>,
     summaries: &mut FlatMap<u64, DepSummary>,
@@ -968,17 +958,17 @@ fn validate_header_names(
     name: NameId,
     lparams: &[NameId],
 ) -> Result<String, KernelError> {
-    if name == NameArena::ANON {
+    if name == ANON_NAME {
         return Err(KernelError::new(
             None,
             "anonymous declaration name in .olean",
         ));
     }
-    let dname = env.names.display(name);
+    let dname = format_name(&env.names, name);
     if env.contains(name) {
         return Err(KernelError::new(Some(dname), "duplicate declaration name"));
     }
-    if lparams.contains(&NameArena::ANON) || has_dup_names(lparams) {
+    if lparams.contains(&ANON_NAME) || has_dup_names(lparams) {
         return Err(KernelError::new(
             Some(dname),
             "invalid or duplicate universe parameter names",
@@ -1030,7 +1020,7 @@ fn ingest_olean_module(
             let cname = ctx.name(entry.name_ptr)?;
             if !local_seen.insert(cname) {
                 return Err(KernelError::new(
-                    Some(ctx.env.names.display(cname)),
+                    Some(format_name(&ctx.env.names, cname)),
                     "duplicate declaration name",
                 ));
             }
@@ -1054,7 +1044,7 @@ fn ingest_olean_module(
                             continue;
                         }
                         return Err(KernelError::new(
-                            Some(ctx.env.names.display(cname)),
+                            Some(format_name(&ctx.env.names, cname)),
                             "conflicting cross-module declaration",
                         ));
                     }
@@ -1100,13 +1090,13 @@ fn ingest_olean_module(
                             continue;
                         }
                         return Err(KernelError::new(
-                            Some(ctx.env.names.display(cname)),
+                            Some(format_name(&ctx.env.names, cname)),
                             "conflicting cross-module declaration",
                         ));
                     }
                     _ => {
                         return Err(KernelError::new(
-                            Some(ctx.env.names.display(cname)),
+                            Some(format_name(&ctx.env.names, cname)),
                             "duplicate declaration name",
                         ));
                     }
@@ -1116,7 +1106,7 @@ fn ingest_olean_module(
                 let all = ctx.name_list(all_list_ptr)?;
                 if all.is_empty() {
                     return Err(KernelError::new(
-                        Some(ctx.env.names.display(cname)),
+                        Some(format_name(&ctx.env.names, cname)),
                         "empty `all` list on .olean inductive",
                     ));
                 }
@@ -1153,7 +1143,7 @@ fn ingest_olean_module(
                     let ind_name = ctx.name(induct_name_ptr)?;
                     let Some(&uid) = ind_leader.get(&ind_name) else {
                         return Err(KernelError::new(
-                            Some(ctx.env.names.display(cname)),
+                            Some(format_name(&ctx.env.names, cname)),
                             "orphan constructor in .olean module",
                         ));
                     };
@@ -1166,7 +1156,7 @@ fn ingest_olean_module(
                     let all = ctx.name_list(all_list_ptr)?;
                     let Some(&uid) = all.first().and_then(|l| ind_leader.get(l)) else {
                         return Err(KernelError::new(
-                            Some(ctx.env.names.display(cname)),
+                            Some(format_name(&ctx.env.names, cname)),
                             "orphan recursor in .olean module",
                         ));
                     };
@@ -1281,7 +1271,7 @@ fn ingest_olean_module(
                     } => (value_ptr, false, Safety::Unsafe),
                     _ => {
                         return Err(KernelError::new(
-                            Some(env.names.display(*name)),
+                            Some(format_name(&env.names, *name)),
                             "cyclic dependency among safe declarations",
                         ));
                     }
@@ -1355,7 +1345,7 @@ fn ingest_olean_module(
             } => {
                 if inds.len() != expected_all.len() {
                     return Err(KernelError::new(
-                        Some(env.names.display(*leader)),
+                        Some(format_name(&env.names, *leader)),
                         "incomplete mutual inductive family in .olean",
                     ));
                 }
@@ -1753,10 +1743,10 @@ fn verify_one_olean_deferred<'env>(
                 allowed_self,
             };
             let vid = decode_expr_dag(&mut wb, *value_ptr)
-                .map_err(|e| KernelError::new(Some(env.names.display(d.name)), e.message))?;
+                .map_err(|e| KernelError::new(Some(format_name(&env.names, d.name)), e.message))?;
             if tc.exprs.loose_bvar_range(vid) != 0 {
                 return Err(KernelError::new(
-                    Some(env.names.display(d.name)),
+                    Some(format_name(&env.names, d.name)),
                     "expression contains loose bound variables",
                 ));
             }
@@ -1764,11 +1754,11 @@ fn verify_one_olean_deferred<'env>(
         }
     };
     tc.check_decl_body(d.ty, val_id, d.require_prop_ty)
-        .map_err(|e| KernelError::new(Some(env.names.display(d.name)), e.message))
+        .map_err(|e| KernelError::new(Some(format_name(&env.names, d.name)), e.message))
 }
 
 fn decl_ns(env: &Environment, mut id: NameId) -> NameId {
-    if let crate::env::NameData::Str(p, _) | crate::env::NameData::Num(p, _) = env.names.get(id)
+    if let NameView::Str(p, _) | NameView::Num(p, _) = name_view(&env.names, id)
         && p != 0
     {
         id = p;
@@ -2464,11 +2454,15 @@ impl ConeBuilder {
             let mut next_wave = Vec::new();
             for (mid, sum) in results {
                 let mut mapped = Vec::with_capacity(sum.nodes.len() + 1);
-                mapped.push(NameArena::ANON);
+                mapped.push(ANON_NAME);
                 for node in sum.nodes {
                     let nid = match node {
-                        RawNameNode::Str(p, s) => self.env.names.mk_str(mapped[p as usize], &s),
-                        RawNameNode::Num(p, v) => self.env.names.mk_num(mapped[p as usize], v),
+                        RawNameNode::Str(p, s) => {
+                            intern_name_str(&mut self.env.names, mapped[p as usize], &s)
+                        }
+                        RawNameNode::Num(p, v) => {
+                            intern_name_num(&mut self.env.names, mapped[p as usize], v)
+                        }
                     };
                     mapped.push(nid);
                 }
@@ -2592,7 +2586,7 @@ impl ConeBuilder {
             let mut pnames = Vec::with_capacity(n_consts);
 
             let read_nlist = |lp: u64,
-                              names: &mut NameArena,
+                              names: &mut NameBank,
                               nc: &mut FlatMap<u64, NameId>|
              -> Result<Vec<NameId>, KernelError> {
                 let mut ptrs = Vec::new();
@@ -2620,7 +2614,7 @@ impl ConeBuilder {
                     let all = read_nlist(all_list_ptr, &mut self.env.names, &mut ncache)?;
                     if all.is_empty() {
                         return Err(KernelError::new(
-                            Some(self.env.names.display(cname)),
+                            Some(format_name(&self.env.names, cname)),
                             "empty `all` list on .olean inductive",
                         ));
                     }
@@ -2662,7 +2656,7 @@ impl ConeBuilder {
                         )?;
                         let Some(&gid) = ind_leader.get(&ind_name) else {
                             return Err(KernelError::new(
-                                Some(self.env.names.display(cname)),
+                                Some(format_name(&self.env.names, cname)),
                                 "orphan constructor in .olean module",
                             ));
                         };
@@ -2678,7 +2672,7 @@ impl ConeBuilder {
                         let all = read_nlist(all_list_ptr, &mut self.env.names, &mut ncache)?;
                         let Some(&gid) = all.first().and_then(|l| ind_leader.get(l)) else {
                             return Err(KernelError::new(
-                                Some(self.env.names.display(cname)),
+                                Some(format_name(&self.env.names, cname)),
                                 "orphan recursor in .olean module",
                             ));
                         };
@@ -2914,11 +2908,11 @@ fn verify_olean_cone(
     };
 
     let quot_prims = [
-        cb.env.names.parse_dotted("Quot"),
-        cb.env.names.parse_dotted("Quot.mk"),
-        cb.env.names.parse_dotted("Quot.lift"),
-        cb.env.names.parse_dotted("Quot.ind"),
-        cb.env.names.parse_dotted("Eq"),
+        intern_dotted_name(&mut cb.env.names, "Quot"),
+        intern_dotted_name(&mut cb.env.names, "Quot.mk"),
+        intern_dotted_name(&mut cb.env.names, "Quot.lift"),
+        intern_dotted_name(&mut cb.env.names, "Quot.ind"),
+        intern_dotted_name(&mut cb.env.names, "Eq"),
     ];
 
     let mut root_mids = Vec::with_capacity(norm_paths.len());
@@ -2948,7 +2942,7 @@ fn verify_olean_cone(
 
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
     for req in &opts.required_constants {
-        let req_nid = cb.env.names.parse_dotted(req);
+        let req_nid = intern_dotted_name(&mut cb.env.names, req);
         cb.request_const(req_nid, anchor_mid, &mut worklist, workers, &rt)?;
     }
 

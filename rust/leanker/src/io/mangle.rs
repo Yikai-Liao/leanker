@@ -4,8 +4,7 @@
 
 use std::fmt::Write;
 
-use crate::env::{NameArena, NameData};
-use crate::level::NameId;
+use crate::syntax::{NameBank, NameId, NameView, intern_name_num, intern_name_str, name_view};
 
 const RESERVED_WORDS: &[&str] = &[
     "False", "None", "True", "and", "as", "assert", "async", "await", "break", "case", "class",
@@ -82,18 +81,18 @@ fn math_tag_to_char(tag: &str) -> Option<char> {
         .map(|&(ch, _)| ch)
 }
 
-/// Encodes a [`NameId`] from [`NameArena`] into a canonical ASCII Python identifier.
-pub fn encode_name(names: &NameArena, id: NameId) -> String {
+/// Encodes a [`NameId`] from [`NameBank`] into a canonical ASCII Python identifier.
+pub fn encode_name(names: &NameBank, id: NameId) -> String {
     let mut segs = Vec::new();
     let mut cur = id;
     loop {
-        match names.get(cur) {
-            NameData::Anon => break,
-            NameData::Str(pre, s) => {
+        match name_view(names, cur) {
+            NameView::Anon => break,
+            NameView::Str(pre, s) => {
                 segs.push(Segment::Str(s.to_owned()));
                 cur = pre;
             }
-            NameData::Num(pre, n) => {
+            NameView::Num(pre, n) => {
                 segs.push(Segment::Num(n));
                 cur = pre;
             }
@@ -168,7 +167,7 @@ fn encode_segments(segs: &[Segment]) -> String {
 }
 
 /// Decodes a canonical mangled ASCII Python identifier back into a [`NameId`].
-pub fn decode_name(names: &mut NameArena, ident: &str) -> Result<NameId, String> {
+pub fn decode_name(names: &mut NameBank, ident: &str) -> Result<NameId, String> {
     if ident == "__anon__" {
         return Ok(0);
     }
@@ -177,7 +176,7 @@ pub fn decode_name(names: &mut NameArena, ident: &str) -> Result<NameId, String>
         .and_then(|s| s.strip_suffix("__"))
         && is_reserved_word(rest)
     {
-        return Ok(names.mk_str(0, rest));
+        return Ok(intern_name_str(names, 0, rest));
     }
 
     let bytes = ident.as_bytes();
@@ -297,8 +296,8 @@ pub fn decode_name(names: &mut NameArena, ident: &str) -> Result<NameId, String>
     let mut cur_id: NameId = 0;
     for seg in segs {
         cur_id = match seg {
-            Segment::Str(s) => names.mk_str(cur_id, &s),
-            Segment::Num(n) => names.mk_num(cur_id, n),
+            Segment::Str(s) => intern_name_str(names, cur_id, &s),
+            Segment::Num(n) => intern_name_num(names, cur_id, n),
         };
     }
     Ok(cur_id)

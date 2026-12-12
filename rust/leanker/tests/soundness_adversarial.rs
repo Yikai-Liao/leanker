@@ -21,7 +21,7 @@ fn add_axiom_with_sig(
     ty: u32,
     bis: &[BinderInfo],
 ) {
-    let id = env.names.parse_dotted(dotted);
+    let id = leanker::syntax::intern_dotted_name(&mut env.names, dotted);
     env.insert(ConstantInfo {
         name: id,
         level_params: lparams,
@@ -51,7 +51,7 @@ fn build_algebraic_test_env() -> Environment {
     let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
 
     // 1. False, True, Not, Or
-    let false_id = env.names.parse_dotted("False");
+    let false_id = leanker::syntax::intern_dotted_name(&mut env.names, "False");
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -70,8 +70,8 @@ fn build_algebraic_test_env() -> Environment {
         Vec::new(),
     )
     .expect("False");
-    let true_id = env.names.parse_dotted("True");
-    let true_intro = env.names.parse_dotted("True.intro");
+    let true_id = leanker::syntax::intern_dotted_name(&mut env.names, "True");
+    let true_intro = leanker::syntax::intern_dotted_name(&mut env.names, "True.intro");
     let true_c = env.exprs.mk_const(&env.levels, true_id, &[]);
     declare_inductive(
         &mut env,
@@ -110,7 +110,7 @@ fn build_algebraic_test_env() -> Environment {
     let not_ty = env.exprs.mk_pi(0, BinderInfo::Default, prop, prop);
     let not_body = env.exprs.mk_pi(0, BinderInfo::Default, b0, false_c);
     let not_val = env.exprs.mk_lam(0, BinderInfo::Default, prop, not_body);
-    let not_id = env.names.parse_dotted("Not");
+    let not_id = leanker::syntax::intern_dotted_name(&mut env.names, "Not");
     env.insert(ConstantInfo {
         name: not_id,
         level_params: Vec::new(),
@@ -171,11 +171,11 @@ fn build_algebraic_test_env() -> Environment {
     .expect("Nat");
 
     // 3. Eq.{u} : {α : Sort u} -> α -> α -> Prop
-    let u_nm = env.names.parse_dotted("u");
+    let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
     let u_lvl = env.levels.mk_param(u_nm);
     let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
-    let eq_id = env.names.parse_dotted("Eq");
-    let eq_refl_id = env.names.parse_dotted("Eq.refl");
+    let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
+    let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
     let p_rhs = env.exprs.mk_pi(0, BinderInfo::Default, b1, prop);
     let p_lhs = env.exprs.mk_pi(0, BinderInfo::Default, b0, p_rhs);
     let eq_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, p_lhs);
@@ -212,8 +212,8 @@ fn build_algebraic_test_env() -> Environment {
     .expect("Eq");
 
     // Exists.{u} : {α : Sort u} -> (α -> Prop) -> Prop (Prop-only inductive, 0 universe elim!)
-    let ex_id = env.names.parse_dotted("Exists");
-    let ex_intro = env.names.parse_dotted("Exists.intro");
+    let ex_id = leanker::syntax::intern_dotted_name(&mut env.names, "Exists");
+    let ex_intro = leanker::syntax::intern_dotted_name(&mut env.names, "Exists.intro");
     let pred_ty = env.exprs.mk_pi(0, BinderInfo::Default, b0, prop);
     let ex_p1 = env.exprs.mk_pi(0, BinderInfo::Default, pred_ty, prop);
     let ex_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, ex_p1);
@@ -264,9 +264,7 @@ fn build_comm_ring_test_env() -> Environment {
 }
 
 fn has_const(env: &Environment, dotted: &str) -> bool {
-    env.names
-        .lookup_dotted(dotted)
-        .is_some_and(|id| env.contains(id))
+    leanker::syntax::lookup_dotted_name(&env.names, dotted).is_some_and(|id| env.contains(id))
 }
 
 fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
@@ -277,7 +275,7 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
     let succ_c = env.exprs.mk_const(&env.levels, env.wk.nat_succ, &[]);
     let rec1 = env.exprs.mk_const(
         &env.levels,
-        env.names.parse_dotted("Nat.rec"),
+        leanker::syntax::intern_dotted_name(&mut env.names, "Nat.rec"),
         &[LevelArena::ONE],
     );
     let b0 = env.exprs.mk_bvar(0);
@@ -685,11 +683,9 @@ def todo_downstream(a: lk.Nat, b: lk.Nat) -> lk.Prop:
     )
     .expect("Check mode must type-check downstream of lk.todo()");
     assert_eq!(compiled.compiled_constants.len(), 2);
-    let step_id = env.names.lookup_dotted("TodoStep").expect("TodoStep");
-    let down_id = env
-        .names
-        .lookup_dotted("TodoDownstream")
-        .expect("TodoDownstream");
+    let step_id = leanker::syntax::lookup_dotted_name(&env.names, "TodoStep").expect("TodoStep");
+    let down_id =
+        leanker::syntax::lookup_dotted_name(&env.names, "TodoDownstream").expect("TodoDownstream");
     assert_ne!(
         masks.get(&step_id).copied().unwrap_or(0) & TODO_HOLE_BIT,
         0,
@@ -727,7 +723,7 @@ def fake_false() -> lk.Prop:
         CompileMode::Verify,
     )
     .expect("compile with axiom mask tracking");
-    let fake_id = env.names.lookup_dotted("FakeFalse").expect("FakeFalse");
+    let fake_id = leanker::syntax::lookup_dotted_name(&env.names, "FakeFalse").expect("FakeFalse");
     // Bit 31 (custom axiom mask bit) must flag unauthorized `@lk.axiom` dependencies!
     assert_ne!(
         masks.get(&fake_id).copied().unwrap_or(0),
@@ -1001,14 +997,14 @@ def temp_thm(x: lk.Nat) -> lk.Prop:
     assert!(has_const(&env, "TempOpt"));
     assert!(has_const(&env, "TempThm"));
 
-    // Roll back single-owner `Environment` + `NameArena` + `ExprArena` + `LevelArena`.
+    // Roll back single-owner `Environment` + `NameBank` + `ExprArena` + `LevelArena`.
     env.rollback(&mark);
     assert!(!has_const(&env, "TempPair"));
     assert!(!has_const(&env, "TempPair.mk"));
     assert!(!has_const(&env, "TempPair.rec"));
     assert!(!has_const(&env, "TempOpt"));
     assert!(!has_const(&env, "TempThm"));
-    assert!(env.names.lookup_dotted("TempThm").is_none());
+    assert!(leanker::syntax::lookup_dotted_name(&env.names, "TempThm").is_none());
 
     // Re-declare `TempPair` with incompatible field types to prove zero ghost collisions.
     let incompat_mod = r#"
@@ -1154,7 +1150,7 @@ def linarith_contradiction(a: lk.Nat, b: lk.Nat) -> lk.Prop:
         "RingNatBinomialCert",
         "RingSharedDagCert",
     ] {
-        let id = env.names.lookup_dotted(thm).expect(thm);
+        let id = leanker::syntax::lookup_dotted_name(&env.names, thm).expect(thm);
         assert_eq!(
             masks.get(&id).copied().unwrap_or(0) & TODO_HOLE_BIT,
             0,

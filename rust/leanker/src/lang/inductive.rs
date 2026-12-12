@@ -11,6 +11,7 @@ use crate::induct::{RawCtor, RawIndType, declare_inductive};
 use crate::lang::parser::{Expr, StructDef, TypeUnionDef};
 use crate::lang::{CompileError, CompiledDecl, Span};
 use crate::level::{LevelArena, LevelId, NameId};
+use crate::syntax::{format_name, intern_dotted_name, intern_name_str};
 
 /// Per-module metadata for lowered `lk.Struct` records and closed inductive unions.
 #[derive(Clone, Debug, Default)]
@@ -95,14 +96,14 @@ where
         }
     }
 
-    let s_id = env.names.parse_dotted(&sdef.name);
+    let s_id = intern_dotted_name(&mut env.names, &sdef.name);
     if env.contains(s_id) {
         return Err(CompileError::new(
             Some(sdef.span),
             format!("duplicate declaration `{}`", sdef.name),
         ));
     }
-    let mk_id = env.names.mk_str(s_id, "mk");
+    let mk_id = intern_name_str(&mut env.names, s_id, "mk");
     let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
     let num_params = sdef.type_params.len();
 
@@ -110,7 +111,7 @@ where
     let mut s_ty = type0;
     let mut s_sig_params = Vec::with_capacity(num_params);
     for tp in &sdef.type_params {
-        let pid = env.names.mk_str(0, tp);
+        let pid = intern_name_str(&mut env.names, 0, tp);
         s_sig_params.push(ParamMeta {
             name: pid,
             bi: BinderInfo::Default,
@@ -154,17 +155,17 @@ where
     let mut mk_sig_params = Vec::with_capacity(num_params + num_fields);
     for tp in &sdef.type_params {
         mk_sig_params.push(ParamMeta {
-            name: env.names.mk_str(0, tp),
+            name: intern_name_str(&mut env.names, 0, tp),
             bi: BinderInfo::Implicit,
         });
     }
     for (fname, fty) in field_tys_bvar.iter().rev() {
-        let fid = env.names.mk_str(0, fname);
+        let fid = intern_name_str(&mut env.names, 0, fname);
         mk_ty = env.exprs.mk_pi(fid, BinderInfo::Default, *fty, mk_ty);
     }
     for (fname, _) in &field_tys_bvar {
         mk_sig_params.push(ParamMeta {
-            name: env.names.mk_str(0, fname),
+            name: intern_name_str(&mut env.names, 0, fname),
             bi: BinderInfo::Default,
         });
     }
@@ -214,14 +215,14 @@ where
     );
     const_masks.insert(s_id, 0);
     const_masks.insert(mk_id, 0);
-    let rec_id = env.names.mk_str(s_id, "rec");
+    let rec_id = intern_name_str(&mut env.names, s_id, "rec");
     const_masks.insert(rec_id, 0);
 
     let fnames: Vec<String> = sdef.fields.iter().map(|(n, _)| n.clone()).collect();
     reg.structs.insert(s_id, (mk_id, num_params, fnames));
 
     Ok(vec![CompiledDecl {
-        export_name: env.names.display(s_id),
+        export_name: format_name(&env.names, s_id),
         name: s_id,
         level_params: Vec::new(),
         ty: s_ty,
@@ -257,7 +258,7 @@ where
             ),
         ));
     }
-    let u_id = env.names.parse_dotted(&udef.name);
+    let u_id = intern_dotted_name(&mut env.names, &udef.name);
     if env.contains(u_id) {
         return Err(CompileError::new(
             Some(udef.span),
@@ -271,7 +272,7 @@ where
     let mut u_sig_params = Vec::with_capacity(num_params);
     for tp in &udef.type_params {
         u_sig_params.push(ParamMeta {
-            name: env.names.mk_str(0, tp),
+            name: intern_name_str(&mut env.names, 0, tp),
             bi: BinderInfo::Default,
         });
     }
@@ -291,7 +292,7 @@ where
                 format!("duplicate constructor `{}` in `{}`", var.name, udef.name),
             ));
         }
-        let cid = env.names.mk_str(u_id, &var.name);
+        let cid = intern_name_str(&mut env.names, u_id, &var.name);
         ctor_ids.push(cid);
 
         let mut f_tys = Vec::with_capacity(var.fields.len());
@@ -324,13 +325,13 @@ where
         }
         let mut c_ty = ret_app;
         for (fnm, fty) in f_tys.iter().rev() {
-            let fid = env.names.mk_str(0, fnm);
+            let fid = intern_name_str(&mut env.names, 0, fnm);
             c_ty = env.exprs.mk_pi(fid, BinderInfo::Default, *fty, c_ty);
         }
         let mut c_sig = Vec::with_capacity(num_params + nf);
         for tp in &udef.type_params {
             c_sig.push(ParamMeta {
-                name: env.names.mk_str(0, tp),
+                name: intern_name_str(&mut env.names, 0, tp),
                 bi: BinderInfo::Implicit,
             });
         }
@@ -339,7 +340,7 @@ where
         }
         for (fnm, _) in &f_tys {
             c_sig.push(ParamMeta {
-                name: env.names.mk_str(0, fnm),
+                name: intern_name_str(&mut env.names, 0, fnm),
                 bi: BinderInfo::Default,
             });
         }
@@ -382,7 +383,7 @@ where
         },
     );
     const_masks.insert(u_id, 0);
-    let rec_id = env.names.mk_str(u_id, "rec");
+    let rec_id = intern_name_str(&mut env.names, u_id, "rec");
     const_masks.insert(rec_id, 0);
     for (cid, short, csig) in ctor_sigs {
         env.set_sig_meta(
@@ -397,7 +398,7 @@ where
     }
 
     Ok(vec![CompiledDecl {
-        export_name: env.names.display(u_id),
+        export_name: format_name(&env.names, u_id),
         name: u_id,
         level_params: Vec::new(),
         ty: u_ty,
@@ -443,7 +444,10 @@ pub(crate) fn prepare_rec_match_plan(
     else {
         return Err(CompileError::new(
             Some(sp),
-            format!("`{}` is not an inductive type", env.names.display(ind_id)),
+            format!(
+                "`{}` is not an inductive type",
+                format_name(&env.names, ind_id)
+            ),
         ));
     };
     if args.len() != (num_params + num_indices) as usize {
@@ -452,11 +456,11 @@ pub(crate) fn prepare_rec_match_plan(
             "partially applied inductive type cannot be pattern-matched",
         ));
     }
-    let rec_id = env.names.mk_str(ind_id, "rec");
+    let rec_id = intern_name_str(&mut env.names, ind_id, "rec");
     let Some(rec_info) = env.get(rec_id).cloned() else {
         return Err(CompileError::new(
             Some(sp),
-            format!("missing recursor `{}.rec`", env.names.display(ind_id)),
+            format!("missing recursor `{}.rec`", format_name(&env.names, ind_id)),
         ));
     };
     let mut rec_lvls = Vec::with_capacity(rec_info.level_params.len());
@@ -469,7 +473,7 @@ pub(crate) fn prepare_rec_match_plan(
                 Some(sp),
                 format!(
                     "`{}` only supports Prop-elimination (`Sort 0`), cannot eliminate into Type",
-                    env.names.display(ind_id)
+                    format_name(&env.names, ind_id)
                 ),
             ));
         }

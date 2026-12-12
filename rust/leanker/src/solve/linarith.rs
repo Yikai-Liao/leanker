@@ -1018,7 +1018,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(h) else {
             return None;
         };
-        let src = self.tc.tc.env.names.display(cid);
+        let src = crate::syntax::format_name(&self.tc.tc.env.names, cid);
         if src == dst_cls {
             return Some(lo);
         }
@@ -1162,7 +1162,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(h) else {
             return None;
         };
-        let cls = self.tc.tc.env.names.display(cid);
+        let cls = crate::syntax::format_name(&self.tc.tc.env.names, cid);
         if let Some(lo) = self.ctx.linear_order_inst
             && let Some(p) = self.project_order_inst(lo, &cls)
             && self
@@ -1243,7 +1243,7 @@ fn match_ineq_raw(
     let ExprKind::Const(cname, _) = tc.tc.exprs.kind(head) else {
         return None;
     };
-    let hstr = tc.tc.env.names.display(cname);
+    let hstr = crate::syntax::format_name(&tc.tc.env.names, cname);
     match (hstr.as_str(), args.as_slice()) {
         ("LE.le", [ty, _, l, r]) => Some((IneqKind::Le, *ty, *l, *r)),
         ("LT.lt", [ty, _, l, r]) => Some((IneqKind::Lt, *ty, *l, *r)),

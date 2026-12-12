@@ -21,7 +21,9 @@ use crate::expr::{
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, LevelArena, LevelId, NameId, SUB_ID, SubId};
 use crate::perf::TcCounters;
-use crate::syntax::{NatOp, eval_nat_pool_bin, eval_nat_pool_shr_land, eval_nat_pool_succ};
+use crate::syntax::{
+    NatOp, eval_nat_pool_bin, eval_nat_pool_shr_land, eval_nat_pool_succ, format_name,
+};
 
 macro_rules! flow_inc {
     ($tc:expr, $k:ident) => {
@@ -2273,10 +2275,8 @@ impl<'env> TypeChecker<'env> {
             return Ok(ty);
         }
         let Some(info) = self.lookup_const(cname) else {
-            return self.fail(format!(
-                "unknown constant `{}`",
-                self.env.names.display(cname)
-            ));
+            let dn = format_name(&self.env.names, cname);
+            return self.fail(format!("unknown constant `{dn}`"));
         };
         self.req(
             self.s.subs.slice(ls).len() == info.level_params.len(),

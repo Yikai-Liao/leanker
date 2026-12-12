@@ -1432,7 +1432,7 @@ impl RingEngine<'_, '_> {
         let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(head) else {
             return None;
         };
-        let cls = self.tc.tc.env.names.display(cid);
+        let cls = crate::syntax::format_name(&self.tc.tc.env.names, cid);
         if let Some(cr) = self.ctx.comm_ring_inst
             && let Some(inst) =
                 project_ring_class(self.tc, self.ctx.ty, self.ctx.u, "CommRing", cr, &cls)

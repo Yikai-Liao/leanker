@@ -16,7 +16,7 @@ use std::fmt;
 use crate::env::Environment;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::NatLit;
+use crate::syntax::{NatLit, format_name, lookup_dotted_name};
 use crate::tc::ScopedTcSession;
 
 pub use linarith::prove_linarith;
@@ -85,7 +85,7 @@ pub(crate) fn open_hyps(tc: &mut ScopedTcSession<'_>, hyps: &[HypEntry]) -> Vec<
 }
 
 pub(crate) fn lookup_const(env: &Environment, dotted: &str) -> Option<NameId> {
-    let id = env.names.lookup_dotted(dotted)?;
+    let id = lookup_dotted_name(&env.names, dotted)?;
     env.contains(id).then_some(id)
 }
 
@@ -400,7 +400,7 @@ impl AlgebraicCtx {
             _ => LevelArena::ZERO,
         };
         let carrier_name = match tc.tc.exprs.kind(ty) {
-            ExprKind::Const(cname, _) => Some(tc.tc.env.names.display(cname)),
+            ExprKind::Const(cname, _) => Some(format_name(&tc.tc.env.names, cname)),
             _ => None,
         };
 
@@ -522,7 +522,7 @@ impl AlgebraicCtx {
                 };
                 return AlgNode::Let(unfolded);
             }
-            ExprKind::Const(cname, _) if tc.tc.env.names.display(cname) == "Nat.zero" => {
+            ExprKind::Const(cname, _) if format_name(&tc.tc.env.names, cname) == "Nat.zero" => {
                 return AlgNode::Const(0);
             }
             _ => {}
@@ -533,7 +533,7 @@ impl AlgebraicCtx {
         let ExprKind::Const(cname, _) = tc.tc.exprs.kind(head) else {
             return AlgNode::Atom(e);
         };
-        let hname = tc.tc.env.names.display(cname);
+        let hname = format_name(&tc.tc.env.names, cname);
         match (hname.as_str(), args.as_slice()) {
             ("OfNat.ofNat", [_, raw_k, _]) => {
                 if let Some(k) = extract_nat_u64(tc, *raw_k) {
@@ -650,10 +650,10 @@ impl AlgebraicCtx {
 pub(crate) fn extract_nat_u64(tc: &ScopedTcSession<'_>, e: ExprId) -> Option<u64> {
     match tc.tc.exprs.kind(e) {
         ExprKind::NatVal(nid) => tc.tc.exprs.nat(nid).as_u64(),
-        ExprKind::Const(c, _) if tc.tc.env.names.display(c) == "Nat.zero" => Some(0),
+        ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == "Nat.zero" => Some(0),
         ExprKind::App(f, a) => {
             if let ExprKind::Const(c, _) = tc.tc.exprs.kind(f)
-                && tc.tc.env.names.display(c) == "Nat.succ"
+                && format_name(&tc.tc.env.names, c) == "Nat.succ"
             {
                 return extract_nat_u64(tc, a).map(|k| k + 1);
             }
@@ -670,7 +670,7 @@ pub(crate) fn extract_raw_or_ofnat(tc: &mut ScopedTcSession<'_>, e: ExprId) -> O
     let mut args = Vec::new();
     let h = tc.tc.exprs.unfold_apps(e, &mut args);
     if let ExprKind::Const(c, _) = tc.tc.exprs.kind(h)
-        && tc.tc.env.names.display(c) == "OfNat.ofNat"
+        && format_name(&tc.tc.env.names, c) == "OfNat.ofNat"
         && let [_, raw_k, _] = args.as_slice()
     {
         return extract_nat_u64(tc, *raw_k);

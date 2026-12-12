@@ -124,7 +124,10 @@ impl DefEqWhnfKernel {
         let sort1 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
         let mut pairs = Vec::with_capacity(depth);
         for i in 0..depth {
-            let nm = env.names.parse_dotted(&format!("d_{}", i % depth.max(4)));
+            let nm = leanker::syntax::intern_dotted_name(
+                &mut env.names,
+                &format!("d_{}", i % depth.max(4)),
+            );
             let f = env.exprs.mk_const(&env.levels, nm, &[LevelArena::ONE]);
             let lhs = env.exprs.mk_app(f, sort1);
             pairs.push((lhs, sort1));
@@ -215,12 +218,12 @@ fn seed_eq_and_nat_env() -> Environment {
     .expect("declare Nat");
 
     // 2. Eq.{u} : {α : Sort u} -> α -> α -> Prop
-    let u_nm = env.names.parse_dotted("u");
+    let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
     let u_lvl = env.levels.mk_param(u_nm);
     let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
     let prop = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
-    let eq_id = env.names.parse_dotted("Eq");
-    let eq_refl_id = env.names.parse_dotted("Eq.refl");
+    let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
+    let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
     let p_rhs = env.exprs.mk_pi(0, BinderInfo::Default, b1, prop);
@@ -355,7 +358,7 @@ impl ResugarLiftKernel {
         let ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
         let mut decls = Vec::with_capacity(count);
         for i in 0..count {
-            let nm = env.names.parse_dotted(&format!("lift_fn_{i}"));
+            let nm = leanker::syntax::intern_dotted_name(&mut env.names, &format!("lift_fn_{i}"));
             let mut body = b0;
             for _ in 0..(i % 4 + 1) {
                 let succ = env.exprs.mk_const(&env.levels, env.wk.nat_succ, &[]);

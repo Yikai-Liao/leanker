@@ -14,6 +14,7 @@ use crate::solve::{
     CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr, mk_const_open, mk_eq_mp,
     mk_eq_mpr, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
+use crate::syntax::format_name;
 use crate::tc::ScopedTcSession;
 
 const MAX_ENODES: usize = 2048;
@@ -183,7 +184,7 @@ fn harvest_and_splits(
 }
 
 fn is_const_named(tc: &ScopedTcSession<'_>, e: ExprId, name: &str) -> bool {
-    matches!(tc.tc.exprs.kind(e), ExprKind::Const(c, _) if tc.tc.env.names.display(c) == name)
+    matches!(tc.tc.exprs.kind(e), ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == name)
 }
 
 fn match_bin_const(

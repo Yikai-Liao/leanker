@@ -10,9 +10,7 @@ use std::path::Path;
 
 use flexser::{Error as SerError, ErrorCode, JsonCursor, for_each_ndjson_line};
 
-use crate::env::{
-    ConstantInfo, DeclKind, Environment, KernelError, NameArena, RecRule, Reducibility, Safety,
-};
+use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::check_and_add_quot;
 use crate::io::cone_scan::{
@@ -23,6 +21,7 @@ use crate::io::lift_parse::{
     build_decl_sig_meta, parse_raw_ind_group, parse_raw_scalar_decl, pass2_ie_record,
 };
 use crate::level::{LevelArena, LevelId, NameId};
+use crate::syntax::{NameBank, format_name, intern_name_num, intern_name_str, lookup_dotted_name};
 /// Bit 30 marks >= 30th distinct axiom (always unpermitted under standard 3-axiom gates).
 pub const AXIOM_OVERFLOW_BIT: u32 = 1u32 << 30;
 /// Bit 31 marks transitive reachability of any `unsafe` or `partial` declaration.
@@ -292,7 +291,7 @@ pub fn load_ndjson_cone(
     let mut keep_ie: Vec<u64> = vec![0u64; (ie_edges.len() + 63) >> 6];
     let mut withhold_ids: HashSet<NameId> = HashSet::new();
     for s in &withhold_set {
-        let nid = env.names.lookup_dotted(s);
+        let nid = lookup_dotted_name(&env.names, s);
         if let Some(id) = nid {
             withhold_ids.insert(id);
         }
@@ -331,7 +330,7 @@ pub fn load_ndjson_cone(
         active_decl.resize(raw_decls.len(), false);
         let mut cstack: Vec<NameId> = withhold_ids.iter().copied().collect();
         for r in roots {
-            if let Some(id) = env.names.lookup_dotted(r) {
+            if let Some(id) = lookup_dotted_name(&env.names, r) {
                 cstack.push(id);
             }
         }
@@ -351,7 +350,7 @@ pub fn load_ndjson_cone(
             "Quot.ind",
             "Eq",
         ] {
-            if let Some(id) = env.names.lookup_dotted(prim) {
+            if let Some(id) = lookup_dotted_name(&env.names, prim) {
                 cstack.push(id);
             }
         }
@@ -823,7 +822,7 @@ fn get_ie_mask(ie_ax_mask: &[u32], raw: u32) -> u32 {
 }
 
 struct Pass1State<'a> {
-    names: &'a mut NameArena,
+    names: &'a mut NameBank,
     levels: &'a mut LevelArena,
     name_map: &'a mut Vec<NameId>,
     level_map: &'a mut Vec<LevelId>,
@@ -1028,7 +1027,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                         } => {
                             let ax_bit = if axiom_names.len() < 30 {
                                 let b = 1u32 << axiom_names.len();
-                                axiom_names.push(names.display(*name));
+                                axiom_names.push(format_name(names, *name));
                                 b
                             } else {
                                 AXIOM_OVERFLOW_BIT
@@ -1157,10 +1156,10 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
     if let Some(idx) = rec_in {
         let nid = if let Some((pre, ref s)) = name_str {
             let pid = res_name(name_map, pre)?;
-            names.mk_str(pid, s)
+            intern_name_str(names, pid, s)
         } else if let Some((pre, num)) = name_num {
             let pid = res_name(name_map, pre)?;
-            names.mk_num(pid, num)
+            intern_name_num(names, pid, num)
         } else {
             return Err(KernelError::new(None, "malformed name record"));
         };

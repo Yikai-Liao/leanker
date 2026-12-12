@@ -23,16 +23,16 @@ pub mod tc;
 
 pub use audit::ClaimSet;
 pub use env::{
-    ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, NameArena, NameData,
-    ParamMeta, QuotKind, RecRule, Reducibility, Safety,
+    ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, ParamMeta, QuotKind,
+    RecRule, Reducibility, Safety,
 };
 pub use expr::{BankSlice, BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,
 };
-pub use level::{LevelArena, LevelData, LevelId, NameId};
+pub use level::{LevelArena, LevelData, LevelId};
 pub use olean::{check_olean_bytes, check_olean_paths, check_path_auto};
 pub use perf::{ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters};
-pub use syntax::NatLit;
+pub use syntax::{ANON_NAME, NameBank, NameId, NameView, NatLit};
 pub use tc::{ScopedTcSession, TypeChecker, WorkerTcSession};

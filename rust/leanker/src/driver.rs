@@ -20,6 +20,7 @@ use crate::io::lift::{ExtractedDecl, lift_decls_to_python, load_ndjson_foundatio
 use crate::io::resugar::generate_pyi_stubs;
 use crate::lang::{CompileMode, compile_module_in_session};
 use crate::level::NameId;
+use crate::syntax::format_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionKey {
@@ -230,7 +231,7 @@ fn run_inner(req_json: &str) -> Result<String, String> {
             s.extracted
                 .iter()
                 .filter(|d| {
-                    let dn = s.env.names.display(d.info.name);
+                    let dn = format_name(&s.env.names, d.info.name);
                     req.lift_targets.iter().any(|t| t == &dn)
                 })
                 .cloned()

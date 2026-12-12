@@ -1,265 +1,20 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Kernel `Environment`, hierarchical `NameArena`, declaration table, and causal `WfCache`.
+//! Kernel `Environment`, declaration table, and causal `WfCache`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use stria::{FlatMap, FlatSet, InternTable, hash_bytes, hash_u64_pair};
+use stria::{FlatMap, FlatSet, hash_u64_pair};
 
 use crate::expr::BankSlice;
 use crate::expr::{
     BinderInfo, ExprArena, ExprId, ExprKind, FVarId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
     TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR, VT_SORT,
 };
-use crate::level::{LevelArena, LevelData, LevelId, NameId};
-
-/// Hierarchical Lean `Name` segment view backed by [`NameArena`]'s contiguous string slab.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NameData<'a> {
-    /// Root anonymous name (`0`).
-    Anon,
-    /// `prefix.str`.
-    Str(NameId, &'a str),
-    /// `prefix.num`.
-    Num(NameId, u64),
-}
-
-const NAME_KIND_ANON: u32 = u32::MAX;
-const NAME_KIND_NUM: u32 = u32::MAX - 1;
-
-#[derive(Clone, Copy)]
-struct NameEntry {
-    hash: u64,
-    payload: u64,
-    pre: NameId,
-    kind_len: u32,
-}
-
-#[derive(Clone)]
-struct NameStore {
-    entries: Vec<NameEntry>,
-    text: String,
-}
-
-/// Hash-consed hierarchical `Name` table (`0` is always `Anon`) backed by a contiguous UTF-8 slab.
-#[derive(Clone)]
-pub struct NameArena {
-    store: NameStore,
-    intern: InternTable,
-}
-
-impl Default for NameArena {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for NameArena {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "NameArena(len={})", self.store.entries.len())
-    }
-}
-
-impl NameArena {
-    /// Anonymous root `NameId`.
-    pub const ANON: NameId = 0;
-
-    /// Creates a new [`NameArena`] with `0 = Anon`.
-    pub fn new() -> Self {
-        Self::with_capacity(512)
-    }
-
-    /// Creates a [`NameArena`] pre-sized for `cap` unique names.
-    pub fn with_capacity(cap: usize) -> Self {
-        let cap = cap.max(16);
-        let mut entries = Vec::with_capacity(cap);
-        let mut intern = InternTable::with_capacity(cap);
-        let h = hash_u64_pair(0, 0);
-        entries.push(NameEntry {
-            hash: h,
-            payload: 0,
-            pre: 0,
-            kind_len: NAME_KIND_ANON,
-        });
-        intern.insert_unique(h, 0, |i| entries[i as usize].hash);
-        Self {
-            store: NameStore {
-                entries,
-                text: String::with_capacity(cap.saturating_mul(10)),
-            },
-            intern,
-        }
-    }
-
-    /// Number of interned names (including `0 = Anon`).
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.store.entries.len()
-    }
-
-    /// Returns `true` when only `Anon` is present.
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.store.entries.len() <= 1
-    }
-
-    /// Captures the current watermark for a subsequent [`Self::rewind`].
-    #[inline(always)]
-    pub fn mark(&self) -> usize {
-        self.store.entries.len()
-    }
-
-    /// Rewinds any names interned after `mark` in O(|delta|) without tombstones.
-    pub fn rewind(&mut self, mark: usize) {
-        let target = mark.max(1);
-        let mut min_off = self.store.text.len();
-        for id in (target..self.store.entries.len()).rev() {
-            let e = self.store.entries[id];
-            let _ = self.intern.remove_id(e.hash, id as u32);
-            if e.kind_len < NAME_KIND_NUM {
-                min_off = min_off.min(e.payload as usize);
-            }
-        }
-        self.store.entries.truncate(target);
-        self.store.text.truncate(min_off);
-    }
-
-    /// Retrieves [`NameData`] for `id`.
-    #[inline(always)]
-    pub fn get(&self, id: NameId) -> NameData<'_> {
-        let e = self.store.entries[id as usize];
-        match e.kind_len {
-            NAME_KIND_ANON => NameData::Anon,
-            NAME_KIND_NUM => NameData::Num(e.pre, e.payload),
-            len => NameData::Str(
-                e.pre,
-                &self.store.text[e.payload as usize..e.payload as usize + len as usize],
-            ),
-        }
-    }
-
-    /// Interns `pre.s`.
-    #[inline]
-    pub fn mk_str(&mut self, pre: NameId, s: &str) -> NameId {
-        let h = hash_u64_pair((pre as u64) ^ 1, hash_bytes(s.as_bytes()));
-        let slen = s.len() as u32;
-        self.intern.intern_in(
-            &mut self.store,
-            h,
-            |st, i| {
-                let e = st.entries[i as usize];
-                e.pre == pre
-                    && e.kind_len == slen
-                    && &st.text[e.payload as usize..e.payload as usize + slen as usize] == s
-            },
-            |st| {
-                let off = st.text.len() as u64;
-                st.text.push_str(s);
-                let id = st.entries.len() as u32;
-                st.entries.push(NameEntry {
-                    hash: h,
-                    payload: off,
-                    pre,
-                    kind_len: slen,
-                });
-                id
-            },
-            |st, i| st.entries[i as usize].hash,
-        )
-    }
-
-    /// Interns `pre.num`.
-    #[inline]
-    pub fn mk_num(&mut self, pre: NameId, num: u64) -> NameId {
-        let h = hash_u64_pair((pre as u64) ^ 2, num);
-        self.intern.intern_in(
-            &mut self.store,
-            h,
-            |st, i| {
-                let e = st.entries[i as usize];
-                e.kind_len == NAME_KIND_NUM && e.pre == pre && e.payload == num
-            },
-            |st| {
-                let id = st.entries.len() as u32;
-                st.entries.push(NameEntry {
-                    hash: h,
-                    payload: num,
-                    pre,
-                    kind_len: NAME_KIND_NUM,
-                });
-                id
-            },
-            |st, i| st.entries[i as usize].hash,
-        )
-    }
-
-    /// Looks up `pre.s` without mutating the arena.
-    pub fn lookup_str(&self, pre: NameId, s: &str) -> Option<NameId> {
-        let h = hash_u64_pair((pre as u64) ^ 1, hash_bytes(s.as_bytes()));
-        let slen = s.len() as u32;
-        self.intern.find_id(h, |i| {
-            let e = self.store.entries[i as usize];
-            e.pre == pre
-                && e.kind_len == slen
-                && &self.store.text[e.payload as usize..e.payload as usize + slen as usize] == s
-        })
-    }
-
-    /// Looks up `pre.num` without mutating the arena.
-    pub fn lookup_num(&self, pre: NameId, num: u64) -> Option<NameId> {
-        let h = hash_u64_pair((pre as u64) ^ 2, num);
-        self.intern.find_id(h, |i| {
-            let e = self.store.entries[i as usize];
-            e.kind_len == NAME_KIND_NUM && e.pre == pre && e.payload == num
-        })
-    }
-
-    /// Resolves policy names consisting strictly of non-empty string segments.
-    pub(crate) fn lookup_policy_name(&self, path: &str) -> Option<NameId> {
-        path.split('.').try_fold(Self::ANON, |pre, part| {
-            if part.is_empty() {
-                None
-            } else {
-                self.lookup_str(pre, part)
-            }
-        })
-    }
-
-    /// Looks up a dotted path without mutating `self`.
-    pub fn lookup_dotted(&self, dotted: &str) -> Option<NameId> {
-        let mut cur = Self::ANON;
-        for part in dotted.split('.').filter(|p| !p.is_empty()) {
-            cur = match part
-                .parse::<u64>()
-                .ok()
-                .and_then(|n| self.lookup_num(cur, n))
-            {
-                Some(id) => id,
-                None => self.lookup_str(cur, part)?,
-            };
-        }
-        Some(cur)
-    }
-
-    /// Interns a dotted ASCII path such as `"Nat.add"`.
-    pub fn parse_dotted(&mut self, dotted: &str) -> NameId {
-        dotted
-            .split('.')
-            .filter(|p| !p.is_empty())
-            .fold(Self::ANON, |c, p| self.mk_str(c, p))
-    }
-
-    /// Formats `id` into human-readable dotted notation.
-    pub fn display(&self, id: NameId) -> String {
-        match self.get(id) {
-            NameData::Anon => "[anonymous]".to_owned(),
-            NameData::Str(0, s) => s.to_owned(),
-            NameData::Num(0, n) => n.to_string(),
-            NameData::Str(p, s) => format!("{}.{s}", self.display(p)),
-            NameData::Num(p, n) => format!("{}.{n}", self.display(p)),
-        }
-    }
-}
+use crate::level::{LevelArena, LevelData, LevelId};
+use crate::syntax::{
+    NameBank, NameId, NameView, format_name, intern_dotted_name, name_view, rewind_names,
+};
 
 /// Declaration safety tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,8 +165,8 @@ macro_rules! def_wk {
         pub struct WellKnownNames { $(#[doc = $lit] pub $field: NameId,)* }
         impl WellKnownNames {
             /// Interns all well-known names in `names`.
-            pub fn new(names: &mut NameArena) -> Self {
-                Self { $($field: names.parse_dotted($lit),)* }
+            pub fn new(names: &mut NameBank) -> Self {
+                Self { $($field: intern_dotted_name(names, $lit),)* }
             }
         }
     };
@@ -547,7 +302,7 @@ pub(crate) struct SealedPlans {
 #[derive(Clone, Debug)]
 pub struct Environment {
     /// Interned names.
-    pub names: NameArena,
+    pub names: NameBank,
     /// Interned universe levels.
     pub levels: LevelArena,
     /// Interned expressions.
@@ -714,7 +469,7 @@ impl Environment {
 
     /// Creates an empty [`Environment`] pre-sized for `expr_cap` expression nodes.
     pub fn with_expr_capacity(expr_cap: usize) -> Self {
-        let mut names = NameArena::with_capacity((expr_cap / 16).max(512));
+        let mut names = NameBank::with_capacity((expr_cap / 16).max(512));
         let wk = WellKnownNames::new(&mut names);
         let ccap = (expr_cap / 64).max(256);
         Self {
@@ -1078,7 +833,7 @@ impl Environment {
                 on_remove(name);
             }
         }
-        self.names.rewind(mark.names_mark);
+        rewind_names(&mut self.names, mark.names_mark);
         self.const_idx.truncate(self.names.len());
         self.levels.reset_overlay();
         self.exprs.reset_worker_overlay();
@@ -1190,7 +945,7 @@ impl Environment {
         let mut out: Vec<String> = self
             .axioms_used
             .iter()
-            .map(|&n| self.names.display(n))
+            .map(|&n| format_name(&self.names, n))
             .collect();
         out.sort();
         out
@@ -1200,7 +955,7 @@ impl Environment {
     pub fn insert(&mut self, mut info: ConstantInfo) -> Result<(), KernelError> {
         if self.contains(info.name) {
             return Err(KernelError::new(
-                Some(self.names.display(info.name)),
+                Some(format_name(&self.names, info.name)),
                 "duplicate declaration name",
             ));
         }
@@ -1474,7 +1229,7 @@ impl Environment {
                         let Some(info) = self.get(name) else {
                             return Err(KernelError::new(
                                 None,
-                                format!("unknown constant `{}`", self.names.display(name)),
+                                format!("unknown constant `{}`", format_name(&self.names, name)),
                             ));
                         };
                         if info.order_id >= order_ceiling && !allowed_self.contains(&name) {
@@ -1482,7 +1237,7 @@ impl Environment {
                                 None,
                                 format!(
                                     "forward reference to constant `{}`",
-                                    self.names.display(name)
+                                    format_name(&self.names, name)
                                 ),
                             ));
                         }
@@ -1491,7 +1246,7 @@ impl Environment {
                                 None,
                                 format!(
                                     "safe declaration references partial constant `{}`",
-                                    self.names.display(name)
+                                    format_name(&self.names, name)
                                 ),
                             ));
                         }
@@ -1500,7 +1255,7 @@ impl Environment {
                                 None,
                                 format!(
                                     "non-unsafe declaration references unsafe constant `{}`",
-                                    self.names.display(name)
+                                    format_name(&self.names, name)
                                 ),
                             ));
                         }
@@ -1510,7 +1265,7 @@ impl Environment {
                                 None,
                                 format!(
                                     "universe level arity mismatch on `{}`",
-                                    self.names.display(name)
+                                    format_name(&self.names, name)
                                 ),
                             ));
                         }
@@ -1522,7 +1277,7 @@ impl Environment {
                                 None,
                                 format!(
                                     "undeclared universe parameter in `{}`",
-                                    self.names.display(name)
+                                    format_name(&self.names, name)
                                 ),
                             ));
                         }
@@ -1607,7 +1362,7 @@ impl Environment {
     #[inline]
     pub(crate) fn is_nat_backed(&self, cname: NameId) -> bool {
         self.is_nat_prim(cname)
-            || matches!(self.names.get(cname), NameData::Str(p, _) | NameData::Num(p, _) if self.is_nat_prim(p))
+            || matches!(name_view(&self.names, cname), NameView::Str(p, _) | NameView::Num(p, _) if self.is_nat_prim(p))
     }
 
     pub(crate) fn single_ctor_struct<'a>(

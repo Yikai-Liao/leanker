@@ -10,6 +10,7 @@ use crate::env::{
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 use crate::level::{LevelArena, LevelId, NameId};
+use crate::syntax::{format_name, intern_dotted_name, intern_name_str};
 use crate::tc::{TypeChecker, WorkerTcSession};
 
 /// Raw inductive type record parsed from an export stream.
@@ -101,7 +102,7 @@ pub fn check_and_add_quot(
     ty: ExprId,
     kind_str: &str,
 ) -> Result<(), KernelError> {
-    let dname = env.names.display(name);
+    let dname = format_name(&env.names, name);
     if has_dup_names(&lparams) {
         return Err(derr(&dname, "duplicate universe parameters in quot"));
     }
@@ -149,7 +150,7 @@ pub fn check_and_add_quot(
             env.exprs.mk_app_many(quot, &[b2, b1])
         }
         QuotKind::Lift => {
-            let eq_name = env.names.parse_dotted("Eq");
+            let eq_name = intern_dotted_name(&mut env.names, "Eq");
             let eq = env
                 .get(eq_name)
                 .ok_or_else(|| derr(&dname, "Quot.lift requires Eq"))?;
@@ -416,25 +417,25 @@ fn prepare_block(
         ordered_ctors.len() == ctors.len(),
         "orphan constructor in inductive block",
     )?;
-    let rec_names_pre = all.iter().map(|&n| env.names.mk_str(n, "rec")).collect();
+    let rec_names_pre = all
+        .iter()
+        .map(|&n| intern_name_str(&mut env.names, n, "rec"))
+        .collect();
     let hint_elim = recs
         .first()
         .filter(|r| r.level_params.len() == lparams.len() + 1)
         .map(|r| r.level_params[0])
         .filter(|u| !lparams.contains(u));
-    let fresh_elim_param = match hint_elim {
-        Some(u) => u,
-        None => {
-            let mut fresh = "_rec_u".to_owned();
-            loop {
-                let n = env.names.mk_str(0, &fresh);
-                if !lparams.contains(&n) {
-                    break n;
-                }
-                fresh.push('_');
+    let fresh_elim_param = hint_elim.unwrap_or_else(|| {
+        let mut fresh = "_rec_u".to_owned();
+        loop {
+            let n = intern_name_str(&mut env.names, 0, &fresh);
+            if !lparams.contains(&n) {
+                break n;
             }
+            fresh.push('_');
         }
-    };
+    });
     Ok(DeferredInductive {
         order_ceiling: env.len() as u32,
         types,
@@ -641,15 +642,15 @@ fn auxiliary_slots(env: &mut Environment, d: &DeferredInductive) -> Vec<AuxNameS
     let mut probe = 0;
     (0..d.types[0].num_nested)
         .map(|i| {
-            let user_rec = env.names.mk_str(d.types[0].name, &format!("rec_{}", i + 1));
+            let user_rec =
+                intern_name_str(&mut env.names, d.types[0].name, &format!("rec_{}", i + 1));
             loop {
                 probe += 1;
-                let aux_ind = env
-                    .names
-                    .mk_str(d.types[0].name, &format!("_nested_{probe}"));
-                let aux_rec = env.names.mk_str(aux_ind, "rec");
+                let aux_ind =
+                    intern_name_str(&mut env.names, d.types[0].name, &format!("_nested_{probe}"));
+                let aux_rec = intern_name_str(&mut env.names, aux_ind, "rec");
                 let ctor_names: Vec<_> = (0..32)
-                    .map(|j| env.names.mk_str(aux_ind, &format!("ctor_{j}")))
+                    .map(|j| intern_name_str(&mut env.names, aux_ind, &format!("ctor_{j}")))
                     .collect();
                 let names: Vec<_> = [aux_ind, aux_rec]
                     .into_iter()
@@ -1101,6 +1102,9 @@ fn synth_recursors_in_tc(
             }
             let (_, mut cur) = open_binders(tc, c.ty, &params, num_params)?;
 
+            let cerr = |tc: &TypeChecker<'_>, msg: &str| {
+                Err(derr(&format_name(&tc.env.names, c.name), msg))
+            };
             let mut fields = Vec::with_capacity(c.num_fields as usize);
             let mut rec_fields = Vec::with_capacity(c.num_fields as usize);
             let mut pending_f = Vec::with_capacity(c.num_fields as usize);
@@ -1108,10 +1112,10 @@ fn synth_recursors_in_tc(
                 let dom = tc.exprs.instantiate_rev(raw_dom, &pending_f);
                 let field_sort = tc.infer_sort_unchecked(dom)?;
                 if !is_prop_ind && !tc.levels.leq(field_sort, result_level) {
-                    return Err(derr(
-                        &tc.env.names.display(c.name),
+                    return cerr(
+                        tc,
                         "constructor field universe exceeds inductive resultant Sort",
-                    ));
+                    );
                 }
                 let clean_dom = strip_gadget(tc.env, tc, dom)?;
                 let has_ind = expr_mentions_any_const(tc, clean_dom, expanded_all);
@@ -1134,24 +1138,18 @@ fn synth_recursors_in_tc(
             }
             cur = tc.exprs.instantiate_rev(cur, &pending_f);
             if fields.len() != c.num_fields as usize {
-                return Err(derr(
-                    &tc.env.names.display(c.name),
+                return cerr(
+                    tc,
                     "constructor numFields mismatch (non-Pi return or unreduced type)",
-                ));
+                );
             }
             let Some((ret_owner, ret_indices)) =
                 match_ind_app(tc, cur, exp_types, expanded_all, &ind_us, &params)
             else {
-                return Err(derr(
-                    &tc.env.names.display(c.name),
-                    "invalid constructor return type application",
-                ));
+                return cerr(tc, "invalid constructor return type application");
             };
             if ret_owner != owner_idx {
-                return Err(derr(
-                    &tc.env.names.display(c.name),
-                    "constructor returns wrong mutual inductive type",
-                ));
+                return cerr(tc, "constructor returns wrong mutual inductive type");
             }
             shapes.push(CtorShape {
                 ctor: c,

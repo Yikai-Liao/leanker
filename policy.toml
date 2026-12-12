@@ -328,7 +328,7 @@ files = [
   "rust/leanker/src/open/**/*.rs",
 ]
 forbid_patterns = [
-  '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|LSliceId|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
+  '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|NameArena|NameData|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|LSliceId|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
   "struct\\s+(?:Checker|Theory|NbeState|EvalStack|MemoTables|ValBank|ExprBank|OpenCtx|OpenState|Conv|ConvCtx|Infer|InferCtx|CheckCtx|Whnf|WhnfCtx)\\s*<'",
   '^\s*#\[test\]',
   '\bmod\s+tests\s*\{',
@@ -498,7 +498,7 @@ reason = "Quarantine ratchet for solve/mod.rs (splitting logic out of mod.rs dow
 [[max_loc]]
 name = "legacy-quarantine-lang-expr-lower"
 files = ["rust/leanker/src/lang/expr_lower.rs"]
-max_lines = 1092
+max_lines = 1089
 reason = "Quarantine ratchet for lang/expr_lower.rs (splitting to <= 750 SLOC)."
 
 [[max_loc]]
@@ -522,7 +522,7 @@ reason = "Quarantine ratchet for solve/linarith.rs (extracting simplex.rs <= 750
 [[max_loc]]
 name = "legacy-quarantine-lang-lower"
 files = ["rust/leanker/src/lang/lower.rs"]
-max_lines = 1333
+max_lines = 1323
 reason = "Quarantine ratchet for lang/lower.rs (splitting to lower_decl.rs & lower_expr.rs <= 750 SLOC)."
 
 [[max_loc]]
@@ -534,7 +534,7 @@ reason = "Quarantine ratchet for solve/ring.rs (extracting poly.rs <= 750 SLOC).
 [[max_loc]]
 name = "legacy-quarantine-induct"
 files = ["rust/leanker/src/induct.rs"]
-max_lines = 1571
+max_lines = 1569
 reason = "Quarantine ratchet for flat src/induct.rs (migrating to S2 check/{induct,recursor}.rs <= 550 SLOC)."
 
 [[max_loc]]
@@ -546,13 +546,13 @@ reason = "Quarantine ratchet for flat src/expr.rs (migrating to S0 syntax/expr.r
 [[max_loc]]
 name = "legacy-quarantine-olean"
 files = ["rust/leanker/src/olean.rs"]
-max_lines = 3226
+max_lines = 3220
 reason = "Quarantine ratchet for flat src/olean.rs (migrating to S3 io/{olean,pack}.rs <= 750 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-env"
 files = ["rust/leanker/src/env.rs"]
-max_lines = 3359
+max_lines = 3158
 reason = "Quarantine ratchet for flat src/env.rs (migrating to S0 syntax/theory.rs & S1 nbe/{stack,memo}.rs <= 550 SLOC)."
 
 [[max_loc]]

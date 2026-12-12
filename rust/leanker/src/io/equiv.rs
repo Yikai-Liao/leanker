@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 
 use flexser::JsonCursor;
 
-use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, NameArena, NameData, Safety};
+use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::expr::{ExprId, ExprKind};
 use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
 use crate::lang::CompiledDecl;
-use crate::level::{LevelArena, LevelData, LevelId, NameId};
+use crate::level::{LevelArena, LevelData, LevelId};
 use crate::olean::decode_olean_path_decls;
+use crate::syntax::{
+    NameBank, NameId, NameView, format_name, intern_name_num, intern_name_str, lookup_dotted_name,
+    name_view,
+};
 
 /// Parsed `comparator.json` verification challenge specification.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -204,7 +208,7 @@ pub fn audit_strict_olean_equivalence(
     let mut report = OleanEquivReport::default();
     for path in oracle_oleans {
         for (oracle, value) in decode_olean_path_decls(path, solution_env)? {
-            let name = solution_env.names.display(oracle.name);
+            let name = format_name(&solution_env.names, oracle.name);
             if name.contains("._proof_") || name.contains("._@.") || name.starts_with("_private.") {
                 continue;
             }
@@ -237,7 +241,7 @@ pub fn audit_strict_olean_equivalence(
     }
     let compiled: HashMap<_, _> = compiled_decls.iter().map(|d| (d.name, d)).collect();
     for oracle in withheld_oracles {
-        let name = solution_env.names.display(oracle.info.name);
+        let name = format_name(&solution_env.names, oracle.info.name);
         let Some(solution) = audit(&name, &mut report.violations, || {
             compiled
                 .get(&oracle.info.name)
@@ -301,8 +305,7 @@ fn audit<T>(
         .ok()
 }
 fn lookup(env: &Environment, name: &str) -> Result<ConstantInfo, String> {
-    env.names
-        .lookup_dotted(name)
+    lookup_dotted_name(&env.names, name)
         .and_then(|n| env.get(n))
         .cloned()
         .ok_or_else(|| format!("missing `{name}` in environment"))
@@ -356,16 +359,16 @@ impl Xfer<'_> {
         }
         Ok(())
     }
-    fn name(src: &NameArena, id: NameId, dst: &mut NameArena) -> NameId {
-        match src.get(id) {
-            NameData::Anon => 0,
-            NameData::Str(pre, s) => {
+    fn name(src: &NameBank, id: NameId, dst: &mut NameBank) -> NameId {
+        match name_view(src, id) {
+            NameView::Anon => 0,
+            NameView::Str(pre, s) => {
                 let p = Self::name(src, pre, dst);
-                dst.mk_str(p, s)
+                intern_name_str(dst, p, s)
             }
-            NameData::Num(pre, n) => {
+            NameView::Num(pre, n) => {
                 let p = Self::name(src, pre, dst);
-                dst.mk_num(p, n)
+                intern_name_num(dst, p, n)
             }
         }
     }
@@ -418,7 +421,7 @@ impl Xfer<'_> {
                 let di = self.dst.get(dc).cloned().ok_or_else(|| {
                     format!(
                         "statement constant `{}` missing in solution environment",
-                        self.src.names.display(cname)
+                        format_name(&self.src.names, cname)
                     )
                 })?;
                 if !self.verified.contains(&cname) && self.active.insert(cname) {

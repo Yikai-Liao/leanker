@@ -8,6 +8,7 @@ use stria::FlatSet;
 
 use crate::import::{VerifiedExport, load_bytes};
 use crate::olean::load_path;
+use crate::syntax::{format_name, lookup_policy_name};
 use crate::{
     CheckOptions, CheckReport, ConstantInfo, DeclKind, Environment, ExprId, KernelError, NameId,
     Safety, TypeChecker,
@@ -73,9 +74,7 @@ impl ClaimSet {
         let mut tc = TypeChecker::new(&reference);
         for name in &opts.required_constants {
             let err = |message| KernelError::new(Some(name.clone()), message);
-            let info = reference
-                .names
-                .lookup_policy_name(name)
+            let info = lookup_policy_name(&reference.names, name)
                 .and_then(|id| reference.get(id))
                 .ok_or_else(|| err("missing reference statement"))?;
             if info.safety != Safety::Safe
@@ -118,7 +117,7 @@ impl ClaimSet {
                 .is_some_and(|c| matches!(c.kind, DeclKind::Axiom))
             {
                 return Err(KernelError::new(
-                    Some(env.names.display(id)),
+                    Some(format_name(&env.names, id)),
                     "axiom missing from reference",
                 ));
             }
@@ -126,7 +125,8 @@ impl ClaimSet {
 
         let mut tc = TypeChecker::new(env);
         for expected in self.reference.declarations() {
-            let err = |message| KernelError::new(Some(env.names.display(expected.name)), message);
+            let err =
+                |message| KernelError::new(Some(format_name(&env.names, expected.name)), message);
             let actual = env
                 .get(expected.name)
                 .ok_or_else(|| err("missing pinned declaration"))?;

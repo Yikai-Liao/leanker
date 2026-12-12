@@ -28,7 +28,10 @@ use crate::level::{LevelArena, LevelId, NameId};
 use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
 };
-use crate::syntax::{NatLit, parse_decimal_nat};
+use crate::syntax::{
+    NameView, NatLit, format_name, intern_name_num, intern_name_str, lookup_dotted_name,
+    lookup_name_str, lookup_policy_name, name_view, parse_decimal_nat,
+};
 use crate::tc::WorkerTcSession;
 
 /// Binary magic header for `.leanker` columnar environment frames.
@@ -79,19 +82,17 @@ impl CheckOptions {
             for id in env.axiom_ids() {
                 if !allowed
                     .iter()
-                    .any(|name| env.names.lookup_policy_name(name) == Some(id))
+                    .any(|name| lookup_policy_name(&env.names, name) == Some(id))
                 {
                     return Err(KernelError::new(
-                        Some(env.names.display(id)),
+                        Some(format_name(&env.names, id)),
                         "unauthorized axiom used outside manifest whitelist",
                     ));
                 }
             }
         }
         for req in &self.required_constants {
-            let info = env
-                .names
-                .lookup_policy_name(req)
+            let info = lookup_policy_name(&env.names, req)
                 .and_then(|id| env.get(id))
                 .ok_or_else(|| {
                     KernelError::new(
@@ -1985,12 +1986,11 @@ impl ImporterSession {
                     ));
                 }
                 let pre = name(self, a)?;
+                let n64 = u64::from(b) | (u64::from(c) << 32);
                 let nid = if matches!(kind, NameStr) {
-                    self.env.names.mk_str(pre, text(b, c))
+                    intern_name_str(&mut self.env.names, pre, text(b, c))
                 } else {
-                    self.env
-                        .names
-                        .mk_num(pre, u64::from(b) | (u64::from(c) << 32))
+                    intern_name_num(&mut self.env.names, pre, n64)
                 };
                 return if self.name_map.insert(u64::from(id), nid) {
                     Ok(())
@@ -2360,28 +2360,28 @@ impl ImporterSession {
                 Ok(())
             }
             "str" => {
-                let mut pre: Option<u64> = None;
-                let mut deferred_s: Option<String> = None;
-                let mut built: Option<NameId> = None;
+                let (mut pre, mut deferred_s, mut built) = (None, None::<String>, None);
                 c.read_object(|k2, c2| match k2 {
                     "pre" => {
                         let p_raw = c2.read_u64()?;
                         pre = Some(p_raw);
-                        if let Some(ref ds) = deferred_s {
-                            match self.resolve_name(p_raw) {
-                                Ok(p_id) => built = Some(self.env.names.mk_str(p_id, ds)),
+                        if let Some(ds) = deferred_s.as_deref() {
+                            let pid = match self.resolve_name(p_raw) {
+                                Ok(p) => p,
                                 Err(ke) => return fail_ser(c2, &mut inner_err, ke),
-                            }
+                            };
+                            built = Some(intern_name_str(&mut self.env.names, pid, ds));
                         }
                         Ok(())
                     }
                     "str" => {
                         let js = c2.read_str()?;
                         if let Some(p_raw) = pre {
-                            match self.resolve_name(p_raw) {
-                                Ok(p_id) => built = Some(self.env.names.mk_str(p_id, js.as_str())),
+                            let pid = match self.resolve_name(p_raw) {
+                                Ok(p) => p,
                                 Err(ke) => return fail_ser(c2, &mut inner_err, ke),
-                            }
+                            };
+                            built = Some(intern_name_str(&mut self.env.names, pid, js.as_str()));
                         } else {
                             deferred_s = Some(js.as_str().to_owned());
                         }
@@ -2550,7 +2550,7 @@ impl ImporterSession {
                 built
             } else if let Some((pre_raw, num)) = name_num {
                 let pre = self.resolve_name(pre_raw)?;
-                self.env.names.mk_num(pre, num)
+                intern_name_num(&mut self.env.names, pre, num)
             } else {
                 return Err(KernelError::new(None, "incomplete `in` record"));
             };
@@ -2759,7 +2759,7 @@ impl ImporterSession {
         }
         if lparams.contains(&0) || has_dup_names(lparams) {
             return Err(KernelError::new(
-                Some(self.env.names.display(name)),
+                Some(format_name(&self.env.names, name)),
                 "invalid or duplicate universe parameters",
             ));
         }
@@ -2868,7 +2868,7 @@ impl ImporterSession {
             u32::MAX
         };
         self.check_wf_profiled(t, &d.params, d.safety, ty_ceiling, &[])
-            .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
+            .map_err(|e| KernelError::new(Some(format_name(&self.env.names, n)), e.message))?;
         let kind = match d.tag {
             DeclTag::Axiom => DeclKind::Axiom,
             DeclTag::Opaque => DeclKind::Opaque,
@@ -2908,7 +2908,7 @@ impl ImporterSession {
                 &[]
             };
             self.check_wf_profiled(v, &d.params, d.safety, pre_ceiling, allowed_self)
-                .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
+                .map_err(|e| KernelError::new(Some(format_name(&self.env.names, n)), e.message))?;
             DeferredTask::Body {
                 ty: t,
                 value: v,
@@ -3213,9 +3213,9 @@ impl ImporterSession {
 }
 
 fn decl_namespace(env: &Environment, name: NameId) -> NameId {
-    match env.names.get(name) {
-        crate::env::NameData::Anon => 0,
-        crate::env::NameData::Str(p, _) | crate::env::NameData::Num(p, _) => p,
+    match name_view(&env.names, name) {
+        NameView::Anon => 0,
+        NameView::Str(p, _) | NameView::Num(p, _) => p,
     }
 }
 
@@ -3289,10 +3289,10 @@ fn finalize_profile_timings(
             let ns_str = if r.ns_id == 0 {
                 "<root>".to_owned()
             } else {
-                env.names.display(r.ns_id)
+                format_name(&env.names, r.ns_id)
             };
             DeclHotspot {
-                name: env.names.display(d.name),
+                name: format_name(&env.names, d.name),
                 namespace: ns_str,
                 kind: decl_kind_tag(env, d),
                 elapsed_us: r.elapsed_us,
@@ -3312,7 +3312,7 @@ fn finalize_profile_timings(
             namespace: if nid == 0 {
                 "<root>".to_owned()
             } else {
-                env.names.display(nid)
+                format_name(&env.names, nid)
             },
             total_ms: us as f64 / 1000.0,
             decl_count: cnt,
@@ -3324,7 +3324,7 @@ fn finalize_profile_timings(
 fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, required: &[String]) {
     let mut seeds = Vec::with_capacity(required.len());
     for req in required {
-        let Some(nid) = env.names.lookup_dotted(req) else {
+        let Some(nid) = lookup_dotted_name(&env.names, req) else {
             return;
         };
         if env.get(nid).is_none() {
@@ -3431,7 +3431,7 @@ fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, requ
                     DeclKind::Inductive { ctors, all, .. } => {
                         for &t in all {
                             push_c(t, &mut seen_const, &mut cstack);
-                            if let Some(rn) = env.names.lookup_str(t, "rec") {
+                            if let Some(rn) = lookup_name_str(&env.names, t, "rec") {
                                 push_c(rn, &mut seen_const, &mut cstack);
                             }
                         }
@@ -3460,7 +3460,7 @@ fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, requ
                         ] {
                             push_c(qn, &mut seen_const, &mut cstack);
                         }
-                        if let Some(eq_id) = env.names.lookup_str(0, "Eq") {
+                        if let Some(eq_id) = lookup_name_str(&env.names, 0, "Eq") {
                             push_c(eq_id, &mut seen_const, &mut cstack);
                         }
                     }
@@ -3717,7 +3717,7 @@ fn run_deferred_checks_opts(
                         if let Err(e) = r {
                             return Err((
                                 d.decl_index,
-                                KernelError::new(Some(env.names.display(d.name)), e.message),
+                                KernelError::new(Some(format_name(&env.names, d.name)), e.message),
                             ));
                         }
                     }
@@ -4365,12 +4365,12 @@ mod tests {
         let zero = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
         let succ = env.levels.mk_succ(LevelArena::ZERO);
         let one = env.exprs.mk_sort(&env.levels, succ);
-        let ns = env.names.mk_str(0, "Errors");
+        let ns = intern_name_str(&mut env.names, 0, "Errors");
         let deferred: Vec<_> = (0..420)
             .map(|i| DeferredBody {
                 decl_index: i,
                 order_ceiling: 0,
-                name: env.names.mk_num(ns, i as u64),
+                name: intern_name_num(&mut env.names, ns, i as u64),
                 task: DeferredTask::Body {
                     ty: one,
                     value: if i == 7 || i == 419 { one } else { zero },

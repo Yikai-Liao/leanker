@@ -14,26 +14,33 @@ use crate::level::{LevelArena, LevelId, NameId};
 use crate::solve::{
     HypEntry, linarith::prove_linarith, prove_refl, ring::prove_ring, simp::prove_simp,
 };
-use crate::syntax::{NatLit, parse_decimal_nat};
+use crate::syntax::{
+    NatLit, format_name, intern_dotted_name, intern_name_str, lookup_dotted_name, parse_decimal_nat,
+};
 
 impl<'a> LowerCtx<'a> {
+    fn try_carrier_prim(&mut self, ty: ExprId, sfx: &str, args: &[ExprId]) -> Option<ExprId> {
+        let ExprKind::Const(cid, _) = self.env.exprs.kind(ty) else {
+            return None;
+        };
+        let prim = format!("{}.{sfx}", format_name(&self.env.names, cid));
+        let f = self.mk_const_dotted(&prim, &[]).ok()?;
+        Some(self.env.exprs.mk_app_many(f, args))
+    }
+
     pub(super) fn lower_level(&mut self, ast: &Expr) -> Result<LevelId, CompileError> {
         match ast {
             Expr::IntLit(s, sp) => {
                 let k = s
                     .parse::<u32>()
                     .map_err(|_| CompileError::new(Some(*sp), "level integer overflow"))?;
-                let mut l = LevelArena::ZERO;
-                for _ in 0..k {
-                    l = self.env.levels.mk_succ(l);
-                }
-                Ok(l)
+                Ok((0..k).fold(LevelArena::ZERO, |l, _| self.env.levels.mk_succ(l)))
             }
             Expr::StrLit(s, _) | Expr::Ident(s, _) => {
                 if let Some(&(_, pid)) = self.level_params.iter().find(|(n, _)| n == s) {
                     Ok(self.env.levels.mk_param(pid))
                 } else {
-                    let pid = self.env.names.parse_dotted(s);
+                    let pid = intern_dotted_name(&mut self.env.names, s);
                     Ok(self.env.levels.mk_param(pid))
                 }
             }
@@ -100,7 +107,7 @@ impl<'a> LowerCtx<'a> {
         let mut tmp = Vec::new();
         let syn_head = self.env.exprs.unfold_apps(base_ty_bvar, &mut tmp);
         if let ExprKind::Const(hcid, _) = self.env.exprs.kind(syn_head) {
-            let cand = self.env.names.mk_str(hcid, attr);
+            let cand = intern_name_str(&mut self.env.names, hcid, attr);
             if self.env.contains(cand) {
                 return Ok(cand);
             }
@@ -117,7 +124,7 @@ impl<'a> LowerCtx<'a> {
             }
         });
         if let Some(whcid) = whnf_head_opt {
-            let cand = self.env.names.mk_str(whcid, attr);
+            let cand = intern_name_str(&mut self.env.names, whcid, attr);
             if self.env.contains(cand) {
                 return Ok(cand);
             }
@@ -143,7 +150,7 @@ impl<'a> LowerCtx<'a> {
                 if let Some(exp) = expected_ty
                     && !matches!(self.env.exprs.kind(exp), ExprKind::Sort(_))
                 {
-                    let nat_opt = self.env.names.lookup_dotted("Nat");
+                    let nat_opt = lookup_dotted_name(&self.env.names, "Nat");
                     if !matches!(self.env.exprs.kind(exp), ExprKind::Const(c, _) if Some(c) == nat_opt)
                     {
                         return self.build_ofnat_for_type(exp, dec, *sp);
@@ -221,7 +228,7 @@ impl<'a> LowerCtx<'a> {
                     && params.len() == 1
                     && let Some((dom, cod)) = self.try_peel_pi_bvar(exp)
                 {
-                    let nid = self.env.names.mk_str(0, &params[0]);
+                    let nid = intern_name_str(&mut self.env.names, 0, &params[0]);
                     let saved = self.locals.len();
                     self.push_binder(params[0].clone(), nid, BinderInfo::Default, dom);
                     let b_e = self.lower_expr_expected(body, Some(cod))?;
@@ -269,7 +276,7 @@ impl<'a> LowerCtx<'a> {
             }
         }
         if let Some((self_id, _)) = self.self_ind_type
-            && self.env.names.display(self_id) == name
+            && format_name(&self.env.names, self_id) == name
         {
             return Ok(self.env.exprs.mk_const(&self.env.levels, self_id, &[]));
         }
@@ -515,9 +522,9 @@ impl<'a> LowerCtx<'a> {
             CompileError::new(Some(sp), "`lk.todo()` requires an expected target type")
         })?;
         let u_sort = self.infer_sort_bvar(goal_ty, sp)?;
-        let todo_id = self.env.names.parse_dotted("__lk.todoAx");
+        let todo_id = intern_dotted_name(&mut self.env.names, "__lk.todoAx");
         if !self.env.contains(todo_id) {
-            let u_nm = self.env.names.mk_str(0, "u");
+            let u_nm = intern_name_str(&mut self.env.names, 0, "u");
             let u_lvl = self.env.levels.mk_param(u_nm);
             let sort_u = self.env.exprs.mk_sort(&self.env.levels, u_lvl);
             let b0 = self.env.exprs.mk_bvar(0);
@@ -617,7 +624,7 @@ impl<'a> LowerCtx<'a> {
                     [Expr::StrLit(s, _), Expr::List(ls, _)] => (s.as_str(), Some(ls.as_slice())),
                     _ => return Err(CompileError::new(Some(sp), "bad `const` args")),
                 };
-                let Some(nid) = self.env.names.lookup_dotted(cname) else {
+                let Some(nid) = lookup_dotted_name(&self.env.names, cname) else {
                     return Err(CompileError::new(
                         Some(sp),
                         format!("unknown constant `{cname}`"),
@@ -658,7 +665,7 @@ impl<'a> LowerCtx<'a> {
                 let idx = idxs
                     .parse::<u32>()
                     .map_err(|_| CompileError::new(Some(sp), "proj idx overflow"))?;
-                let nid = self.env.names.parse_dotted(sname);
+                let nid = intern_dotted_name(&mut self.env.names, sname);
                 let se = self.lower_expr_expected(s_ast, None)?;
                 Ok(self.env.exprs.mk_proj(nid, idx, se))
             }
@@ -677,7 +684,7 @@ impl<'a> LowerCtx<'a> {
                 let nid = if bname == "[anonymous]" {
                     0
                 } else {
-                    self.env.names.parse_dotted(bname)
+                    intern_dotted_name(&mut self.env.names, bname)
                 };
                 let dom = self.lower_expr_expected(dom_ast, None)?;
                 let body = self.lower_expr_expected(body_ast, None)?;
@@ -694,7 +701,7 @@ impl<'a> LowerCtx<'a> {
                 let nid = if bname == "[anonymous]" {
                     0
                 } else {
-                    self.env.names.parse_dotted(bname)
+                    intern_dotted_name(&mut self.env.names, bname)
                 };
                 let ty = self.lower_expr_expected(ty_ast, None)?;
                 let val = self.lower_expr_expected(val_ast, None)?;
@@ -762,7 +769,7 @@ impl<'a> LowerCtx<'a> {
                 };
                 let ty = self.lower_expr_expected(ty_ast, None)?;
                 let val = self.lower_expr_expected(val_ast, Some(ty))?;
-                let nid = self.env.names.mk_str(0, bname);
+                let nid = intern_name_str(&mut self.env.names, 0, bname);
                 let saved = self.locals.len();
                 self.push_binder(pname.clone(), nid, BinderInfo::Default, ty);
                 let b_e = self.lower_expr_expected(body, None)?;
@@ -838,7 +845,7 @@ impl<'a> LowerCtx<'a> {
         let nid = if bname == "[anonymous]" {
             0
         } else {
-            self.env.names.parse_dotted(bname)
+            intern_dotted_name(&mut self.env.names, bname)
         };
         let saved = self.locals.len();
         self.push_binder(pname.clone(), nid, bi, dom);
@@ -855,7 +862,7 @@ impl<'a> LowerCtx<'a> {
         let nl = parse_decimal_nat(dec)
             .ok_or_else(|| CompileError::new(Some(sp), "invalid integer literal"))?;
         let raw_lit = self.env.exprs.intern_nat(nl);
-        if let Some(inst_id) = self.env.names.lookup_dotted("instOfNatNat")
+        if let Some(inst_id) = lookup_dotted_name(&self.env.names, "instOfNatNat")
             && self.env.contains(inst_id)
         {
             let nat_ty = self.mk_const_dotted("Nat", &[])?;
@@ -1041,11 +1048,8 @@ impl<'a> LowerCtx<'a> {
                 ) {
                     return Ok(self.env.exprs.mk_app_many(f, &[ty, inst, l, r]));
                 }
-                if let ExprKind::Const(cid, _) = self.env.exprs.kind(ty) {
-                    let prim = format!("{}.{prim_sfx}", self.env.names.display(cid));
-                    if let Ok(f) = self.mk_const_dotted(&prim, &[]) {
-                        return Ok(self.env.exprs.mk_app_many(f, &[l, r]));
-                    }
+                if let Some(app) = self.try_carrier_prim(ty, prim_sfx, &[l, r]) {
+                    return Ok(app);
                 }
                 Err(CompileError::new(
                     Some(sp),
@@ -1075,11 +1079,8 @@ impl<'a> LowerCtx<'a> {
                         .exprs
                         .mk_app_many(hop, &[ty, ty, ty, hinst, lhs, rhs]));
                 }
-                if let ExprKind::Const(cid, _) = self.env.exprs.kind(ty) {
-                    let prim = format!("{}.{prim_sfx}", self.env.names.display(cid));
-                    if let Ok(f) = self.mk_const_dotted(&prim, &[]) {
-                        return Ok(self.env.exprs.mk_app_many(f, &[lhs, rhs]));
-                    }
+                if let Some(app) = self.try_carrier_prim(ty, prim_sfx, &[lhs, rhs]) {
+                    return Ok(app);
                 }
                 Err(CompileError::new(
                     Some(sp),
@@ -1114,11 +1115,8 @@ impl<'a> LowerCtx<'a> {
                         .exprs
                         .mk_app_many(hpow, &[ty, nat_ty, ty, hinst, lhs, rhs]));
                 }
-                if let ExprKind::Const(cid, _) = self.env.exprs.kind(ty) {
-                    let prim = format!("{}.pow", self.env.names.display(cid));
-                    if let Ok(f) = self.mk_const_dotted(&prim, &[]) {
-                        return Ok(self.env.exprs.mk_app_many(f, &[lhs, rhs]));
-                    }
+                if let Some(app) = self.try_carrier_prim(ty, "pow", &[lhs, rhs]) {
+                    return Ok(app);
                 }
                 Err(CompileError::new(Some(sp), "missing `Pow` instance"))
             }

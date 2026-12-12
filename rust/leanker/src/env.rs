@@ -2293,6 +2293,32 @@ pub(crate) enum DNode {
     Split(u16, u32, u16),
 }
 
+pub(crate) const APP_MEMO_CAP: usize = 4_096;
+pub(crate) const APP_MEMO_MASK: usize = APP_MEMO_CAP - 1;
+const SEEN_PI_WORDS: usize = 512;
+const SEEN_PI_MASK: usize = SEEN_PI_WORDS - 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpenAppSlot {
+    pub(crate) expr_id: u32,
+    pub(crate) sub: u32,
+    pub(crate) val_env: u32,
+    pub(crate) val: u32,
+    pub(crate) ty_env: u32,
+    pub(crate) ty_enc: u32,
+}
+
+impl OpenAppSlot {
+    pub(crate) const EMPTY: Self = Self {
+        expr_id: u32::MAX,
+        sub: 0,
+        val_env: 0,
+        val: NONE,
+        ty_env: 0,
+        ty_enc: NONE,
+    };
+}
+
 pub(crate) struct SavedTcState {
     pub(crate) bank: ValueBank,
     pub(crate) subs: SubBank,
@@ -2303,7 +2329,8 @@ pub(crate) struct SavedTcState {
     pub(crate) rec_rules: FlatMap<(NameId, u32, LSliceId), ValId>,
     pub(crate) ec2: [EpochCache<[u32; 2], u32>; 3],
     pub(crate) ec_open: [EpochCache<u64, u32>; 2],
-    pub(crate) ecp: [EpochCache<[u32; 2], [u32; 2]>; 2],
+    pub(crate) app_memo: Vec<OpenAppSlot>,
+    pub(crate) seen_pi: [u64; SEEN_PI_WORDS],
     pub(crate) prunes: EpochCache<(VEnvId, u64), VEnvId>,
     pub(crate) checked_lam: EpochCache<[u32; 4], bool>,
     pub(crate) drules: Vec<(u16, u32)>,
@@ -2334,7 +2361,8 @@ impl SavedTcState {
             rec_rules: FlatMap::with_capacity(128),
             ec2: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
             ec_open: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
-            ecp: core::array::from_fn(|_| EpochCache::with_capacity(2_048)),
+            app_memo: vec![OpenAppSlot::EMPTY; APP_MEMO_CAP],
+            seen_pi: [0u64; SEEN_PI_WORDS],
             prunes: EpochCache::with_capacity(1_024),
             checked_lam: EpochCache::with_capacity(2_048),
             drules: Vec::new(),
@@ -2383,7 +2411,8 @@ impl SavedTcState {
         self.ec_open
             .iter_mut()
             .for_each(|c| c.clear_shrinking(4_096));
-        self.ecp.iter_mut().for_each(|c| c.clear_shrinking(2_048));
+        self.app_memo.fill(OpenAppSlot::EMPTY);
+        self.seen_pi.fill(0);
         self.prunes.clear_shrinking(1_024);
         self.checked_lam.clear_shrinking(2_048);
         self.drules.clear();
@@ -2397,8 +2426,24 @@ impl SavedTcState {
         if self.had_local_consts {
             self.verdicts.clear();
             self.ec_open.iter_mut().for_each(EpochCache::clear);
-            self.ecp.iter_mut().for_each(EpochCache::clear);
+            self.app_memo.fill(OpenAppSlot::EMPTY);
             self.had_local_consts = false;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn should_fuse_pi(&mut self, p_val: ValId, x: ValId, h: u64) -> bool {
+        if ((p_val | x) & OPEN_BIT) != 0 {
+            return true;
+        }
+        let idx = (h as usize) & SEEN_PI_MASK;
+        let bit = 1u64 << ((h >> 9) & 63);
+        let prev = self.seen_pi[idx];
+        if (prev & bit) == 0 {
+            self.seen_pi[idx] = prev | bit;
+            true
+        } else {
+            false
         }
     }
 
@@ -2424,11 +2469,8 @@ impl SavedTcState {
                 .iter()
                 .map(EpochCache::allocated_bytes)
                 .sum::<usize>()
-            + self
-                .ecp
-                .iter()
-                .map(EpochCache::allocated_bytes)
-                .sum::<usize>()
+            + self.app_memo.capacity() * core::mem::size_of::<OpenAppSlot>()
+            + core::mem::size_of::<[u64; SEEN_PI_WORDS]>()
             + self.prunes.allocated_bytes()
             + self.checked_lam.allocated_bytes()
             + self.drules.capacity() * 8
@@ -2922,6 +2964,7 @@ impl SavedTcState {
         if !self.fvar_decls.is_empty() {
             self.fvar_base = self.fvar_base.saturating_add(self.fvar_decls.len() as u32);
             self.fvar_decls.clear();
+            self.app_memo.fill(OpenAppSlot::EMPTY);
         }
         let prims = (env.nat_verified, env.bool_verified);
         if self.tainted || self.last_prims != prims || self.fvar_base >= (1 << 29) {
@@ -3126,22 +3169,17 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn store_eval(
         &mut self,
-        (e, sub, env): (ExprId, SubId, VEnvId),
+        (e, sub): (ExprId, SubId),
         (h_key, ko): (u64, u64),
-        (closed, open_app, no_local): (bool, bool, bool),
+        (closed, no_local): (bool, bool),
         v: ValId,
     ) {
         if closed {
             if no_local {
                 self.wm[1].insert_with_hash(h_key, pack_u64(e, sub), v);
             }
-        } else {
-            if ko != u64::MAX {
-                self.ec_open[1].insert_with_hash(h_key, ko, v);
-            }
-            if open_app {
-                self.ecp[1].insert_with_hash(hash_u32x2(e, sub), [e, sub], [env, v]);
-            }
+        } else if ko != u64::MAX {
+            self.ec_open[1].insert_with_hash(h_key, ko, v);
         }
     }
 
@@ -3149,8 +3187,7 @@ impl SavedTcState {
         &mut self,
         (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
         h_raw: u64,
-        (open_app, only_ok): (bool, bool),
-        mask: u64,
+        only_ok: bool,
     ) -> Option<ValId> {
         let (ko_raw, ko_env) = (pack_open(e, sub, raw_env), pack_open(e, sub, env));
         let h_env = if env == raw_env { h_raw } else { mix64(ko_env) };
@@ -3164,18 +3201,6 @@ impl SavedTcState {
             }
             return Some(cached & !CHECKED_BIT);
         }
-        if open_app {
-            let (kp, hp) = ([e, sub], hash_u32x2(e, sub));
-            if let Some([pe, p_enc]) = self.ecp[0].get_with_hash(hp, kp)
-                && ((p_enc & CHECKED_BIT) != 0 || only_ok)
-                && self.env_projects(pe, env, mask) == Some(true)
-            {
-                if ko_env != u64::MAX {
-                    self.ec_open[0].insert_with_hash(h_env, ko_env, p_enc);
-                }
-                return Some(p_enc & !CHECKED_BIT);
-            }
-        }
         None
     }
 
@@ -3184,7 +3209,7 @@ impl SavedTcState {
         &mut self,
         (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
         h_raw: u64,
-        (closed, open_app, no_local): (bool, bool, bool),
+        (closed, no_local): (bool, bool),
         enc: u32,
     ) {
         if closed {
@@ -3208,14 +3233,6 @@ impl SavedTcState {
         }
         if env != raw_env && ko_raw != u64::MAX {
             self.ec_open[0].insert_with_hash(h_raw, ko_raw, full);
-        }
-        if open_app {
-            let (kp, hp) = ([e, sub], hash_u32x2(e, sub));
-            let next = match self.ecp[0].get_with_hash(hp, kp) {
-                Some([pe, ps]) if pe == env => full | (ps & CHECKED_BIT),
-                _ => full,
-            };
-            self.ecp[0].insert_with_hash(hp, kp, [env, next]);
         }
     }
 

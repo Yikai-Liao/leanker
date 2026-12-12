@@ -131,11 +131,15 @@ impl ExprEntry {
         self.w0 >> 8
     }
     fn same_non_const(self, o: Self) -> bool {
-        self.tag() == o.tag() && self.w1 == o.w1 && self.w2 == o.w2 && self.w3 == o.w3
+        self.tag() == o.tag()
+            && self.w1 == o.w1
+            && self.w2 == o.w2
+            && (self.tag() == TAG_APP || self.w3 == o.w3)
     }
     fn hash_non_const(self) -> u64 {
+        let w3 = if self.tag() == TAG_APP { 0 } else { self.w3 };
         hash_u64_pair(
-            ((self.tag() as u64) << 32) | (self.w3 as u64),
+            ((self.tag() as u64) << 32) | (w3 as u64),
             ((self.w1 as u64) << 32) | (self.w2 as u64),
         )
     }
@@ -189,6 +193,7 @@ struct ExprStore {
     strings: Vec<String>,
     str_intern: FlatMap<String, u32>,
     overflow_bvar: FlatMap<ExprId, u32>,
+    next_open_app: u32,
 }
 
 impl ExprStore {
@@ -215,6 +220,7 @@ impl ExprStore {
         self.strings.clear();
         self.str_intern.clear();
         self.overflow_bvar.clear();
+        self.next_open_app = 0;
     }
 }
 
@@ -297,7 +303,11 @@ impl ExprArena {
             let base_n = m.entries.len() as u32;
             m.llists.extend_from_slice(&self.local.llists);
             m.masks.extend_from_slice(&self.local.masks);
-            for (i, ent) in self.local.entries.iter().copied().enumerate() {
+            for (i, mut ent) in self.local.entries.iter().copied().enumerate() {
+                if ent.tag() == TAG_APP && ent.w3 != 0 {
+                    m.next_open_app += 1;
+                    ent.w3 = m.next_open_app;
+                }
                 let id = base_n + i as u32;
                 m.entries.push(ent);
                 if !m.intern.is_empty() || m.entries.len() <= 65_536 {
@@ -637,8 +647,9 @@ impl ExprArena {
     }
 
     #[inline]
-    fn emit(&mut self, cand: ExprEntry, range: u32, mask: u64) -> ExprId {
+    fn emit(&mut self, mut cand: ExprEntry, range: u32, mask: u64) -> ExprId {
         let bn = self.base_len;
+        let base_oa = self.base.as_ref().map_or(0, |b| b.next_open_app);
         if !self.bulk_import {
             let h = cand.hash_non_const();
             if let Some(ref b) = self.base
@@ -650,21 +661,36 @@ impl ExprArena {
                 return id;
             }
             let id = self.local.intern.intern_in(
-                &mut (&mut self.local.entries, &mut self.local.masks),
+                &mut (
+                    &mut self.local.entries,
+                    &mut self.local.masks,
+                    &mut self.local.next_open_app,
+                ),
                 h,
-                |(es, _), id| es[(id - bn) as usize].same_non_const(cand),
-                |(es, ms)| {
+                |(es, _, _), id| es[(id - bn) as usize].same_non_const(cand),
+                |(es, ms, noa)| {
+                    let mut entry = cand;
+                    if entry.tag() == TAG_APP
+                        && (range != 0 || (entry.flags() & FLAG_HAS_FVAR) != 0)
+                    {
+                        **noa += 1;
+                        entry.w3 = base_oa + **noa;
+                    }
                     let id = bn + es.len() as u32;
-                    es.push(cand);
+                    es.push(entry);
                     ms.push(mask);
                     id
                 },
-                |(es, _), id| es[(id - bn) as usize].hash_non_const(),
+                |(es, _, _), id| es[(id - bn) as usize].hash_non_const(),
             );
             if range >= MAX_PACKED_RANGE {
                 self.local.overflow_bvar.insert(id, range);
             }
             return id;
+        }
+        if cand.tag() == TAG_APP && (range != 0 || (cand.flags() & FLAG_HAS_FVAR) != 0) {
+            self.local.next_open_app += 1;
+            cand.w3 = base_oa + self.local.next_open_app;
         }
         let id = bn + self.local.entries.len() as u32;
         self.local.entries.push(cand);
@@ -981,7 +1007,13 @@ impl ExprArena {
             a,
             wa,
         ));
-        self.bulk_push(ExprEntry::pack(TAG_APP, fl, r, f, a, 0), r, mf | ma)
+        let slot = if r != 0 || (fl & FLAG_HAS_FVAR) != 0 {
+            self.local.next_open_app += 1;
+            self.local.next_open_app
+        } else {
+            0
+        };
+        self.bulk_push(ExprEntry::pack(TAG_APP, fl, r, f, a, slot), r, mf | ma)
     }
     #[inline(always)]
     pub(crate) fn bulk_binder(&mut self, tag: u8, ty: ExprId, body: ExprId) -> ExprId {

@@ -3,9 +3,9 @@
 //! Zero-staging `flexser` NDJSON & binary `.leanker` columnar importer and
 //! parallel multi-worker declaration verifier.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use unipar::UnifiedRuntime;
-use unipar::prelude::*;
 
 use flexser::{
     ColumnFrameReader, ColumnFrameWriter, Error as SerError, ErrorCode, JsonCursor,
@@ -1556,41 +1556,46 @@ fn run_deferred_checks(
     let batch_len = (order.len() / (workers * 12)).clamp(1, 24);
     let batches: Vec<&[usize]> = order.chunks(batch_len).collect();
     let tc_pool: Mutex<Vec<TypeChecker<'_>>> = Mutex::new(Vec::with_capacity(workers));
-    let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
+    check_batches(rt, &batches, |batch| {
+        let mut tc = tc_pool
+            .lock()
+            .expect("tc pool poisoned")
+            .pop()
+            .unwrap_or_else(|| TypeChecker::new(env));
+        for &decl_idx in *batch {
+            let d = &deferred[decl_idx];
+            verify_one_deferred(&mut tc, env, d).map_err(|err| (d.decl_index, err))?;
+        }
+        tc_pool.lock().expect("tc pool poisoned").push(tc);
+        Ok(())
+    })
+}
 
-    let _ = batches
-        .par_iter()
-        .with_min_len(1)
-        .try_for_each_on(rt, |batch| {
-            let mut tc = tc_pool
-                .lock()
-                .expect("tc pool poisoned")
-                .pop()
-                .unwrap_or_else(|| TypeChecker::new(env));
-            let mut batch_err: Option<(usize, KernelError)> = None;
-            for &decl_idx in *batch {
-                let d = &deferred[decl_idx];
-                if let Err(ke) = verify_one_deferred(&mut tc, env, d) {
-                    batch_err = Some((d.decl_index, ke));
-                    break;
-                }
+/// Use the caller's worker budget. Keep the lowest index among failures
+/// already in flight and stop admitting work once a batch fails.
+pub(crate) fn check_batches<T: Sync>(
+    rt: &UnifiedRuntime,
+    batches: &[T],
+    check: impl Fn(&T) -> Result<(), (usize, KernelError)> + Sync,
+) -> Result<(), KernelError> {
+    let failed = AtomicBool::new(false);
+    let first = Mutex::new(None::<(usize, KernelError)>);
+    rt.parallel_for_chunks(batches.len(), |i| {
+        if failed.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err((index, error)) = check(&batches[i]) {
+            failed.store(true, Ordering::Relaxed);
+            let mut slot = first.lock().expect("error mutex poisoned");
+            if slot.as_ref().is_none_or(|(prev, _)| index < *prev) {
+                *slot = Some((index, error));
             }
-            tc_pool.lock().expect("tc pool poisoned").push(tc);
-            if let Some((didx, ke)) = batch_err {
-                let mut guard = first_err.lock().expect("error mutex poisoned");
-                match &*guard {
-                    Some((prev_idx, _)) if *prev_idx <= didx => {}
-                    _ => *guard = Some((didx, ke)),
-                }
-                return Err(());
-            }
-            Ok(())
-        });
-
-    if let Some((_, ke)) = first_err.into_inner().expect("error mutex poisoned") {
-        return Err(ke);
+        }
+    });
+    match first.into_inner().expect("error mutex poisoned") {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn fail_ser<'de, 's>(
@@ -1626,10 +1631,11 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
     let workers = resolve_worker_count(opts.jobs);
     let chunks = split_ndjson_chunks(ndjson, workers * 4);
 
-    let chunk_parts: Vec<(Vec<u8>, Vec<u32>)> = chunks
-        .par_iter()
-        .with_min_len(1)
-        .map(|&window| {
+    let parts: Vec<_> = chunks.iter().map(|_| OnceLock::new()).collect();
+    session
+        .ensure_pool(workers)
+        .parallel_for_chunks(chunks.len(), |index| {
+            let window = chunks[index];
             let mut local_bytes = Vec::with_capacity(window.len());
             let mut local_lens = Vec::new();
             for raw_line in window.split(|&b| b == b'\n') {
@@ -1641,8 +1647,13 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
                 local_bytes.push(b'\n');
                 local_lens.push((line.len() + 1) as u32);
             }
-            (local_bytes, local_lens)
-        })
+            parts[index]
+                .set((local_bytes, local_lens))
+                .expect("duplicate chunk");
+        });
+    let chunk_parts: Vec<_> = parts
+        .into_iter()
+        .map(|part| part.into_inner().expect("unprocessed chunk"))
         .collect();
 
     let total_bytes: usize = chunk_parts.iter().map(|(b, _)| b.len()).sum();

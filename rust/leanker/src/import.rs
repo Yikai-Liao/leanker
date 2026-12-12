@@ -633,6 +633,7 @@ impl<'a> ByteScanner<'a> {
 }
 
 #[inline(always)]
+#[cfg(test)]
 fn scan_line(bytes: &[u8], base: u32, words: &mut Vec<u32>) -> Option<ScannedLine> {
     dispatch!(Level::new(), simd => scan_line_raw(simd, bytes, bytes.len(), base, words))
         .filter(|&(_, next)| next == bytes.len())
@@ -1174,6 +1175,28 @@ impl ExportIdTable {
             }
             self.sparse.insert(key, val);
             true
+        }
+    }
+
+    #[inline(always)]
+    fn next_seq_id(&self) -> Option<u32> {
+        if !self.sparse.is_empty() {
+            None
+        } else if self.dense.is_empty() {
+            Some(self.identity_len)
+        } else if self.contig_len as usize == self.dense.len() {
+            Some(self.contig_len)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn map_seq(&self, raw: u32) -> u32 {
+        if self.dense.is_empty() {
+            raw
+        } else {
+            self.dense[raw as usize]
         }
     }
 
@@ -1761,13 +1784,13 @@ impl ImporterSession {
         for &line in &chunk.lines {
             let here = deferred.len() as u32;
             if self.env.exprs.is_pure_bulk()
-                && self.expr_map.dense.is_empty()
-                && line.id == self.expr_map.identity_len
+                && let Some(exp_id) = self.expr_map.next_seq_id()
+                && line.id == exp_id
             {
-                let exp_id = line.id;
-                let fast: Option<(ExprId, (u32, u32), u32)> = match line.kind {
+                let seq_entry: Option<(ExprId, (u32, u32), u32)> = match line.kind {
                     App if line.a < exp_id && line.b < exp_id => {
-                        let (arg, func) = (line.a, line.b);
+                        let (arg, func) =
+                            (self.expr_map.map_seq(line.a), self.expr_map.map_seq(line.b));
                         let (fo, fp, fd) = self.wf_cache.get_raw(func);
                         let (ao, ap, ad) = self.wf_cache.get_raw(arg);
                         let ds = self.dep_rec.on_pair_sum(func, fd, arg, ad, here);
@@ -1779,7 +1802,8 @@ impl ImporterSession {
                     }
                     Lam | Pi if line.a < exp_id && line.c < exp_id => {
                         if self.name_map.has_u32(line.b) {
-                            let (body, ty) = (line.a, line.c);
+                            let (body, ty) =
+                                (self.expr_map.map_seq(line.a), self.expr_map.map_seq(line.c));
                             let (to, tp, td) = self.wf_cache.get_raw(ty);
                             let (bo, bp, bd) = self.wf_cache.get_raw(body);
                             let ds = self.dep_rec.on_pair_sum(ty, td, body, bd, here);
@@ -1838,23 +1862,26 @@ impl ImporterSession {
                         )
                     }),
                     Proj if line.b < exp_id => self.name_map.get_u32(line.c).map(|n| {
-                        let (so, sp, sd) = self.wf_cache.get_raw(line.b);
-                        let ds = self.dep_rec.on_one_sum(line.b, sd, here);
-                        (self.env.exprs.bulk_proj(n, line.a, line.b), (so, sp), ds)
+                        let st = self.expr_map.map_seq(line.b);
+                        let (so, sp, sd) = self.wf_cache.get_raw(st);
+                        let ds = self.dep_rec.on_one_sum(st, sd, here);
+                        (self.env.exprs.bulk_proj(n, line.a, st), (so, sp), ds)
                     }),
                     Let if line.a < exp_id && line.c < exp_id && line.d < exp_id => {
                         self.name_map.has_u32(line.b).then(|| {
-                            let (to, tp, td) = self.wf_cache.get_raw(line.c);
-                            let (vo, vp, vd) = self.wf_cache.get_raw(line.d);
-                            let (bo, bp, bd) = self.wf_cache.get_raw(line.a);
-                            let ds = self.dep_rec.on_triple_sum(
-                                (line.c, td),
-                                (line.d, vd),
-                                (line.a, bd),
-                                here,
+                            let (body, ty, val) = (
+                                self.expr_map.map_seq(line.a),
+                                self.expr_map.map_seq(line.c),
+                                self.expr_map.map_seq(line.d),
                             );
+                            let (to, tp, td) = self.wf_cache.get_raw(ty);
+                            let (vo, vp, vd) = self.wf_cache.get_raw(val);
+                            let (bo, bp, bd) = self.wf_cache.get_raw(body);
+                            let ds =
+                                self.dep_rec
+                                    .on_triple_sum((ty, td), (val, vd), (body, bd), here);
                             (
-                                self.env.exprs.bulk_let(line.c, line.d, line.a),
+                                self.env.exprs.bulk_let(ty, val, body),
                                 (to.max(vo).max(bo), tp | vp | bp),
                                 ds,
                             )
@@ -1862,11 +1889,10 @@ impl ImporterSession {
                     }
                     _ => None,
                 };
-                if let Some((eid, wf, ds)) = fast
-                    && eid == exp_id
-                {
+                if let Some((eid, wf, ds)) = seq_entry {
                     self.wf_cache.put_dep(eid, wf, ds);
-                    self.expr_map.identity_len = exp_id + 1;
+                    let ok = self.expr_map.insert(u64::from(exp_id), eid);
+                    debug_assert!(ok);
                     continue;
                 }
             }
@@ -2166,23 +2192,13 @@ impl ImporterSession {
         deferred: &mut Vec<DeferredBody>,
         scratch: &mut Vec<u8>,
     ) -> Result<(), KernelError> {
-        let mut start = 0;
-        let mut words = Vec::new();
-        for line in bytes.split(|&b| b == b'\n') {
-            words.clear();
-            let scanned = scan_line(line, start as u32, &mut words).unwrap_or(ScannedLine::new(
-                ScanKind::Fallback,
-                0,
-                0,
-                start as u32,
-                (start + line.len()) as u32,
-                0,
-                0,
-            ));
-            self.apply_scanned(scanned, bytes, &words, deferred, scratch)?;
-            start += line.len() + 1;
-        }
-        Ok(())
+        let mut chunk = ScannedChunk {
+            bytes: bytes.to_vec(),
+            lines: Vec::with_capacity(bytes.len() / 32),
+            words: Vec::with_capacity(64),
+        };
+        chunk.scan_in();
+        self.apply_chunk(&chunk, deferred, scratch)
     }
 
     fn ingest_stream(

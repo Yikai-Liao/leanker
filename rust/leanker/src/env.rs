@@ -2,12 +2,14 @@
 
 //! Kernel `Environment`, hierarchical `NameArena`, declaration table, and causal `WfCache`.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use stria::{FlatMap, FlatSet, InternTable, hash_bytes, hash_u64_pair};
 
 use crate::expr::BankSlice;
 use crate::expr::{
     BinderInfo, ExprArena, ExprId, ExprKind, FVarId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
-    TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR, VT_SORT,
 };
 use crate::level::{LevelArena, LevelData, LevelId, NameId};
 
@@ -496,6 +498,39 @@ impl std::fmt::Debug for CachedTcHolder {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DefProjPlan {
+    pub(crate) struct_name: NameId,
+    pub(crate) fields_start: u32,
+    pub(crate) arity: u16,
+    pub(crate) num_fields: u16,
+    pub(crate) proj_idx: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StructFieldPlan {
+    pub(crate) ctor_name: NameId,
+    pub(crate) num_params: u16,
+    pub(crate) num_fields: u16,
+    pub(crate) always_nonzero_sort: bool,
+    pub(crate) fields_start: u32,
+}
+
+#[derive(Debug)]
+pub(crate) struct SealedPlans {
+    pub(crate) name_to_order: Vec<u32>,
+    pub(crate) ind_total_arity: Vec<u16>,
+    pub(crate) def_lam_arity: Vec<u8>,
+    pub(crate) def_projs: Vec<DefProjPlan>,
+    pub(crate) def_proj_fields: Vec<ExprId>,
+    pub(crate) struct_plans: Vec<StructFieldPlan>,
+    pub(crate) struct_fields: Vec<(ExprId, bool)>,
+    pub(crate) rel_state: Vec<AtomicU8>,
+    pub(crate) rel_untyped: Vec<AtomicU64>,
+    pub(crate) rel_typed: Vec<AtomicU64>,
+    pub(crate) mono_ground: Vec<AtomicU64>,
+}
+
 /// Verified Lean 4 kernel environment.
 #[derive(Clone, Debug)]
 pub struct Environment {
@@ -507,7 +542,7 @@ pub struct Environment {
     pub exprs: ExprArena,
     /// Well-known primitive identifiers.
     pub wk: WellKnownNames,
-    const_vec: Vec<ConstantInfo>,
+    pub(crate) const_vec: Vec<ConstantInfo>,
     const_idx: Vec<u32>,
     sigs: FlatMap<NameId, DeclSigMeta>,
     axioms_used: FlatSet<NameId>,
@@ -519,6 +554,7 @@ pub struct Environment {
     /// True once `Quot` type has been initialized.
     pub quot_initialized: bool,
     sealed_watermark: Option<(usize, usize)>,
+    pub(crate) sealed_plans: Option<Arc<SealedPlans>>,
     tc_saved: CachedTcHolder,
 }
 
@@ -683,12 +719,14 @@ impl Environment {
             bool_verified: false,
             quot_initialized: false,
             sealed_watermark: None,
+            sealed_plans: None,
             tc_saved: CachedTcHolder(None),
         }
     }
 
     pub(crate) fn invalidate_tc_cache(&mut self) {
         self.tc_saved.0 = None;
+        self.sealed_plans = None;
     }
 
     pub(crate) fn remove_constant(&mut self, name: NameId) {
@@ -702,9 +740,202 @@ impl Environment {
                 self.const_idx[nm as usize] = i as u32;
             }
             self.tc_saved.0 = None;
+            self.sealed_plans = None;
         }
         let _ = self.sigs.remove(&name);
         let _ = self.axioms_used.remove(&name);
+    }
+
+    fn build_sealed_plans(&self) -> SealedPlans {
+        let n = self.const_vec.len();
+        let mut ind_total_arity = vec![u16::MAX; n];
+        let mut def_lam_arity = vec![0u8; n];
+        let mut def_projs = vec![
+            DefProjPlan {
+                struct_name: 0,
+                fields_start: u32::MAX,
+                arity: 0,
+                num_fields: 0,
+                proj_idx: 0,
+            };
+            n
+        ];
+        let mut def_proj_fields = Vec::new();
+        let mut struct_plans = vec![
+            StructFieldPlan {
+                ctor_name: 0,
+                num_params: 0,
+                num_fields: 0,
+                always_nonzero_sort: false,
+                fields_start: u32::MAX,
+            };
+            n
+        ];
+        let mut struct_fields = Vec::new();
+        let mut args_buf = Vec::with_capacity(16);
+
+        for (oid, info) in self.const_vec.iter().enumerate() {
+            if let DeclKind::Inductive {
+                num_params,
+                num_indices,
+                ref ctors,
+                ref all,
+                ..
+            } = info.kind
+            {
+                let tot = num_params.saturating_add(num_indices);
+                if tot < u32::from(u16::MAX) {
+                    ind_total_arity[oid] = tot as u16;
+                }
+                if num_indices == 0
+                    && num_params <= 16
+                    && all.len() == 1
+                    && ctors.len() == 1
+                    && let Some(cinfo) = self.get(ctors[0])
+                    && let DeclKind::Constructor {
+                        num_params: c_np,
+                        num_fields: nf,
+                        ..
+                    } = cinfo.kind
+                    && c_np == num_params
+                    && nf > 0
+                    && nf <= 48
+                    && cinfo.level_params == info.level_params
+                {
+                    let mut ity = info.ty;
+                    let mut ok_ind = true;
+                    for _ in 0..num_params {
+                        let ie = self.exprs.entry(ity);
+                        if (ie.w0 & 0xF) as u8 != TAG_PI {
+                            ok_ind = false;
+                            break;
+                        }
+                        ity = ie.w2;
+                    }
+                    let ie = self.exprs.entry(ity);
+                    let always_nz = ok_ind
+                        && (ie.w0 & 0xF) as u8 == TAG_SORT
+                        && self.levels.is_always_nonzero(ie.w1);
+                    let mut cty = cinfo.ty;
+                    let mut ok_c = true;
+                    for _ in 0..num_params {
+                        let ce = self.exprs.entry(cty);
+                        if (ce.w0 & 0xF) as u8 != TAG_PI {
+                            ok_c = false;
+                            break;
+                        }
+                        cty = ce.w2;
+                    }
+                    if ok_c {
+                        let sf_start = struct_fields.len() as u32;
+                        let mut tmp = Vec::with_capacity(nf as usize);
+                        for fi in 0..nf {
+                            let ce = self.exprs.entry(cty);
+                            if (ce.w0 & 0xF) as u8 != TAG_PI {
+                                ok_c = false;
+                                break;
+                            }
+                            let fdom = ce.w1;
+                            let non_dep = fi == 0
+                                || ((num_params + fi) < 63
+                                    && self.exprs.loose_bvar_range(fdom) <= num_params + fi
+                                    && self
+                                        .exprs
+                                        .bvar_mask63(fdom)
+                                        .is_some_and(|m| (m & ((1u64 << fi) - 1)) == 0));
+                            tmp.push((fdom, non_dep));
+                            cty = ce.w2;
+                        }
+                        if ok_c {
+                            struct_fields.extend_from_slice(&tmp);
+                            struct_plans[oid] = StructFieldPlan {
+                                ctor_name: ctors[0],
+                                num_params: num_params as u16,
+                                num_fields: nf as u16,
+                                always_nonzero_sort: always_nz,
+                                fields_start: sf_start,
+                            };
+                        }
+                    }
+                }
+            } else if info.safety == Safety::Safe
+                && !self.is_nat_backed(info.name)
+                && let DeclKind::Def {
+                    value: Some(body), ..
+                } = info.kind
+            {
+                let mut cur = body;
+                let mut r = 0u16;
+                while r < 64 && (self.exprs.entry(cur).w0 & 0xF) as u8 == TAG_LAM {
+                    cur = self.exprs.entry(cur).w2;
+                    r += 1;
+                }
+                def_lam_arity[oid] = r as u8;
+                if r <= 32 {
+                    let ce = self.exprs.entry(cur);
+                    if (ce.w0 & 0xF) as u8 == TAG_PROJ && ce.w2 < u32::from(u16::MAX) {
+                        def_projs[oid] = DefProjPlan {
+                            struct_name: ce.w1,
+                            fields_start: ce.w3,
+                            arity: r,
+                            num_fields: 0,
+                            proj_idx: ce.w2 as u16,
+                        };
+                    } else {
+                        args_buf.clear();
+                        let head = self.exprs.unfold_apps(cur, &mut args_buf);
+                        let he = self.exprs.entry(head);
+                        if (he.w0 & 0xF) as u8 == TAG_CONST
+                            && let Some(cinfo) = self.get(he.w1)
+                            && cinfo.order_id < info.order_id
+                            && let DeclKind::Constructor {
+                                induct,
+                                num_params,
+                                num_fields,
+                                ..
+                            } = cinfo.kind
+                            && num_fields > 0
+                            && args_buf.len() == (num_params + num_fields) as usize
+                        {
+                            let f_start = def_proj_fields.len() as u32;
+                            def_proj_fields.extend_from_slice(&args_buf[num_params as usize..]);
+                            def_projs[oid] = DefProjPlan {
+                                struct_name: induct,
+                                fields_start: f_start,
+                                arity: r,
+                                num_fields: num_fields as u16,
+                                proj_idx: 0,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut rel_state = Vec::with_capacity(n);
+        let mut rel_untyped = Vec::with_capacity(n);
+        let mut rel_typed = Vec::with_capacity(n);
+        let mut mono_ground = Vec::with_capacity(n);
+        for _ in 0..n {
+            rel_state.push(AtomicU8::new(0));
+            rel_untyped.push(AtomicU64::new(0));
+            rel_typed.push(AtomicU64::new(0));
+            mono_ground.push(AtomicU64::new(0));
+        }
+
+        SealedPlans {
+            name_to_order: self.const_idx.clone(),
+            ind_total_arity,
+            def_lam_arity,
+            def_projs,
+            def_proj_fields,
+            struct_plans,
+            struct_fields,
+            rel_state,
+            rel_untyped,
+            rel_typed,
+            mono_ground,
+        }
     }
 
     /// Seals shared arenas for zero-copy parallel worker sessions.
@@ -712,6 +943,7 @@ impl Environment {
         self.tc_saved.0 = None;
         self.levels.seal_shared();
         self.exprs.seal_shared();
+        self.sealed_plans = Some(Arc::new(self.build_sealed_plans()));
     }
 
     pub(crate) fn pin_order_ceiling(&self) -> u32 {
@@ -741,6 +973,7 @@ impl Environment {
     }
 
     pub(crate) fn permute_constants(&mut self, old_to_new: &[u32]) {
+        self.sealed_plans = None;
         let mut slots: Vec<Option<ConstantInfo>> = Vec::with_capacity(self.const_vec.len());
         slots.resize_with(self.const_vec.len(), || None);
         for mut info in self.const_vec.drain(..) {
@@ -806,6 +1039,7 @@ impl Environment {
         }
         self.bool_verified = mark.bool_verified;
         self.quot_initialized = mark.quot_initialized;
+        self.sealed_plans = None;
         if let Some(ref mut s) = self.tc_saved.0 {
             s.reset_all();
         }
@@ -2028,6 +2262,7 @@ pub(crate) struct SavedTcState {
     pub(crate) last_prims: (bool, bool),
     pub(crate) had_local_consts: bool,
     pub(crate) tainted: bool,
+    pub(crate) sealed_plans: Option<Arc<SealedPlans>>,
     pub(crate) counters: TcCounters,
 }
 
@@ -2058,6 +2293,7 @@ impl SavedTcState {
             last_prims: (false, false),
             had_local_consts: false,
             tainted: false,
+            sealed_plans: None,
             counters: TcCounters::default(),
         };
         s.seed();
@@ -2191,8 +2427,14 @@ impl SavedTcState {
     pub(crate) fn mk_local_raw(&mut self, uid: u32, ty: ValId, let_val: ValId) -> ValId {
         let li = self.bank.locals.len() as u32;
         self.bank.locals.push((uid, ty, let_val));
-        self.bank
-            .push_val(ValRaw([((li as u64) << 32) | VT_NEU, 0]), true)
+        let v = self
+            .bank
+            .push_val(ValRaw([((li as u64) << 32) | VT_NEU, 0]), true);
+        if let_val == NONE && (self.bank.raw(ty).0[0] & 7) == VT_SORT {
+            let fp = (mix64(0xD1B5_4A32_D192_ED03 ^ (uid as u64)) as u32) | 1;
+            self.bank.set_rigid_fp(v, fp);
+        }
+        v
     }
 
     #[inline]
@@ -2300,7 +2542,31 @@ impl SavedTcState {
         len1: u32,
         sp2: &[ValId],
     ) -> u32 {
+        let n = len1 as usize + sp2.len();
         let id = Self::alloc_neu(&mut self.bank, head, tw0, st1, len1, sp2);
+        if let Head::Const(cname, _) = head
+            && !self.had_local_consts
+            && let Some(ref plans) = self.sealed_plans
+            && let Some(&oid) = plans.name_to_order.get(cname as usize)
+            && oid < self.last_ceiling
+            && let Some(&ar) = plans.ind_total_arity.get(oid as usize)
+            && ar as usize == n
+        {
+            let st = (self.bank.raws[id as usize].0[1] as u32) as usize;
+            let mut rfp = mix64(0x94D0_49BB_1331_11EB ^ pack_u64(cname, n as u32));
+            let mut all_rigid = true;
+            for k in 0..n {
+                let afp = self.bank.rigid_fp(self.bank.spines[st + k]);
+                if afp == 0 {
+                    all_rigid = false;
+                    break;
+                }
+                rfp = hash_u64_pair(rfp, u64::from(afp));
+            }
+            if all_rigid {
+                self.bank.set_rigid_fp(id, (rfp as u32) | 1);
+            }
+        }
         self.it[1].insert_unique(h, id);
         id
     }
@@ -2628,6 +2894,7 @@ impl SavedTcState {
             self.reset_all();
             self.last_prims = (env.nat_verified, env.bool_verified);
         }
+        self.sealed_plans = env.sealed_plans.clone();
         self.last_ceiling = order_ceiling;
         over_q
     }
@@ -2643,6 +2910,31 @@ impl SavedTcState {
         let capped = count.min(64);
         if local.is_some() {
             return env.const_relevant_mask64(local, ceil, exprs, cname, capped, typed);
+        }
+        if let Some(ref plans) = env.sealed_plans
+            && let Some(&oid) = plans.name_to_order.get(cname as usize)
+            && oid < ceil
+            && (oid as usize) < plans.def_lam_arity.len()
+            && capped >= plans.def_lam_arity[oid as usize] as usize
+        {
+            let bit = if typed { 2u8 } else { 1u8 };
+            let slot = if typed {
+                &plans.rel_typed[oid as usize]
+            } else {
+                &plans.rel_untyped[oid as usize]
+            };
+            let mask_cap = if capped == 64 {
+                u64::MAX
+            } else {
+                (1u64 << capped) - 1
+            };
+            if (plans.rel_state[oid as usize].load(Ordering::Acquire) & bit) != 0 {
+                return slot.load(Ordering::Relaxed) & mask_cap;
+            }
+            let full = env.const_relevant_mask64(None, ceil, exprs, cname, 64, typed);
+            slot.store(full, Ordering::Relaxed);
+            plans.rel_state[oid as usize].fetch_or(bit, Ordering::Release);
+            return full & mask_cap;
         }
         let key = pack_u64(cname, (capped as u32) | (u32::from(typed) << 16));
         let h = mix64(key);

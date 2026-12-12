@@ -1469,6 +1469,7 @@ pub(crate) struct VEnvNode(
 pub(crate) struct ValueBank {
     pub(crate) raws: Vec<ValRaw>,
     pub(crate) memos: Vec<ValMemo>,
+    pub(crate) rigid_fps: Vec<u32>,
     pub(crate) spines: Vec<ValId>,
     pub(crate) projs: Vec<(NameId, u32, ValId)>,
     pub(crate) venvs: Vec<VEnvNode>,
@@ -1482,12 +1483,13 @@ impl ValueBank {
         let mut b = Self::default();
         b.raws.reserve(SENTINEL_VALS + 1024);
         b.memos.reserve(SENTINEL_VALS + 1024);
+        b.rigid_fps.reserve(SENTINEL_VALS + 1024);
+        b.venvs.push(VEnvNode(0, 0, 0, 0));
         b.push_raw(ValRaw([(LevelArena::ZERO as u64) << 32, 0]));
         b.push_raw(ValRaw([(LevelArena::ONE as u64) << 32, 0]));
         for n in 0..SMALL_NAT_CAP {
             b.push_raw(ValRaw([VT_NATS, n]));
         }
-        b.venvs.push(VEnvNode(0, 0, 0, 0));
         b
     }
 
@@ -1496,12 +1498,23 @@ impl ValueBank {
         let id = self.raws.len() as u32;
         self.raws.push(raw);
         self.memos.push(EMPTY_MEMO);
+        self.rigid_fps.push(0);
         id
     }
 
     #[inline(always)]
     pub(crate) fn push_val(&mut self, v: ValRaw, open: bool) -> ValId {
         self.push_raw(v) | if open { OPEN_BIT } else { 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn rigid_fp(&self, id: ValId) -> u32 {
+        self.rigid_fps[(id & IDX_MASK) as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_rigid_fp(&mut self, id: ValId, fp: u32) {
+        self.rigid_fps[(id & IDX_MASK) as usize] = fp;
     }
 
     #[inline(always)]
@@ -1600,7 +1613,7 @@ impl ValueBank {
     }
 
     pub(crate) fn used_bytes(&self) -> usize {
-        self.raws.len() * 32
+        self.raws.len() * 36
             + self.venvs.len() * 16
             + (self.locals.len() + self.projs.len()) * 12
             + (self.spines.len() + self.frames_buf.len()) * 4
@@ -1611,6 +1624,7 @@ impl ValueBank {
         self.raws.truncate(SENTINEL_VALS);
         self.memos.truncate(SENTINEL_VALS);
         self.memos.fill(EMPTY_MEMO);
+        self.rigid_fps.truncate(SENTINEL_VALS);
         self.spines.clear();
         self.projs.clear();
         self.venvs.truncate(1);

@@ -5,6 +5,7 @@
 pub(crate) use crate::env::SavedTcState;
 pub use crate::env::{ScopedTcSession, WorkerTcSession};
 use core::cmp::Ordering;
+use std::sync::atomic::Ordering as AtomicOrd;
 use stria::{FlatMap, WordMap, hash_u32x2, hash_u64_pair, mix64};
 
 use crate::env::{
@@ -15,8 +16,8 @@ use crate::expr::{
     BinderInfo, CHECKED_BIT, Clo, DERIVE_UID_BIT, DUMMY_VAL, EMPTY_VENV, ExprArena, ExprEntry,
     ExprId, FLAG_HAS_FVAR, FVAR_UID_BIT, FVarId, Head, IDX_MASK, NAT0_VAL, NONE, OPEN_BIT,
     SORT1_VAL, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, VT_STR, Val, ValId, ValRaw,
-    pack_open, pack_sym, pack_u64,
+    TAG_SORT, TAG_STR, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, VT_SORT, VT_STR, Val, ValId,
+    ValRaw, pack_open, pack_sym, pack_u64,
 };
 use crate::level::{EMPTY_LSLICE, LSliceId, LevelArena, LevelId, NameId, SUB_ID, SubId};
 use crate::nat::{NatLit, NatOp};
@@ -610,8 +611,148 @@ impl<'env> TypeChecker<'env> {
         v
     }
 
+    fn build_spine_venv(&mut self, st: u32, len: u32) -> VEnvId {
+        match len {
+            0 => EMPTY_VENV,
+            1 => {
+                let a0 = self.s.bank.spines[st as usize];
+                self.s.push_env(EMPTY_VENV, a0)
+            }
+            2 => {
+                let a0 = self.s.bank.spines[st as usize];
+                let a1 = self.s.bank.spines[st as usize + 1];
+                let e0 = self.s.push_env(EMPTY_VENV, a0);
+                self.s.push_env(e0, a1)
+            }
+            _ => {
+                let n = len as usize;
+                let mut rev = [DUMMY_VAL; 32];
+                let mut open = false;
+                for (k, dst) in rev[..n].iter_mut().enumerate() {
+                    let ak = self.s.bank.spines[st as usize + (n - 1 - k)];
+                    *dst = ak;
+                    if (ak & OPEN_BIT) != 0 {
+                        open = true;
+                    }
+                }
+                self.s.mk_frame_in(&rev[..n], open)
+            }
+        }
+    }
+
+    fn try_bvar_proj_chain(&mut self, st: u32, len: u32, root_e: ExprId) -> Option<ValId> {
+        let mut stack = [(0u32, 0u32); 8];
+        let mut depth = 0usize;
+        let mut cur = root_e;
+        while depth < 8 {
+            let ce = self.entry(cur);
+            if (ce.w0 & 0xF) as u8 == TAG_PROJ {
+                stack[depth] = (ce.w1, ce.w2);
+                depth += 1;
+                cur = ce.w3;
+            } else {
+                break;
+            }
+        }
+        let ce = self.entry(cur);
+        if (ce.w0 & 0xF) as u8 != TAG_BVAR || ce.w1 >= len {
+            return None;
+        }
+        let mut v = self.s.bank.spines[(st + len - 1 - ce.w1) as usize];
+        for &(ps, pidx) in stack[..depth].iter().rev() {
+            v = self.mk_proj(ps, pidx, v);
+        }
+        Some(v)
+    }
+
+    fn try_proj_through_def(&mut self, sname: NameId, idx: u32, mut sv: ValId) -> Option<ValId> {
+        if self.deriving || self.local_consts.is_some() || self.stack_low() {
+            return None;
+        }
+        for _ in 0..16 {
+            let m = self.s.bank.memo(sv);
+            let t = if m.whnf != NONE {
+                m.whnf
+            } else if m.whnf_core != NONE {
+                m.whnf_core
+            } else {
+                sv
+            };
+            let Val::Neu(Head::Const(cname, ls), st, len) = self.s.bank.decode(t) else {
+                return None;
+            };
+            let info = self.lookup_const(cname)?;
+            if let DeclKind::Constructor {
+                induct, num_params, ..
+            } = info.kind
+            {
+                if induct == sname {
+                    let pos = num_params.saturating_add(idx);
+                    if pos < len {
+                        self.counters.proj_steps += 1;
+                        return Some(self.s.bank.spines[(st + pos) as usize]);
+                    }
+                }
+                return None;
+            }
+            let plans = self.env.sealed_plans.as_ref()?;
+            let plan = *plans.def_projs.get(info.order_id as usize)?;
+            if plan.fields_start == u32::MAX
+                || u32::from(plan.arity) != len
+                || self.s.subs.slice(ls).len() != info.level_params.len()
+            {
+                return None;
+            }
+            if plan.num_fields == 0 {
+                let inner_e = plan.fields_start;
+                let inner_v = if let Some(v) = self.try_bvar_proj_chain(st, len, inner_e) {
+                    v
+                } else {
+                    let arg_env = self.build_spine_venv(st, len);
+                    let sub = if ls == EMPTY_LSLICE {
+                        SUB_ID
+                    } else {
+                        self.s.subs.mk_sub(&self.levels, &info.level_params, ls)
+                    };
+                    let v = self.eval_raw(arg_env, sub, inner_e);
+                    if v == NONE {
+                        return None;
+                    }
+                    v
+                };
+                sv = self.mk_proj(plan.struct_name, u32::from(plan.proj_idx), inner_v);
+                continue;
+            }
+            if plan.struct_name != sname || idx >= u32::from(plan.num_fields) {
+                return None;
+            }
+            let field_e = plans.def_proj_fields[(plan.fields_start + idx) as usize];
+            if let Some(v) = self.try_bvar_proj_chain(st, len, field_e) {
+                self.counters.proj_steps += 1;
+                return Some(v);
+            }
+            let arg_env = self.build_spine_venv(st, len);
+            let sub = if ls == EMPTY_LSLICE {
+                SUB_ID
+            } else {
+                self.s.subs.mk_sub(&self.levels, &info.level_params, ls)
+            };
+            let out = self.eval_raw(arg_env, sub, field_e);
+            return if out != NONE {
+                self.counters.proj_steps += 1;
+                Some(out)
+            } else {
+                None
+            };
+        }
+        None
+    }
+
     #[inline]
     fn mk_proj(&mut self, sname: NameId, idx: u32, sv: ValId) -> ValId {
+        if let Some(v) = self.try_proj_through_def(sname, idx, sv) {
+            return v;
+        }
         self.s.mk_proj_val(
             self.env,
             self.local_consts,
@@ -856,7 +997,7 @@ impl<'env> TypeChecker<'env> {
                 Some(next) => self.whnf_core_val(next)?,
                 None => v,
             },
-            Head::Proj(_, idx, sv) => match self.reduce_proj(idx, sv)? {
+            Head::Proj(sname, idx, sv) => match self.reduce_proj(sname, idx, sv)? {
                 Some(fv) => {
                     let app = self.apply_spine(fv, st, len)?;
                     self.whnf_core_val(app)?
@@ -903,6 +1044,37 @@ impl<'env> TypeChecker<'env> {
         if self.stack_low() {
             return self.hop_stack(|tc| tc.whnf_val_slow(v));
         }
+        let mut mono_oid: Option<usize> = None;
+        if !self.deriving
+            && self.local_consts.is_none()
+            && self.env.nat_verified
+            && self.env.bool_verified
+            && let Val::Neu(Head::Const(cname, EMPTY_LSLICE), _, 0) = self.s.bank.decode(v)
+            && let Some(ref plans) = self.env.sealed_plans
+            && let Some(&oid) = plans.name_to_order.get(cname as usize)
+            && oid < self.order_ceiling
+            && oid >= self.env.pin_order_ceiling()
+            && (oid as usize) < plans.mono_ground.len()
+        {
+            let g = plans.mono_ground[oid as usize].load(AtomicOrd::Relaxed);
+            match g >> 56 {
+                0 => mono_oid = Some(oid as usize),
+                2 => {
+                    let ans = self.s.mk_nat_u64(g & 0x00FF_FFFF_FFFF_FFFF);
+                    self.s.bank.memo_mut(v).whnf = ans;
+                    return Ok(ans);
+                }
+                3 => {
+                    let rc = (g & 0xFFFF_FFFF) as u32;
+                    if self.lookup_const(rc).is_some() {
+                        let ans = self.s.mk_const_head(rc, EMPTY_LSLICE);
+                        self.s.bank.memo_mut(v).whnf = ans;
+                        return Ok(ans);
+                    }
+                }
+                _ => {}
+            }
+        }
         self.counters.whnf_calls += 1;
         let (mut cur, mut path, mut plen, mut extra) = (v, [DUMMY_VAL; 16], 0usize, Vec::new());
         let ans = loop {
@@ -937,6 +1109,23 @@ impl<'env> TypeChecker<'env> {
             if !self.deriving || (p & OPEN_BIT) == 0 {
                 self.s.bank.memo_mut(p).whnf = ans;
             }
+        }
+        if let Some(oid) = mono_oid
+            && let Some(ref plans) = self.env.sealed_plans
+        {
+            let enc = match self.s.bank.decode(ans) {
+                Val::NatSmall(n) if n < (1u64 << 56) => (2u64 << 56) | n,
+                Val::Neu(Head::Const(rc, EMPTY_LSLICE), _, 0)
+                    if matches!(
+                        self.lookup_const(rc).map(|i| &i.kind),
+                        Some(DeclKind::Constructor { .. }) | Some(DeclKind::Inductive { .. })
+                    ) =>
+                {
+                    (3u64 << 56) | (rc as u64)
+                }
+                _ => 1u64 << 56,
+            };
+            plans.mono_ground[oid].store(enc, AtomicOrd::Relaxed);
         }
         Ok(ans)
     }
@@ -1048,7 +1237,10 @@ impl<'env> TypeChecker<'env> {
         Ok(Some(unfolded))
     }
 
-    fn reduce_proj(&mut self, idx: u32, sv: ValId) -> R<Option<ValId>> {
+    fn reduce_proj(&mut self, sname: NameId, idx: u32, sv: ValId) -> R<Option<ValId>> {
+        if let Some(v) = self.try_proj_through_def(sname, idx, sv) {
+            return Ok(Some(v));
+        }
         let c = self.whnf_unstr(sv)?;
         let Val::Neu(Head::Const(cname, _), st, len) = self.s.bank.decode(c) else {
             return Ok(None);
@@ -1754,6 +1946,80 @@ impl<'env> TypeChecker<'env> {
         self.ensure_sort_val(s)
     }
 
+    #[inline]
+    fn eval_checked_dom(&mut self, env: VEnvId, sub: SubId, dom_e: ExprId) -> R<ValId> {
+        let v = self.eval_checked_dom_raw(env, sub, dom_e);
+        if v != NONE {
+            Ok(v)
+        } else {
+            Err(self.last_stop)
+        }
+    }
+
+    fn eval_checked_dom_raw(&mut self, env: VEnvId, sub: SubId, dom_e: ExprId) -> ValId {
+        let ent = self.entry(dom_e);
+        let tag = (ent.w0 & 0xF) as u8;
+        if tag == TAG_BVAR {
+            let Some(v) = self.s.bank.venv_get(env, ent.w1) else {
+                return self.fail_val("loose bvar in infer_type");
+            };
+            if let Some(ty) = self.s.bank.bare_local_ty(v)
+                && (self.s.bank.raw(ty).0[0] & 7) == VT_SORT
+            {
+                return v;
+            }
+            let Ok(ty) = self.type_of_val(v) else {
+                return NONE;
+            };
+            if self.ensure_sort_val(ty).is_err() {
+                return NONE;
+            }
+            return v;
+        }
+        if tag == TAG_SORT {
+            if (ent.w0 & 0x20) == 0 && ent.w1 <= 1 {
+                return if ent.w1 == 0 { DUMMY_VAL } else { SORT1_VAL };
+            }
+            let l = self.s.subs.subst_level(&mut self.levels, sub, ent.w1);
+            return self.s.mk_sort(l);
+        }
+        let eff_sub = if (ent.w0 & 0x20) == 0 { SUB_ID } else { sub };
+        if (ent.w0 & 0xFFFF_FF10) == 0 {
+            let kc = pack_u64(dom_e, eff_sub);
+            let hc = mix64(kc);
+            let cached_ty = self.s.wm[0].get_with_hash(hc, kc).copied().unwrap_or(NONE);
+            if cached_ty != NONE
+                && (cached_ty & CHECKED_BIT) != 0
+                && (self.s.bank.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
+            {
+                self.counters.infer_cache_hits += 1;
+                if let Some(&ev) = self.s.wm[1].get_with_hash(hc, kc) {
+                    return ev;
+                }
+                return self.eval_miss(EMPTY_VENV, eff_sub, dom_e, hc, u64::MAX);
+            }
+        } else {
+            let ko = pack_open(dom_e, eff_sub, env);
+            if ko != u64::MAX {
+                let ho = mix64(ko);
+                if let Some(cached_ty) = self.s.ec_open[0].get_with_hash(ho, ko)
+                    && (cached_ty & CHECKED_BIT) != 0
+                    && (self.s.bank.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
+                {
+                    self.counters.infer_cache_hits += 1;
+                    if let Some(ev) = self.s.ec_open[1].get_with_hash(ho, ko) {
+                        return ev;
+                    }
+                    return self.eval_miss(env, eff_sub, dom_e, ho, ko);
+                }
+            }
+        }
+        if self.ensure_sort_at(env, sub, dom_e).is_err() {
+            return NONE;
+        }
+        self.eval_raw(env, sub, dom_e)
+    }
+
     fn ensure_sort_val(&mut self, t: ValId) -> R<LevelId> {
         if let Val::Sort(l) = self.s.bank.decode(t) {
             return Ok(l);
@@ -1870,7 +2136,9 @@ impl<'env> TypeChecker<'env> {
                 let mut cur_t = match head {
                     Head::Local(li) => self.s.bank.locals[li as usize].1,
                     Head::Const(cname, ls) => self.infer_const(cname, ls)?,
-                    Head::Proj(sname, idx, sv) => self.proj_type_val(sname, idx, sv, false)?,
+                    Head::Proj(sname, idx, sv) => {
+                        self.proj_type_val(sname, idx, sv, None, false)?
+                    }
                 };
                 for i in 0..len {
                     let p = self.s.bank.spines[(st + i) as usize];
@@ -1894,13 +2162,69 @@ impl<'env> TypeChecker<'env> {
         Ok(t)
     }
 
-    fn proj_type_val(&mut self, sname: NameId, idx: u32, sv: ValId, check_prop: bool) -> R<ValId> {
-        let st = self.type_of_val(sv)?;
+    fn proj_type_val(
+        &mut self,
+        sname: NameId,
+        idx: u32,
+        sv: ValId,
+        known_ty: Option<ValId>,
+        check_prop: bool,
+    ) -> R<ValId> {
+        let st = match known_ty {
+            Some(t) => t,
+            None => self.type_of_val(sv)?,
+        };
         let st_w = self.whnf_val(st)?;
         let Val::Neu(Head::Const(iname, ls), sp_st, sp_len) = self.s.bank.decode(st_w) else {
             return self.fail("projection target does not have inductive structure type");
         };
         self.req(iname == sname, "projection structure name mismatch")?;
+        if self.local_consts.is_none()
+            && let Some(ref plans) = self.env.sealed_plans
+            && let Some(ind_info) = self.lookup_const(sname)
+            && let Some(&sp) = plans.struct_plans.get(ind_info.order_id as usize)
+            && sp.fields_start != u32::MAX
+            && sp_len == u32::from(sp.num_params)
+            && idx < u32::from(sp.num_fields)
+            && (!check_prop || sp.always_nonzero_sort)
+        {
+            let (fdom, non_dep) = plans.struct_fields[(sp.fields_start + idx) as usize];
+            if non_dep
+                && (sp_len + idx) <= 48
+                && let Some(cinfo) = self.lookup_const(sp.ctor_name)
+                && self.s.subs.slice(ls).len() == cinfo.level_params.len()
+            {
+                let fde = self.entry(fdom);
+                if (fde.w0 & 0xF) as u8 == TAG_BVAR && fde.w1 >= idx && (fde.w1 - idx) < sp_len {
+                    return Ok(self.s.bank.spines[(sp_st + sp_len - 1 - (fde.w1 - idx)) as usize]);
+                }
+                let tot = (idx + sp_len) as usize;
+                let f_env = if tot == 0 {
+                    EMPTY_VENV
+                } else if idx == 0 && sp_len == 1 {
+                    let p0 = self.s.bank.spines[sp_st as usize];
+                    self.s.push_env(EMPTY_VENV, p0)
+                } else {
+                    let mut buf = [DUMMY_VAL; 48];
+                    let mut open = false;
+                    let np = sp_len as usize;
+                    for k in 0..np {
+                        let pk = self.s.bank.spines[sp_st as usize + (np - 1 - k)];
+                        buf[idx as usize + k] = pk;
+                        if (pk & OPEN_BIT) != 0 {
+                            open = true;
+                        }
+                    }
+                    self.s.mk_frame_in(&buf[..tot], open)
+                };
+                let c_sub = if ls == EMPTY_LSLICE {
+                    SUB_ID
+                } else {
+                    self.s.subs.mk_sub(&self.levels, &cinfo.level_params, ls)
+                };
+                return self.eval(f_env, c_sub, fdom);
+            }
+        }
         let Some((_, ctor, np, nf)) =
             self.env
                 .single_ctor_struct(self.local_consts, self.order_ceiling, sname, true)
@@ -2130,10 +2454,11 @@ impl<'env> TypeChecker<'env> {
                 }
             }
             TAG_LAM => {
-                if mode == Mode::Check && self.ensure_sort_at(env, sub, ent.w1).is_err() {
-                    return NONE;
-                }
-                let dom = vtry!(self.eval_raw(env, sub, ent.w1));
+                let dom = if mode == Mode::Check {
+                    vtry!(self.eval_checked_dom_raw(env, sub, ent.w1))
+                } else {
+                    vtry!(self.eval_raw(env, sub, ent.w1))
+                };
                 let mut bt_pair = None;
                 if mode == Mode::Check {
                     let saved = self.binder_depth;
@@ -2191,10 +2516,7 @@ impl<'env> TypeChecker<'env> {
             TAG_LET => {
                 let mut tv = DUMMY_VAL;
                 if mode == Mode::Check {
-                    if self.ensure_sort_at(env, sub, ent.w1).is_err() {
-                        return NONE;
-                    }
-                    tv = vtry!(self.eval_raw(env, sub, ent.w1));
+                    tv = vtry!(self.eval_checked_dom_raw(env, sub, ent.w1));
                     match self.check_term(env, sub, ent.w2, tv) {
                         Ok(true) => {}
                         Ok(false) => return self.fail_val("let value type mismatch"),
@@ -2220,9 +2542,15 @@ impl<'env> TypeChecker<'env> {
                 }
             }
             TAG_PROJ => {
-                if mode == Mode::Check && self.infer_raw(env, sub, ent.w3, Mode::Check) == NONE {
-                    return NONE;
-                }
+                let known_ty = if mode == Mode::Check {
+                    let t = self.infer_raw(env, sub, ent.w3, Mode::Check);
+                    if t == NONE {
+                        return NONE;
+                    }
+                    Some(t)
+                } else {
+                    None
+                };
                 let sv = vtry!(self.eval_raw(env, sub, ent.w3));
                 let p_neu = self.s.mk_neu(Head::Proj(ent.w1, ent.w2, sv), &[]);
                 let m_ty = self.s.bank.memo(p_neu).ty;
@@ -2230,7 +2558,7 @@ impl<'env> TypeChecker<'env> {
                     m_ty & !CHECKED_BIT
                 } else {
                     let pt = vtry!(
-                        self.proj_type_val(ent.w1, ent.w2, sv, mode == Mode::Check)
+                        self.proj_type_val(ent.w1, ent.w2, sv, known_ty, mode == Mode::Check)
                             .unwrap_or(NONE)
                     );
                     let m = self.s.bank.memo_mut(p_neu);
@@ -2292,10 +2620,7 @@ impl<'env> TypeChecker<'env> {
             (vtry!(self.infer_const(he.w1, ls).unwrap_or(NONE)), rev_args)
         } else if mode == Mode::Check && htag == TAG_LAM {
             let (&first_arg, tail) = rev_args.split_last().expect("non-empty spine");
-            if self.ensure_sort_at(env, sub, he.w1).is_err() {
-                return NONE;
-            }
-            let dom = vtry!(self.eval_raw(env, sub, he.w1));
+            let dom = vtry!(self.eval_checked_dom_raw(env, sub, he.w1));
             match self.check_term(env, sub, first_arg, dom) {
                 Ok(true) => {}
                 Ok(false) => return self.fail_val("application argument type mismatch"),
@@ -2384,8 +2709,7 @@ impl<'env> TypeChecker<'env> {
                     break;
                 };
                 tc.tick()?;
-                tc.ensure_sort_at(cur_env, sub, ce.w1)?;
-                let dom = tc.eval(cur_env, sub, ce.w1)?;
+                let dom = tc.eval_checked_dom(cur_env, sub, ce.w1)?;
                 if dom != d && !tc.def_eq_val(dom, d, true)? {
                     return Ok(false);
                 }
@@ -2406,6 +2730,10 @@ impl<'env> TypeChecker<'env> {
         self.counters.def_eq_calls += 1;
         if t == s {
             return Ok(true);
+        }
+        let (rf_t, rf_s) = (self.s.bank.rigid_fp(t), self.s.bank.rigid_fp(s));
+        if rf_t != 0 && rf_s != 0 && rf_t != rf_s {
+            return Ok(false);
         }
         if let Some(ans) = self.s.lookup_verdict(t, s, typed) {
             self.counters.def_eq_cache_hits += 1;

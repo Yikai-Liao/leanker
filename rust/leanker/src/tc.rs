@@ -1960,20 +1960,35 @@ impl<'env> TypeChecker<'env> {
 
     #[inline]
     fn inst_pi_raw(&mut self, p_val: ValId, c: Clo, x: ValId) -> ValId {
-        if !c.typed {
-            let h = hash_u32x2(p_val, x);
-            if let Some(v) = self.s.ec2[1].get_with_hash(h, [p_val, x]) {
-                return v;
-            }
-            return self.inst_pi_miss(p_val, c, x, h);
+        let c_cod = self.s.bank.memo(p_val).whnf_core;
+        if c_cod != NONE {
+            return c_cod;
         }
-        self.inst_clo_raw(c, x)
+        if !c.uses_b0 {
+            return self.inst_pi_const_miss(p_val, c);
+        }
+        let h = hash_u32x2(p_val, x);
+        if let Some(v) = self.s.ec2[1].get_with_hash(h, [p_val, x]) {
+            return v;
+        }
+        self.inst_pi_miss(p_val, c, x, h)
+    }
+
+    #[inline(never)]
+    fn inst_pi_const_miss(&mut self, p_val: ValId, c: Clo) -> ValId {
+        let v = vtry!(self.inst_clo_raw(c, DUMMY_VAL));
+        if !self.deriving || (p_val & OPEN_BIT) == 0 {
+            self.s.bank.memo_mut(p_val).whnf_core = v;
+        }
+        v
     }
 
     #[inline(never)]
     fn inst_pi_miss(&mut self, p_val: ValId, c: Clo, x: ValId, h: u64) -> ValId {
         let v = vtry!(self.inst_clo_raw(c, x));
-        self.s.ec2[1].insert_with_hash(h, [p_val, x], v);
+        if !self.deriving || ((p_val | x) & OPEN_BIT) == 0 {
+            self.s.ec2[1].insert_with_hash(h, [p_val, x], v);
+        }
         v
     }
 
@@ -2115,6 +2130,7 @@ impl<'env> TypeChecker<'env> {
                     return NONE;
                 }
                 let dom = vtry!(self.eval_raw(env, sub, ent.w1));
+                let mut bt_pair = None;
                 if mode == Mode::Check {
                     let saved = self.binder_depth;
                     let x = self.binder_local(dom);
@@ -2124,12 +2140,31 @@ impl<'env> TypeChecker<'env> {
                     if bt == NONE {
                         return NONE;
                     }
+                    bt_pair = Some((x, bt));
                 }
-                let clo = ExprArena::mk_clo(env, sub, ent.w2, ent.w0, true);
-                self.s.hc_intern(
+                let mut clo = ExprArena::mk_clo(env, sub, ent.w2, ent.w0, true);
+                if let Some((_, bt)) = bt_pair
+                    && !self.deriving
+                    && (bt & OPEN_BIT) == 0
+                {
+                    clo.uses_b0 = false;
+                }
+                let p_val = self.s.hc_intern(
                     ValRaw::binder(VT_PI, dom, clo),
                     ((dom | env) & OPEN_BIT) != 0 || has_fv,
-                )
+                );
+                if let Some((x, bt)) = bt_pair
+                    && !self.deriving
+                {
+                    if !clo.uses_b0 {
+                        self.s.bank.memo_mut(p_val).whnf_core = bt;
+                    } else {
+                        self.s
+                            .ec2[1]
+                            .insert_with_hash(hash_u32x2(p_val, x), [p_val, x], bt);
+                    }
+                }
+                p_val
             }
             TAG_PI => {
                 let s1_v = vtry!(self.infer_raw(env, sub, ent.w1, mode));
@@ -2216,15 +2251,25 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn check_term(&mut self, env: VEnvId, sub: SubId, a: ExprId, want: ValId) -> R<bool> {
-        if (self.entry(a).w0 & 0xF) as u8 == TAG_LAM && (self.s.bank.raw(want).0[0] & 7) == VT_PI {
-            self.check_lam(env, sub, a, want)
-        } else {
-            let at = self.infer_raw(env, sub, a, Mode::Check);
-            if at == NONE {
-                return Err(self.last_stop);
+        if (self.entry(a).w0 & 0xF) as u8 == TAG_LAM {
+            let pw = if (self.s.bank.raw(want).0[0] & 7) == VT_PI {
+                want
+            } else {
+                let w = self.whnf_val_raw(want);
+                if w == NONE {
+                    return Err(self.last_stop);
+                }
+                w
+            };
+            if (self.s.bank.raw(pw).0[0] & 7) == VT_PI {
+                return self.check_lam(env, sub, a, pw);
             }
-            Ok(at == want || self.def_eq_val(at, want, true)?)
         }
+        let at = self.infer_raw(env, sub, a, Mode::Check);
+        if at == NONE {
+            return Err(self.last_stop);
+        }
+        Ok(at == want || self.def_eq_val(at, want, true)?)
     }
 
     #[inline]
@@ -2343,7 +2388,8 @@ impl<'env> TypeChecker<'env> {
                     return Ok(false);
                 }
                 let x = tc.binder_local(dom);
-                (cur_env, cur_want, cur_e) = (tc.s.push_env(cur_env, x), tc.inst_clo(c, x)?, ce.w2);
+                (cur_env, cur_want, cur_e) =
+                    (tc.s.push_env(cur_env, x), tc.inst_pi(pw, c, x)?, ce.w2);
             }
             tc.check_term(cur_env, sub, cur_e, cur_want)
         })?;
@@ -2409,13 +2455,14 @@ impl<'env> TypeChecker<'env> {
         self.with_depth(|tc| {
             let (mut t, mut s) = (t0, s0);
             loop {
-                let (td, c1, sd, c2) = match (tc.s.bank.decode(t), tc.s.bank.decode(s)) {
-                    (Val::Pi(td, c1), Val::Pi(sd, c2)) => (td, c1, sd, c2),
+                let (is_pi, td, c1, sd, c2) = match (tc.s.bank.decode(t), tc.s.bank.decode(s)) {
+                    (Val::Pi(td, c1), Val::Pi(sd, c2)) => (true, td, c1, sd, c2),
                     (Val::Lam(te, c1), Val::Lam(se, c2)) => {
                         if te == se && c1.same_key(c2) {
                             return Ok(true);
                         }
                         (
+                            false,
                             tc.eval(c1.env, c1.sub, te)?,
                             c1,
                             tc.eval(c2.env, c2.sub, se)?,
@@ -2436,7 +2483,11 @@ impl<'env> TypeChecker<'env> {
                     DUMMY_VAL
                 };
                 tc.binder_depth += 1;
-                (t, s) = (tc.inst_clo(c1, x)?, tc.inst_clo(c2, x)?);
+                (t, s) = if is_pi {
+                    (tc.inst_pi(t, c1, x)?, tc.inst_pi(s, c2, x)?)
+                } else {
+                    (tc.inst_clo(c1, x)?, tc.inst_clo(c2, x)?)
+                };
             }
         })
     }
@@ -3035,7 +3086,16 @@ impl<'env> TypeChecker<'env> {
             return Ok(atom);
         }
         match self.s.bank.decode(v) {
-            Val::Pi(dom, clo) => self.quote_binder(dom, clo, true, depth, binds),
+            Val::Pi(dom, clo) => {
+                let c_cod = self.s.bank.memo(v).whnf_core;
+                if c_cod != NONE {
+                    let dom_e = self.quote_val(dom, depth, binds)?;
+                    let body_e = self.quote_val(c_cod, depth + 1, binds)?;
+                    Ok(self.exprs.mk_pi(0, BinderInfo::Default, dom_e, body_e))
+                } else {
+                    self.quote_binder(dom, clo, true, depth, binds)
+                }
+            }
             Val::Lam(de, clo) => {
                 let dom = self.eval(clo.env, clo.sub, de)?;
                 self.quote_binder(dom, clo, false, depth, binds)

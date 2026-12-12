@@ -1445,6 +1445,56 @@ impl Environment {
             && self.const_pos_sort(local, ceil, exprs, levels, he.w1, arity)
     }
 
+    fn codomain_is_prop(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        mut cur: ExprId,
+        mut rem: usize,
+        mut depth: u8,
+    ) -> bool {
+        loop {
+            while rem > 0 && (exprs.entry(cur).w0 & 0xF) as u8 == TAG_PI {
+                cur = exprs.entry(cur).w2;
+                rem -= 1;
+            }
+            let ce = exprs.entry(cur);
+            let tag = (ce.w0 & 0xF) as u8;
+            if rem == 0 && tag == TAG_SORT {
+                return ce.w1 == LevelArena::ZERO;
+            }
+            if tag == TAG_LET {
+                cur = ce.w3;
+                continue;
+            }
+            if depth >= 4 {
+                return false;
+            }
+            let (h, app_arity) = exprs.app_head_and_arity(cur);
+            let he = exprs.entry(h);
+            if (he.w0 & 0xF) as u8 != TAG_CONST {
+                return false;
+            }
+            let Some(&DeclKind::Def {
+                value: Some(mut body),
+                ..
+            }) = self.lookup_visible(local, ceil, he.w1).map(|i| &i.kind)
+            else {
+                return false;
+            };
+            for _ in 0..app_arity {
+                let be = exprs.entry(body);
+                if (be.w0 & 0xF) as u8 != TAG_LAM {
+                    return false;
+                }
+                body = be.w2;
+            }
+            cur = body;
+            depth += 1;
+        }
+    }
+
     fn is_syn_prop(
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
@@ -1454,9 +1504,11 @@ impl Environment {
         doms: &mut Vec<ExprId>,
     ) -> bool {
         let ent = exprs.entry(e);
-        if (ent.w0 & 0xF) as u8 == TAG_PI {
+        let etag = (ent.w0 & 0xF) as u8;
+        if etag == TAG_PI || etag == TAG_LET {
             doms.push(ent.w1);
-            let r = self.is_syn_prop(local, ceil, exprs, ent.w2, doms);
+            let next = if etag == TAG_PI { ent.w2 } else { ent.w3 };
+            let r = self.is_syn_prop(local, ceil, exprs, next, doms);
             doms.pop();
             return r;
         }
@@ -1476,10 +1528,7 @@ impl Environment {
             },
             _ => return false,
         };
-        Self::strip_pis(exprs, head_ty, arity).is_some_and(|s| {
-            let se = exprs.entry(s);
-            (se.w0 & 0xF) as u8 == TAG_SORT && se.w1 == LevelArena::ZERO
-        })
+        self.codomain_is_prop(local, ceil, exprs, head_ty, arity, 0)
     }
 
     #[inline(always)]
@@ -1505,6 +1554,19 @@ impl Environment {
         levels: &LevelArena,
         v: ValId,
     ) -> bool {
+        let m_ty = bank.memo(v).ty;
+        if m_ty != NONE {
+            let ty_v = m_ty & !CHECKED_BIT;
+            if matches!(bank.decode(ty_v), crate::expr::Val::Sort(_)) {
+                return true;
+            }
+            let s_ty = bank.memo(ty_v).ty;
+            if s_ty != NONE
+                && let crate::expr::Val::Sort(l) = bank.decode(s_ty & !CHECKED_BIT)
+            {
+                return levels.is_always_nonzero(l);
+            }
+        }
         match bank.decode(v) {
             crate::expr::Val::Sort(_)
             | crate::expr::Val::Pi(..)

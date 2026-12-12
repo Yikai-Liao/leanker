@@ -415,10 +415,10 @@ fn main() {
             axes: BTreeMap::from([("scale".to_owned(), "decls_32".to_owned())]),
             work_units: 32,
             unit: "items".to_owned(),
-            columns: vec!["leanker".to_owned(), "reader".to_owned()],
+            columns: vec!["leanker/serial".to_owned(), "reader/serial".to_owned()],
             prepare: Box::new(|impl_id, _seed| {
                 Ok(Box::new(NdjsonVerifyKernel {
-                    use_reader: impl_id == "reader",
+                    use_reader: impl_id.starts_with("reader"),
                     payload: build_ndjson_fixture(32),
                     last_consts: 0,
                 }))
@@ -430,7 +430,7 @@ fn main() {
             axes: BTreeMap::from([("scale".to_owned(), "depth_32".to_owned())]),
             work_units: 32,
             unit: "ops".to_owned(),
-            columns: vec!["leanker".to_owned()],
+            columns: vec!["leanker/serial".to_owned()],
             prepare: Box::new(|_impl_id, _seed| Ok(Box::new(DefEqWhnfKernel::new(32)))),
         },
         CaseDef {
@@ -439,7 +439,7 @@ fn main() {
             axes: BTreeMap::from([("scale".to_owned(), "mod_8".to_owned())]),
             work_units: 8,
             unit: "items".to_owned(),
-            columns: vec!["leanker".to_owned()],
+            columns: vec!["leanker/serial".to_owned()],
             prepare: Box::new(|_impl_id, _seed| Ok(Box::new(PythonCompileKernel::new()))),
         },
         CaseDef {
@@ -448,7 +448,7 @@ fn main() {
             axes: BTreeMap::from([("scale".to_owned(), "decls_16".to_owned())]),
             work_units: 16,
             unit: "items".to_owned(),
-            columns: vec!["leanker".to_owned()],
+            columns: vec!["leanker/serial".to_owned()],
             prepare: Box::new(|_impl_id, _seed| Ok(Box::new(ResugarLiftKernel::new(16)))),
         },
     ];

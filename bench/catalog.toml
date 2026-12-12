@@ -7,7 +7,7 @@ title = "leanker"
 repo = "Yikai-Liao/leanker"
 primary = "leanker"
 language = "rust"
-library_paths = ["rust/leanker/src"]
+library_paths = ["rust/leanker"]
 
 [build]
 type = "cargo"
@@ -16,8 +16,8 @@ cargo_package = "leanker-bench"
 cargo_bin = "leanker-bench-worker"
 
 [[axes]]
-id = "declarations"
-label = "Theorems"
+id = "scale"
+label = "Workload Scale"
 
 [[implementations]]
 id = "leanker"
@@ -25,15 +25,34 @@ label = "leanker"
 role = "primary"
 language = "rust"
 
-[[implementations]]
-id = "reader"
-label = "Streaming NDJSON reader"
-role = "reference"
-language = "rust"
+[[operations]]
+id = "kernel_ndjson_verify"
+label = "Layer-0 NDJSON Kernel Typecheck"
+reference = "leanker"
+unit = "items"
+primary_display = "throughput"
+description = "Streaming NDJSON ingestion and full CIC inductive/typechecker verification."
 
 [[operations]]
-id = "check_ndjson"
-label = "Check NDJSON proofs"
-reference = "reader"
-unit = "calls"
-primary_display = "latency"
+id = "kernel_def_eq_whnf"
+label = "CIC WHNF & Definitional Equality"
+reference = "leanker"
+unit = "ops"
+primary_display = "throughput"
+description = "Peano recursion, delta/beta/iota WHNF reduction, and definitional equality in TypeChecker."
+
+[[operations]]
+id = "lk_python_compile"
+label = "Python 3.12+ lk Frontend & Tactic Lowering"
+reference = "leanker"
+unit = "items"
+primary_display = "throughput"
+description = "Lexing, parsing, DeclSigMeta-guided lowering, certifying solvers, and kernel admission on EnvMark rollback & dct8::Heap."
+
+[[operations]]
+id = "lk_resugar_lift"
+label = "Direct-on-ExprArena DAG Resugar & Lift"
+reference = "leanker"
+unit = "items"
+primary_display = "throughput"
+description = "Single-pass DAG CSE resugaring from kernel ConstantInfo to valid Python 3.12+ lk source."

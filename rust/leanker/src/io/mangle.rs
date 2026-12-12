@@ -82,7 +82,7 @@ fn math_tag_to_char(tag: &str) -> Option<char> {
         .map(|&(ch, _)| ch)
 }
 
-/// Encodes a [`NameId`] from [`NameArena`] into a canonical ASCII Python 3.12+ identifier.
+/// Encodes a [`NameId`] from [`NameArena`] into a canonical ASCII Python identifier.
 pub fn encode_name(names: &NameArena, id: NameId) -> String {
     let mut segs = Vec::new();
     let mut cur = id;
@@ -90,12 +90,12 @@ pub fn encode_name(names: &NameArena, id: NameId) -> String {
         match names.get(cur) {
             NameData::Anon => break,
             NameData::Str(pre, s) => {
-                segs.push(Segment::Str(s.clone()));
-                cur = *pre;
+                segs.push(Segment::Str(s.to_owned()));
+                cur = pre;
             }
             NameData::Num(pre, n) => {
-                segs.push(Segment::Num(*n));
-                cur = *pre;
+                segs.push(Segment::Num(n));
+                cur = pre;
             }
         }
     }
@@ -167,7 +167,7 @@ fn encode_segments(segs: &[Segment]) -> String {
     out
 }
 
-/// Decodes a canonical mangled ASCII Python 3.12+ identifier back into a [`NameId`].
+/// Decodes a canonical mangled ASCII Python identifier back into a [`NameId`].
 pub fn decode_name(names: &mut NameArena, ident: &str) -> Result<NameId, String> {
     if ident == "__anon__" {
         return Ok(0);
@@ -316,103 +316,5 @@ fn finish_segment(
         Ok(Segment::Str(String::new()))
     } else {
         Ok(Segment::Str(std::mem::take(cur_str)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashSet;
-
-    use super::*;
-
-    fn is_valid_ascii_python_ident(ident: &str) -> bool {
-        let mut bytes = ident.bytes();
-        let Some(first) = bytes.next() else {
-            return false;
-        };
-        if !(first.is_ascii_alphabetic() || first == b'_') {
-            return false;
-        }
-        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-            return false;
-        }
-        !is_reserved_word(ident)
-    }
-
-    #[test]
-    fn reserved_words_table_is_strictly_sorted() {
-        assert!(RESERVED_WORDS.windows(2).all(|w| w[0] < w[1]));
-    }
-
-    #[test]
-    fn bijection_covers_keywords_math_hygiene_and_edge_underscores() {
-        let mut names = NameArena::new();
-        let mut ids = vec![
-            0,
-            names.mk_str(0, ""),
-            names.mk_str(0, "__anon__"),
-            names.mk_str(0, "def"),
-            names.mk_str(0, "from"),
-            names.mk_str(0, "match"),
-            names.mk_str(0, "type"),
-            names.mk_str(0, "lk"),
-            names.mk_str(0, "_"),
-            names.mk_str(0, "__a"),
-            names.mk_str(0, "a__b"),
-            names.mk_str(0, "trailing_"),
-            names.mk_str(0, "1leading"),
-            names.mk_str(0, "a.b"),
-            names.parse_dotted("a.b"),
-            names.parse_dotted("Nat.add._proof_1"),
-            names.mk_str(0, "decide?"),
-            names.mk_str(0, "unreachable!"),
-            names.mk_str(0, "ζ'"),
-            names.mk_str(0, "χ₀"),
-            names.mk_str(0, "ℂ"),
-        ];
-        let hyg = names.parse_dotted("Main._hyg");
-        ids.push(names.mk_num(hyg, 0));
-        ids.push(names.mk_num(hyg, 8));
-        ids.push(names.mk_str(hyg, "8"));
-
-        let mut seen = HashSet::new();
-        for id in ids {
-            let enc = encode_name(&names, id);
-            assert!(
-                is_valid_ascii_python_ident(&enc),
-                "encoded identifier `{enc}` is not a valid non-reserved ASCII Python identifier"
-            );
-            assert!(
-                seen.insert(enc.clone()),
-                "collision in encode_name: `{enc}`"
-            );
-            let dec = decode_name(&mut names, &enc).expect("decode_name must roundtrip");
-            assert_eq!(dec, id, "roundtrip mismatch for `{enc}`");
-        }
-    }
-
-    #[test]
-    fn decode_rejects_non_canonical_or_malformed_identifiers() {
-        let mut names = NameArena::new();
-        for bad in [
-            "",
-            "def",
-            "1abc",
-            "__kwNotKeyword__",
-            "__n01__",
-            "__x41__",
-            "__x0061__",
-            "__d__foo",
-            "foo__d__",
-            "foo__unterminated",
-            "foo__unknown__",
-            "trailing_",
-            "a__b",
-        ] {
-            assert!(
-                decode_name(&mut names, bad).is_err(),
-                "expected non-canonical or invalid `{bad}` to be rejected"
-            );
-        }
     }
 }

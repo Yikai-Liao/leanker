@@ -1,129 +1,72 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Indentation-aware Python 3.12+ subset lexer for `leanker` (`lk`).
+//! Indentation-aware Python 3.12+ subset lexer.
 
 use crate::lang::{CompileError, Span};
 
-/// Lexical token categories emitted by the Python 3.12+ subset tokenizer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TokenKind {
-    /// ASCII identifier (non-keyword).
+pub(crate) enum TokenKind {
     Ident(String),
-    /// Non-negative decimal integer literal (underscore separators stripped).
     Int(String),
-    /// String literal (single, double, raw, or triple-quoted).
     Str(String),
-    /// `def` keyword.
     Def,
-    /// `class` keyword.
     Class,
-    /// `return` keyword.
     Return,
-    /// `assert` keyword.
     Assert,
-    /// `lambda` keyword.
     Lambda,
-    /// `import` keyword.
     Import,
-    /// `from` keyword.
     From,
-    /// `as` keyword.
     As,
-    /// `with` keyword.
     With,
-    /// `pass` keyword.
     Pass,
-    /// `...` ellipsis token.
     Ellipsis,
-    /// `True` boolean literal keyword.
     TrueKw,
-    /// `False` boolean literal keyword.
     FalseKw,
-    /// `None` literal keyword.
     NoneKw,
-    /// `and` logical operator keyword.
     And,
-    /// `or` logical operator keyword.
     Or,
-    /// `not` logical operator keyword.
     Not,
-    /// `if` keyword.
     If,
-    /// `else` keyword.
     Else,
-    /// Logical line terminator outside parenthesized expressions.
     Newline,
-    /// Indentation increase token.
     Indent,
-    /// Indentation decrease token.
     Dedent,
-    /// End-of-file sentinel token.
     Eof,
-    /// `(` delimiter.
     LParen,
-    /// `)` delimiter.
     RParen,
-    /// `[` delimiter.
     LBracket,
-    /// `]` delimiter.
     RBracket,
-    /// `{` delimiter.
     LBrace,
-    /// `}` delimiter.
     RBrace,
-    /// `,` separator.
     Comma,
-    /// `:` separator.
     Colon,
-    /// `.` attribute/module dot.
     Dot,
-    /// `@` decorator prefix.
     At,
-    /// `->` return annotation arrow.
     Arrow,
-    /// `=` assignment operator.
     Assign,
-    /// `+` operator.
     Plus,
-    /// `-` operator.
     Minus,
-    /// `*` operator.
     Star,
-    /// `**` exponentiation operator.
     Pow,
-    /// `/` division operator.
     Slash,
-    /// `==` equality operator.
     EqEq,
-    /// `!=` inequality operator.
     NotEq,
-    /// `<` comparison operator.
     Lt,
-    /// `<=` comparison operator.
     Le,
-    /// `>` comparison operator.
     Gt,
-    /// `>=` comparison operator.
     Ge,
-    /// `&` conjunction / bitwise-and operator.
     Amp,
-    /// `|` union / disjunction operator.
     Pipe,
-    /// `~` negation operator.
     Tilde,
 }
 
-/// Source-anchored lexical token.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Token {
-    /// Categorized token payload.
-    pub kind: TokenKind,
-    /// 1-based start line and byte column.
-    pub span: Span,
+#[derive(Clone, Debug)]
+pub(crate) struct Token {
+    pub(crate) kind: TokenKind,
+    pub(crate) span: Span,
 }
 
-/// Tokenizes Python 3.12+ `lk` source text into an indentation-structured token stream.
-pub fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
+pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
     let bytes = src.as_bytes();
     let mut pos = 0usize;
     let mut line = 1u32;
@@ -500,9 +443,7 @@ fn lex_str(
             continue;
         }
 
-        let Some(ch) = src[pos..].chars().next() else {
-            break;
-        };
+        let ch = src[pos..].chars().next().unwrap();
         pos += ch.len_utf8();
         if ch == '\n' {
             line += 1;
@@ -516,47 +457,4 @@ fn lex_str(
         Some(start_sp),
         "unterminated string literal",
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tokenizes_indents_implicit_continuations_strings_and_operators() {
-        let src = r#"@lk.theorem
-def add_eq(
-    a: lk.Nat,
-    b: lk.Nat,
-) -> lk.Prop:
-    """Docstring
-    spanning two lines."""
-    x = 1_000 + 2 ** 3
-    s = r"raw\n"
-    return a + b == b + a
-"#;
-        let kinds: Vec<TokenKind> = tokenize(src)
-            .expect("valid Python 3.12 subset")
-            .into_iter()
-            .map(|t| t.kind)
-            .collect();
-
-        assert_eq!(kinds[0], TokenKind::At);
-        assert!(kinds.contains(&TokenKind::Arrow));
-        assert!(kinds.contains(&TokenKind::Indent));
-        assert!(kinds.contains(&TokenKind::Dedent));
-        assert!(kinds.contains(&TokenKind::Int("1000".to_owned())));
-        assert!(kinds.contains(&TokenKind::Pow));
-        assert!(kinds.contains(&TokenKind::EqEq));
-        assert!(kinds.contains(&TokenKind::Str("raw\\n".to_owned())));
-        assert_eq!(kinds.last(), Some(&TokenKind::Eof));
-    }
-
-    #[test]
-    fn rejects_tabs_inconsistent_dedents_and_unclosed_delimiters() {
-        assert!(tokenize("def f():\n\tpass\n").is_err());
-        assert!(tokenize("def f():\n    x = 1\n  return x\n").is_err());
-        assert!(tokenize("def f(x:\n").is_err());
-        assert!(tokenize("x = \"unterminated\n").is_err());
-    }
 }

@@ -8,26 +8,30 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use flexser::{
     OleanArchive, OleanConstEntry, OleanConstKind, OleanExprStep, OleanHints, OleanLevelStep,
     OleanNameStep, OleanNat, OleanQuotKind, OleanSafety,
 };
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use stria::FlatMap;
-use unipar::UnifiedRuntime;
 
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, NameArena, RecRule, Reducibility, Safety,
     WfCache,
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId};
-use crate::import::{CheckOptions, CheckReport, VerifiedExport, check_batches};
+use crate::import::{CheckOptions, CheckReport, VerifiedExport};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
 use crate::level::{LevelArena, LevelId, NameId};
 use crate::nat::NatLit;
+use crate::perf::{ArenaStats, PerfReport, StageTimings, TcCounters};
 use crate::tc::TypeChecker;
 
 struct LoadedModule {
@@ -148,17 +152,7 @@ fn decode_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
 fn olean_nat_to_lit(n: OleanNat) -> NatLit {
     match n {
         OleanNat::Small(v) => NatLit::Small(v),
-        OleanNat::Big(mut limbs) => {
-            while limbs.last() == Some(&0) {
-                limbs.pop();
-            }
-            match limbs.as_slice() {
-                [] => NatLit::Small(0),
-                [lo] => NatLit::Small(u64::from(*lo)),
-                [lo, hi] => NatLit::Small(u64::from(*lo) | (u64::from(*hi) << 32)),
-                _ => NatLit::Big(Arc::from(limbs)),
-            }
-        }
+        OleanNat::Big(limbs) => NatLit::from_u32_limbs(&limbs),
     }
 }
 
@@ -1366,7 +1360,7 @@ fn ingest_olean_module(
                     ));
                 }
                 let mut sorted_inds = inds.clone();
-                sorted_inds.sort_by_key(|(n, _)| {
+                tessera_order::sort_by_key(&mut sorted_inds, |(n, _)| {
                     expected_all
                         .iter()
                         .position(|&x| x == *n)
@@ -1775,18 +1769,27 @@ fn verify_one_olean_deferred<'env>(
 
 fn decl_ns(env: &Environment, mut id: NameId) -> NameId {
     if let crate::env::NameData::Str(p, _) | crate::env::NameData::Num(p, _) = env.names.get(id)
-        && *p != 0
+        && p != 0
     {
-        id = *p;
+        id = p;
     }
     id
 }
 
 fn verify_loaded_modules(
+    modules: &[LoadedModule],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, KernelError> {
+    verify_loaded_modules_with_env(Environment::for_import(syntax, 1024), modules, opts)
+}
+
+fn verify_loaded_modules_with_env(
     mut env: Environment,
     modules: &[LoadedModule],
     opts: &CheckOptions,
 ) -> Result<VerifiedExport, KernelError> {
+    let t_total = Instant::now();
     let slice_vecs: Vec<Vec<&[u8]>> = modules
         .iter()
         .map(|m| m.parts.iter().map(Vec::as_slice).collect())
@@ -1812,49 +1815,150 @@ fn verify_loaded_modules(
         )?;
     }
 
+    let parse_intern_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let t_seal = Instant::now();
     env.seal_shared();
+    let seal_ms = t_seal.elapsed().as_secs_f64() * 1000.0;
+
     let workers = if opts.jobs > 0 {
         opts.jobs
     } else {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     };
+    let t_par = Instant::now();
+    let mut agg_counters = TcCounters::default();
+    let mut cpu_ms = 0.0f64;
+    let mut w_min;
+    let mut w_max = 0.0f64;
+    let mut w_used = 1usize;
+
     if workers <= 1 || deferred.len() < 2 {
         let mut tc = TypeChecker::new(&env);
         let mut scratch = WorkerDecodeScratch::default();
         for d in &deferred {
             verify_one_olean_deferred(&mut tc, &mut scratch, &env, modules, &archives, d)?;
         }
+        let ms = t_par.elapsed().as_secs_f64() * 1000.0;
+        cpu_ms = ms;
+        w_min = ms;
+        w_max = ms;
+        agg_counters = tc.counters;
     } else {
-        let rt = UnifiedRuntime::new(workers);
-        let mut order: Vec<usize> = (0..deferred.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            deferred[a]
-                .mod_idx
-                .cmp(&deferred[b].mod_idx)
-                .then_with(|| decl_ns(&env, deferred[a].name).cmp(&decl_ns(&env, deferred[b].name)))
-                .then_with(|| deferred[b].tc_ceiling.cmp(&deferred[a].tc_ceiling))
+        let rt = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers.max(1))
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
+        let order = tessera_order::argsort_by_key(&deferred, |d| {
+            (
+                d.mod_idx,
+                decl_ns(&env, d.name),
+                core::cmp::Reverse(d.tc_ceiling),
+            )
         });
-        let batch_len = (order.len() / (workers * 12)).clamp(1, 24);
-        let batches: Vec<&[usize]> = order.chunks(batch_len).collect();
-        let worker_pool: Mutex<Vec<(TypeChecker<'_>, WorkerDecodeScratch)>> =
-            Mutex::new(Vec::with_capacity(workers));
-        check_batches(&rt, &batches, |batch| {
-            let (mut tc, mut scratch) = worker_pool
-                .lock()
-                .expect("pool")
-                .pop()
-                .unwrap_or_else(|| (TypeChecker::new(&env), WorkerDecodeScratch::default()));
-            for &di in *batch {
-                let d = &deferred[di];
-                verify_one_olean_deferred(&mut tc, &mut scratch, &env, modules, &archives, d)
-                    .map_err(|err| (d.decl_index, err))?;
-            }
-            worker_pool.lock().expect("pool").push((tc, scratch));
-            Ok(())
-        })?;
+        let batches: Vec<&[usize]> = order.chunks(6).collect();
+        let next_b = AtomicUsize::new(0);
+        let earliest_err = AtomicUsize::new(usize::MAX);
+        let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
+        let per_w: Mutex<Vec<(f64, TcCounters)>> = Mutex::new(Vec::with_capacity(workers));
+        let _ = rt.install(|| {
+            (0..workers).into_par_iter().try_for_each(|_| {
+                let tw = Instant::now();
+                let mut tc = TypeChecker::new(&env);
+                let mut scratch = WorkerDecodeScratch::default();
+                loop {
+                    let bi = next_b.fetch_add(1, Ordering::Relaxed);
+                    if bi >= batches.len() {
+                        break;
+                    }
+                    for &di in batches[bi] {
+                        let d = &deferred[di];
+                        if d.decl_index >= earliest_err.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Err(ke) = verify_one_olean_deferred(
+                            &mut tc,
+                            &mut scratch,
+                            &env,
+                            modules,
+                            &archives,
+                            d,
+                        ) {
+                            let mut guard = first_err.lock().expect("err");
+                            match &*guard {
+                                Some((prev, _)) if *prev <= d.decl_index => {}
+                                _ => {
+                                    *guard = Some((d.decl_index, ke));
+                                    earliest_err.store(d.decl_index, Ordering::Relaxed);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                per_w
+                    .lock()
+                    .expect("stats")
+                    .push((tw.elapsed().as_secs_f64() * 1000.0, tc.counters));
+                Ok::<(), ()>(())
+            })
+        });
+        if let Some((_, ke)) = first_err.into_inner().expect("err") {
+            return Err(ke);
+        }
+        let vec = per_w.into_inner().expect("stats");
+        w_used = vec.len().max(1);
+        w_min = f64::MAX;
+        for (ms, ctrs) in vec {
+            cpu_ms += ms;
+            w_min = w_min.min(ms);
+            w_max = w_max.max(ms);
+            agg_counters.merge(&ctrs);
+        }
+        if w_min == f64::MAX {
+            w_min = 0.0;
+        }
     }
+    let parallel_wall_ms = t_par.elapsed().as_secs_f64() * 1000.0;
 
-    let report = opts.report(&env, decl_count)?;
+    opts.validate_policy(&env)?;
+    let axioms = env.axiom_names();
+    let profile = if opts.profile {
+        Some(PerfReport {
+            stages: StageTimings {
+                io_read_ms: 0.0,
+                parse_intern_ms,
+                wf_check_ms: 0.0,
+                inductive_serial_ms: 0.0,
+                seal_ms,
+                parallel_wall_ms,
+                parallel_cpu_ms: cpu_ms,
+                worker_min_ms: w_min,
+                worker_max_ms: w_max,
+                workers_used: w_used,
+                total_wall_ms: t_total.elapsed().as_secs_f64() * 1000.0,
+            },
+            arena: ArenaStats {
+                unique_names: env.names.len(),
+                unique_levels: env.levels.len(),
+                base_expr_nodes: env.exprs.len(),
+                constants: env.len(),
+                deferred_decls: deferred.len(),
+            },
+            counters: agg_counters,
+            hotspots: Vec::new(),
+            namespaces: Vec::new(),
+        })
+    } else {
+        None
+    };
+    env.ensure_expr_intern_ready();
+    let report = CheckReport {
+        constants: env.len(),
+        declarations: decl_count,
+        axioms,
+        profile,
+    };
     Ok(VerifiedExport { env, report })
 }
 
@@ -2202,7 +2306,6 @@ struct ConeGroup {
     peer_names: Vec<NameId>,
     expr_ptrs: Vec<u64>,
     is_quot: bool,
-    is_axiom: bool,
 }
 
 struct ActiveConeModule {
@@ -2307,7 +2410,7 @@ impl ConeBuilder {
         &mut self,
         seeds: Vec<usize>,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         let mut wave: Vec<usize> = Vec::new();
         for mid in seeds {
@@ -2329,19 +2432,33 @@ impl ConeBuilder {
             } else {
                 let out_mu: Mutex<Vec<(usize, PublicModSummary)>> =
                     Mutex::new(Vec::with_capacity(tasks.len()));
+                let err_mu: Mutex<Option<KernelError>> = Mutex::new(None);
                 let chunk_sz = (tasks.len() / (workers * 4)).clamp(1, 32);
-                let chunks: Vec<_> = tasks.chunks(chunk_sz).collect();
-                check_batches(rt, &chunks, |chunk| {
-                    let mut local = Vec::with_capacity(chunk.len());
-                    for (m, lbl, can) in *chunk {
-                        let summary = extract_public_summary(lbl, can).map_err(|err| (*m, err))?;
-                        local.push((*m, summary));
-                    }
-                    out_mu.lock().expect("out").extend(local);
-                    Ok(())
-                })?;
+                let chunks: Vec<&[(usize, String, PathBuf)]> = tasks.chunks(chunk_sz).collect();
+                let _ = rt.install(|| {
+                    chunks.par_iter().try_for_each(|chunk| {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for (m, lbl, can) in *chunk {
+                            match extract_public_summary(lbl, can) {
+                                Ok(sum) => local.push((*m, sum)),
+                                Err(ke) => {
+                                    let mut g = err_mu.lock().expect("err");
+                                    if g.is_none() {
+                                        *g = Some(ke);
+                                    }
+                                    return Err(());
+                                }
+                            }
+                        }
+                        out_mu.lock().expect("out").extend(local);
+                        Ok::<(), ()>(())
+                    })
+                });
+                if let Some(ke) = err_mu.into_inner().expect("err") {
+                    return Err(ke);
+                }
                 results = out_mu.into_inner().expect("out");
-                results.sort_unstable_by_key(|(m, _)| *m);
+                tessera_order::sort_by_key(&mut results, |(m, _)| *m);
             }
 
             let mut next_wave = Vec::new();
@@ -2408,7 +2525,7 @@ impl ConeBuilder {
         mid: usize,
         is_root: bool,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         if let Some(ref mut act) = self.slots[mid].active {
             if is_root {
@@ -2521,7 +2638,6 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: Vec::new(),
                             is_quot: false,
-                            is_axiom: false,
                         });
                         id
                     };
@@ -2588,7 +2704,6 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr],
                             is_quot: false,
-                            is_axiom: true,
                         });
                     }
                     OleanConstKind::Quot { .. } => {
@@ -2599,7 +2714,6 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr],
                             is_quot: true,
-                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Theorem { value_ptr, .. } => {
@@ -2610,7 +2724,6 @@ impl ConeBuilder {
                             peer_names: Vec::new(),
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
-                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Opaque {
@@ -2630,7 +2743,6 @@ impl ConeBuilder {
                             peer_names: peers,
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
-                            is_axiom: false,
                         });
                     }
                     OleanConstKind::Def {
@@ -2651,7 +2763,6 @@ impl ConeBuilder {
                             peer_names: peers,
                             expr_ptrs: vec![entry.type_ptr, value_ptr],
                             is_quot: false,
-                            is_axiom: false,
                         });
                     }
                 }
@@ -2729,7 +2840,7 @@ impl ConeBuilder {
         from_mid: usize,
         worklist: &mut VecDeque<(usize, u32)>,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         let Some(target_mid) = self.resolve_provider(cname, from_mid) else {
             return Ok(());
@@ -2777,8 +2888,6 @@ fn topo_collect_active(
 }
 
 fn verify_olean_cone(
-    env: Environment,
-    pinned: Option<&Environment>,
     norm_paths: &[PathBuf],
     roots: &[PathBuf],
     opts: &CheckOptions,
@@ -2788,9 +2897,13 @@ fn verify_olean_cone(
     } else {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     };
-    let rt = UnifiedRuntime::new(workers);
+    let rt = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1))
+        .stack_size(16 * 1024 * 1024)
+        .build()
+        .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
     let mut cb = ConeBuilder {
-        env,
+        env: Environment::new(),
         roots: roots.to_vec(),
         slots: Vec::new(),
         path_to_mid: HashMap::new(),
@@ -2819,15 +2932,16 @@ fn verify_olean_cone(
 
     cb.ensure_public_indexed(root_mids.clone(), workers, &rt)?;
 
-    let expand_all_root = opts.required_constants.is_empty();
     let mut worklist: VecDeque<(usize, u32)> = VecDeque::new();
     for &rmid in &root_mids {
         cb.activate_module(rmid, true, workers, &rt)?;
-        let act = cb.slots[rmid].active.as_mut().expect("root active");
-        for (gid, grp) in act.groups.iter().enumerate() {
-            if (expand_all_root || grp.is_axiom) && !act.group_expanded[gid] {
-                act.group_expanded[gid] = true;
-                worklist.push_back((rmid, gid as u32));
+        if opts.required_constants.is_empty() {
+            let act = cb.slots[rmid].active.as_mut().expect("root active");
+            for gid in 0..act.groups.len() {
+                if !act.group_expanded[gid] {
+                    act.group_expanded[gid] = true;
+                    worklist.push_back((rmid, gid as u32));
+                }
             }
         }
     }
@@ -2835,34 +2949,7 @@ fn verify_olean_cone(
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
     for req in &opts.required_constants {
         let req_nid = cb.env.names.parse_dotted(req);
-        let mut from_mid = anchor_mid;
-        for &rmid in &root_mids {
-            if cb.slots[rmid]
-                .active
-                .as_ref()
-                .is_some_and(|a| a.const_to_group.contains_key(&req_nid))
-            {
-                from_mid = rmid;
-                break;
-            }
-        }
-        cb.request_const(req_nid, from_mid, &mut worklist, workers, &rt)?;
-    }
-    if let Some(ref_env) = pinned {
-        for decl in ref_env.declarations() {
-            let mut from_mid = anchor_mid;
-            for &rmid in &root_mids {
-                if cb.slots[rmid]
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.const_to_group.contains_key(&decl.name))
-                {
-                    from_mid = rmid;
-                    break;
-                }
-            }
-            cb.request_const(decl.name, from_mid, &mut worklist, workers, &rt)?;
-        }
+        cb.request_const(req_nid, anchor_mid, &mut worklist, workers, &rt)?;
     }
 
     while let Some((mid, gid)) = worklist.pop_front() {
@@ -2891,18 +2978,8 @@ fn verify_olean_cone(
                     | OleanExprStep::Sort(_) => {}
                     OleanExprStep::NatVal(_) => deps_to_request.push(cb.env.wk.nat),
                     OleanExprStep::StrVal(_) => {
-                        let w = &cb.env.wk;
-                        deps_to_request.extend_from_slice(&[
-                            w.nat,
-                            w.string_ty,
-                            w.string_mk,
-                            w.string_of_list,
-                            w.char_ty,
-                            w.char_of_nat,
-                            w.list_ty,
-                            w.list_nil,
-                            w.list_cons,
-                        ]);
+                        deps_to_request.push(cb.env.wk.nat);
+                        deps_to_request.push(cb.env.wk.string_ty);
                     }
                     OleanExprStep::Const(np, _) => {
                         let cn = intern_name_mut(
@@ -2973,7 +3050,7 @@ fn verify_olean_cone(
     for mid in active_order {
         let slot = &mut cb.slots[mid];
         let act = slot.active.take().expect("active slot");
-        let keep = if act.is_root && expand_all_root {
+        let keep = if act.is_root {
             None
         } else {
             let mut ks = HashSet::new();
@@ -2991,12 +3068,7 @@ fn verify_olean_cone(
         });
     }
 
-    verify_loaded_modules(cb.env, &loaded, opts)
-}
-
-/// Verifies a standalone single-file `.olean` byte buffer directly via [`flexser::OleanArchive`].
-pub fn check_olean_bytes(bytes: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
-    Ok(load_olean_bytes(bytes, opts, None)?.report)
+    verify_loaded_modules_with_env(cb.env, &loaded, opts)
 }
 
 pub(crate) fn load_olean_bytes(
@@ -3005,27 +3077,22 @@ pub(crate) fn load_olean_bytes(
     syntax: Option<&Environment>,
 ) -> Result<VerifiedExport, KernelError> {
     verify_loaded_modules(
-        Environment::for_import(syntax, 4096),
         &[LoadedModule {
             label: "<memory.olean>".to_owned(),
             parts: vec![bytes.to_vec()],
             keep: None,
         }],
         opts,
+        syntax,
     )
 }
 
-/// Verifies one or more `.olean` (or `.olean.private`/`.olean.server`) module files and their
-/// complete transitive `ModuleData.imports` DAG in a single shared kernel environment.
-pub fn check_olean_paths(
-    paths: &[PathBuf],
-    extra_roots: &[PathBuf],
-    opts: &CheckOptions,
-) -> Result<CheckReport, KernelError> {
-    Ok(load_olean_paths(paths, extra_roots, opts, None)?.report)
+/// Verifies a standalone single-file `.olean` byte buffer directly via [`flexser::OleanArchive`].
+pub fn check_olean_bytes(bytes: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+    Ok(load_olean_bytes(bytes, opts, None)?.report)
 }
 
-fn load_olean_paths(
+pub(crate) fn load_olean_paths(
     paths: &[PathBuf],
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
@@ -3061,13 +3128,12 @@ fn load_olean_paths(
             keep: None,
         });
     }
-    let env = Environment::for_import(syntax, 4096);
-    if !any_imports && opts.required_constants.is_empty() {
-        return verify_loaded_modules(env, &standalone_loaded, opts);
+    if !any_imports {
+        return verify_loaded_modules(&standalone_loaded, opts, syntax);
     }
     drop(standalone_loaded);
-    if any_root_consts {
-        return verify_olean_cone(env, syntax, &norm_paths, &roots, opts);
+    if any_root_consts && syntax.is_none() {
+        return verify_olean_cone(&norm_paths, &roots, opts);
     }
 
     let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =
@@ -3086,17 +3152,17 @@ fn load_olean_paths(
             &mut modules,
         )?;
     }
-    verify_loaded_modules(env, &modules, opts)
+    verify_loaded_modules(&modules, opts, syntax)
 }
 
-/// Auto-detects `.olean` bundles (resolving multi-part `.olean.private` and transitive imports),
-/// `.leanker` columnar frames, and `lean4export` NDJSON files from a filesystem path.
-pub fn check_path_auto(
-    path: &Path,
+/// Verifies one or more `.olean` (or `.olean.private`/`.olean.server`) module files and their
+/// complete transitive `ModuleData.imports` DAG in a single shared kernel environment.
+pub fn check_olean_paths(
+    paths: &[PathBuf],
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
 ) -> Result<CheckReport, KernelError> {
-    Ok(load_path(path, extra_roots, opts, None)?.report)
+    Ok(load_olean_paths(paths, extra_roots, opts, None)?.report)
 }
 
 pub(crate) fn load_path(
@@ -3108,6 +3174,34 @@ pub(crate) fn load_path(
     let s = path.to_string_lossy();
     if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
         return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| KernelError::new(None, format!("failed reading `{}`: {e}", path.display())))?;
+    crate::import::load_bytes(&bytes, opts, syntax)
+}
+
+/// Auto-detects `.olean` bundles (resolving multi-part `.olean.private` and transitive imports),
+/// `.leanker` columnar frames, and `lean4export` NDJSON files from a filesystem path.
+pub fn check_path_auto(
+    path: &Path,
+    extra_roots: &[PathBuf],
+    opts: &CheckOptions,
+) -> Result<CheckReport, KernelError> {
+    let s = path.to_string_lossy();
+    if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
+        return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
+    }
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.len() <= 8 * 1024 * 1024
+    {
+        let bytes = fs::read(path).map_err(|e| {
+            KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
+        })?;
+        if flexser::is_olean_bytes(&bytes) {
+            return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
+        }
+        return crate::import::check_bytes_auto(&bytes, opts);
     }
     let mut probe = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
@@ -3129,17 +3223,112 @@ pub(crate) fn load_path(
     drop(probe);
     let head = &head_buf[..filled];
     if flexser::is_olean_bytes(head) {
-        return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
+        return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
     }
     if head.starts_with(&crate::import::LEANKER_MAGIC) {
         let bytes = fs::read(path).map_err(|e| {
             KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
         })?;
-        return crate::import::load_bytes(&bytes, opts, syntax);
+        return crate::import::check_leanker_frame(&bytes, opts);
     }
     let file = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
     let file_len = file.metadata().map_or(0, |m| m.len());
-    let reader = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
-    crate::import::load_ndjson_reader(reader, file_len, opts, syntax)
+    crate::import::check_ndjson_file(file, file_len, opts)
+}
+
+/// Decodes top-level `Def`, `Theorem`, `Axiom`, and `Opaque` declarations directly from a binary
+/// Lean 4 `.olean` module bundle into `env`'s arenas without mutating `env`'s constant table.
+pub fn decode_olean_path_decls(
+    path: &Path,
+    env: &mut Environment,
+) -> Result<Vec<(ConstantInfo, Option<ExprId>)>, KernelError> {
+    let base = normalize_base_olean(path);
+    let canon = fs::canonicalize(&base)
+        .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", base.display())))?;
+    let label = canon.display().to_string();
+    let parts = read_olean_bundle(&canon)?;
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
+    let n_consts = arch.constants_len().map_err(|e| ser_err(&label, e))?;
+    let mut caches = ModuleDecodeCaches {
+        names: FlatMap::with_capacity(n_consts.max(1) * 2),
+        levels: FlatMap::with_capacity(128),
+        exprs: FlatMap::with_capacity(n_consts.max(1) * 4),
+    };
+    let mut ctx = ModBackend {
+        label: &label,
+        arch: &arch,
+        env,
+        caches: &mut caches,
+    };
+    let mut out = Vec::with_capacity(n_consts);
+    for i in 0..n_consts {
+        let entry = arch.constant_at(i).map_err(|e| ser_err(&label, e))?;
+        let name = ctx.name(entry.name_ptr)?;
+        let level_params = ctx.name_list(entry.level_params_list_ptr)?;
+        let ty = ctx.expr(entry.type_ptr)?;
+        let (safety, kind, val_opt) = match entry.kind {
+            OleanConstKind::Def {
+                value_ptr,
+                hints,
+                safety: osaf,
+                ..
+            } => {
+                let val = ctx.expr(value_ptr)?;
+                let safety = match osaf {
+                    OleanSafety::Safe => Safety::Safe,
+                    OleanSafety::Partial => Safety::Partial,
+                    OleanSafety::Unsafe => Safety::Unsafe,
+                };
+                let reducibility = match hints {
+                    OleanHints::Opaque => Reducibility::Opaque,
+                    OleanHints::Abbrev => Reducibility::Abbrev,
+                    OleanHints::Regular(h) => Reducibility::Regular(h),
+                };
+                (
+                    safety,
+                    DeclKind::Def {
+                        value: Some(val),
+                        reducibility,
+                    },
+                    Some(val),
+                )
+            }
+            OleanConstKind::Theorem { value_ptr, .. } => {
+                let val = ctx.expr(value_ptr)?;
+                (Safety::Safe, DeclKind::Theorem, Some(val))
+            }
+            OleanConstKind::Axiom { is_unsafe: uflag } => (
+                if uflag { Safety::Unsafe } else { Safety::Safe },
+                DeclKind::Axiom,
+                None,
+            ),
+            OleanConstKind::Opaque {
+                value_ptr,
+                is_unsafe: uflag,
+                ..
+            } => {
+                let val = ctx.expr(value_ptr)?;
+                (
+                    if uflag { Safety::Unsafe } else { Safety::Safe },
+                    DeclKind::Opaque,
+                    Some(val),
+                )
+            }
+            _ => continue,
+        };
+        out.push((
+            ConstantInfo {
+                name,
+                level_params,
+                ty,
+                safety,
+                order_id: 0,
+                kind,
+            },
+            val_opt,
+        ));
+    }
+    Ok(out)
 }

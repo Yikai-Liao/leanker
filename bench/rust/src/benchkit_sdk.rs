@@ -3,13 +3,14 @@
 //! Zero-dependency Rust std-only worker SDK speaking `benchkit.ipc.v1`.
 
 use std::collections::BTreeMap;
-pub(crate) use std::hint::black_box;
+#[allow(unused_imports)]
+pub use std::hint::black_box;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Instant;
 
 #[allow(dead_code, reason = "SDK hash helper available to benchmark workers")]
-pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -18,7 +19,7 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-pub(crate) struct VerifyResult {
+pub struct VerifyResult {
     pub ok: bool,
     pub digest: u64,
     pub aux: BTreeMap<String, f64>,
@@ -26,22 +27,21 @@ pub(crate) struct VerifyResult {
     pub error: String,
 }
 
-pub(crate) trait Kernel {
+pub trait Kernel {
     fn restore(&mut self, _batch: usize) {}
     fn run_batch(&mut self, batch: usize);
     fn verify(&mut self, batch: usize) -> VerifyResult;
 }
 
-type Prepare = dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>;
-
-pub(crate) struct CaseDef {
+pub struct CaseDef {
     pub id: String,
     pub operation: String,
     pub axes: BTreeMap<String, String>,
     pub work_units: u64,
     pub unit: String,
     pub columns: Vec<String>,
-    pub prepare: Box<Prepare>,
+    #[allow(clippy::type_complexity)]
+    pub prepare: Box<dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>>,
 }
 
 #[derive(Clone)]
@@ -190,7 +190,7 @@ fn req_u64(m: &BTreeMap<String, JsonVal>, key: &str, default: Option<u64>) -> Re
     }
 }
 
-pub(crate) fn run_cli(cases: &[CaseDef], compiler: &str, flags: &str) -> i32 {
+pub fn run_cli(cases: &[CaseDef], compiler: &str, flags: &str) -> i32 {
     let worker = std::env::args().any(|a| a == "--worker");
     if !worker {
         for c in cases {

@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Single-owner `VerifierSession` JSON command driver (`check`, `verify`, `lift`, `stubgen`)
+//! backed by `Environment` `EnvMark` rollback.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+
+use flexser::{Error as SerError, ErrorCode, JsonCursor};
+
+use crate::env::{EnvMark, Environment};
+use crate::io::equiv::{
+    ComparatorConfig, audit_against_challenge_ndjson, audit_strict_olean_equivalence,
+};
+use crate::io::lift::{ExtractedDecl, lift_decls_to_python, load_ndjson_foundation_and_extract};
+use crate::io::resugar::generate_pyi_stubs;
+use crate::lang::{CompileMode, compile_module_in_session};
+use crate::level::NameId;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionKey {
+    foundation_ndjson: Option<String>,
+    withhold: Vec<String>,
+}
+
+struct VerifierSession {
+    key: SessionKey,
+    env: Environment,
+    base_mark: EnvMark,
+    extracted: Vec<ExtractedDecl>,
+    base_axiom_names: Vec<String>,
+    base_axioms_len: usize,
+    const_axiom_masks: HashMap<NameId, u32>,
+}
+
+impl VerifierSession {
+    fn reset_to_base(&mut self) {
+        let masks = &mut self.const_axiom_masks;
+        self.env.rollback_with(&self.base_mark, |removed| {
+            let _ = masks.remove(&removed);
+        });
+        self.base_axiom_names.truncate(self.base_axioms_len);
+    }
+}
+
+static CACHED_SESSION: Mutex<Option<VerifierSession>> = Mutex::new(None);
+
+struct SessionLease {
+    sess: Option<VerifierSession>,
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.sess.take() {
+            s.reset_to_base();
+            if let Ok(mut slot) = CACHED_SESSION.lock() {
+                *slot = Some(s);
+            }
+        }
+    }
+}
+
+struct DriverReq {
+    cmd: String,
+    foundation_ndjson: Option<String>,
+    withhold: Vec<String>,
+    lift_targets: Vec<String>,
+    lift_out_path: Option<String>,
+    sources: Vec<String>,
+    inline_sources: Vec<String>,
+    challenge_ndjson: Option<String>,
+    comparator_json: Option<String>,
+    oracle_oleans: Vec<String>,
+    check_withheld_equiv: bool,
+}
+
+/// Executes a UTF-8 JSON command (`"check"`, `"verify"`, `"lift"`, or `"stubgen"`)
+/// and returns a UTF-8 JSON response.
+pub fn run_json_cmd(req_json: &str) -> String {
+    match run_inner(req_json) {
+        Ok(json) => json,
+        Err(err) => format!("{{\"ok\":false,\"error\":{}}}", json_str(&err)),
+    }
+}
+
+fn parse_req(req_json: &str) -> Result<DriverReq, String> {
+    let mut scratch = Vec::with_capacity(128);
+    let mut cur = JsonCursor::new(req_json.as_bytes(), &mut scratch);
+    let mut req = DriverReq {
+        cmd: "verify".to_owned(),
+        foundation_ndjson: None,
+        withhold: Vec::new(),
+        lift_targets: Vec::new(),
+        lift_out_path: None,
+        sources: Vec::new(),
+        inline_sources: Vec::new(),
+        challenge_ndjson: None,
+        comparator_json: None,
+        oracle_oleans: Vec::new(),
+        check_withheld_equiv: false,
+    };
+    cur.read_object(|k, c| match k {
+        "cmd" => {
+            req.cmd = c.read_str()?.as_str().to_owned();
+            Ok(())
+        }
+        "foundation_ndjson" => {
+            req.foundation_ndjson = Some(c.read_str()?.as_str().to_owned());
+            Ok(())
+        }
+        "withhold" => c.read_array(|c2| {
+            req.withhold.push(c2.read_str()?.as_str().to_owned());
+            Ok(())
+        }),
+        "lift_targets" => c.read_array(|c2| {
+            req.lift_targets.push(c2.read_str()?.as_str().to_owned());
+            Ok(())
+        }),
+        "lift_out_path" => {
+            req.lift_out_path = Some(c.read_str()?.as_str().to_owned());
+            Ok(())
+        }
+        "sources" => c.read_array(|c2| {
+            req.sources.push(c2.read_str()?.as_str().to_owned());
+            Ok(())
+        }),
+        "inline_sources" => c.read_array(|c2| {
+            req.inline_sources.push(c2.read_str()?.as_str().to_owned());
+            Ok(())
+        }),
+        "challenge_ndjson" => {
+            req.challenge_ndjson = Some(c.read_str()?.as_str().to_owned());
+            Ok(())
+        }
+        "comparator_json" => {
+            req.comparator_json = Some(c.read_str()?.as_str().to_owned());
+            Ok(())
+        }
+        "oracle_oleans" => c.read_array(|c2| {
+            req.oracle_oleans.push(c2.read_str()?.as_str().to_owned());
+            Ok(())
+        }),
+        "check_withheld_equiv" => {
+            req.check_withheld_equiv = c.read_bool()?;
+            Ok(())
+        }
+        _ => c.skip_value(),
+    })
+    .map_err(|se: SerError| {
+        format!(
+            "malformed driver request JSON ({:?}): {se}",
+            ErrorCode::InvalidSyntax
+        )
+    })?;
+    Ok(req)
+}
+
+fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String> {
+    let t_load = Instant::now();
+    if let Ok(mut guard) = CACHED_SESSION.lock()
+        && let Some(cached) = guard.take()
+    {
+        if cached.key == key {
+            let ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            return Ok((SessionLease { sess: Some(cached) }, true, ms));
+        }
+        drop(cached);
+    }
+
+    let (mut env, extracted, base_axiom_names, const_axiom_masks) =
+        if let Some(ref fpath) = key.foundation_ndjson {
+            let b = load_ndjson_foundation_and_extract(Path::new(fpath), &key.withhold)
+                .map_err(|e| format!("foundation load error: {e}"))?;
+            (b.env, b.extracted, b.axiom_names, b.const_axiom_masks)
+        } else {
+            (Environment::new(), Vec::new(), Vec::new(), HashMap::new())
+        };
+    let base_mark = env.checkpoint();
+    let base_axioms_len = base_axiom_names.len();
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let sess = VerifierSession {
+        key,
+        env,
+        base_mark,
+        extracted,
+        base_axiom_names,
+        base_axioms_len,
+        const_axiom_masks,
+    };
+    Ok((SessionLease { sess: Some(sess) }, false, load_ms))
+}
+
+fn run_inner(req_json: &str) -> Result<String, String> {
+    let req = parse_req(req_json)?;
+    let key = SessionKey {
+        foundation_ndjson: req.foundation_ndjson.clone(),
+        withhold: req.withhold.clone(),
+    };
+    let (mut lease, session_hit, load_ms) = acquire_session(key)?;
+    let s = lease.sess.as_mut().expect("active session");
+
+    if req.cmd == "stubgen" {
+        let t_stub = Instant::now();
+        let pyi = generate_pyi_stubs(&s.env, &req.lift_targets);
+        let stub_lines = pyi.lines().count();
+        if let Some(ref out_path) = req.lift_out_path {
+            if let Some(parent) = Path::new(out_path).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(out_path, &pyi)
+                .map_err(|e| format!("failed writing `.pyi` stubs `{out_path}`: {e}"))?;
+        }
+        let stub_ms = t_stub.elapsed().as_secs_f64() * 1000.0;
+        return Ok(format!(
+            "{{\"ok\":true,\"sessionHit\":{session_hit},\"stubLines\":{stub_lines},\"loadMs\":{load_ms:.2},\"stubMs\":{stub_ms:.2}}}"
+        ));
+    }
+
+    let t_lift = Instant::now();
+    let mut lifted_lines = 0usize;
+    let mut lifted_decls = 0usize;
+    if let Some(ref out_path) = req.lift_out_path {
+        let to_lift: Vec<ExtractedDecl> = if req.lift_targets.is_empty() {
+            s.extracted.clone()
+        } else {
+            s.extracted
+                .iter()
+                .filter(|d| {
+                    let dn = s.env.names.display(d.info.name);
+                    req.lift_targets.iter().any(|t| t == &dn)
+                })
+                .cloned()
+                .collect()
+        };
+        lifted_decls = to_lift.len();
+        let py_code = lift_decls_to_python(&s.env, &to_lift);
+        lifted_lines = py_code.lines().count();
+        if let Some(parent) = Path::new(out_path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(out_path, py_code)
+            .map_err(|e| format!("failed writing lifted Python `{out_path}`: {e}"))?;
+    }
+    let lift_ms = t_lift.elapsed().as_secs_f64() * 1000.0;
+
+    if req.cmd == "lift" {
+        return Ok(format!(
+            "{{\"ok\":true,\"sessionHit\":{session_hit},\"liftedDecls\":{lifted_decls},\"liftedLines\":{lifted_lines},\"loadMs\":{load_ms:.2},\"liftMs\":{lift_ms:.2}}}"
+        ));
+    }
+
+    let mode = if req.cmd == "check" {
+        CompileMode::Check
+    } else {
+        CompileMode::Verify
+    };
+    let mut run_axiom_names = s.base_axiom_names.clone();
+    let t_comp = Instant::now();
+    let mut compiled_all = Vec::new();
+    let mut compiled_decls_all = Vec::new();
+    let mut has_todo_holes = false;
+    for spath in &req.sources {
+        let src = fs::read_to_string(spath)
+            .map_err(|e| format!("failed reading Python module `{spath}`: {e}"))?;
+        let rep = compile_module_in_session(
+            &mut s.env,
+            &mut s.const_axiom_masks,
+            &mut run_axiom_names,
+            &src,
+            mode,
+        )
+        .map_err(|e| format!("{spath}: {e}"))?;
+        has_todo_holes |= rep.has_todo_holes;
+        compiled_all.extend(rep.compiled_constants);
+        compiled_decls_all.extend(rep.compiled_decls);
+    }
+    for (idx, inline) in req.inline_sources.iter().enumerate() {
+        let rep = compile_module_in_session(
+            &mut s.env,
+            &mut s.const_axiom_masks,
+            &mut run_axiom_names,
+            inline,
+            mode,
+        )
+        .map_err(|e| format!("<inline_{idx}>: {e}"))?;
+        has_todo_holes |= rep.has_todo_holes;
+        compiled_all.extend(rep.compiled_constants);
+        compiled_decls_all.extend(rep.compiled_decls);
+    }
+    let compile_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+
+    let mut audit_json = String::from("null");
+    let mut audit_ms = 0.0;
+    let mut overall_ok = true;
+    if let (Some(chal_path), Some(comp_path)) = (&req.challenge_ndjson, &req.comparator_json) {
+        let t_aud = Instant::now();
+        let comp_bytes =
+            fs::read(comp_path).map_err(|e| format!("failed reading `{comp_path}`: {e}"))?;
+        let cfg = ComparatorConfig::from_json_bytes(&comp_bytes)
+            .map_err(|e| format!("comparator config error: {e}"))?;
+        let rep = audit_against_challenge_ndjson(
+            Path::new(chal_path),
+            &mut s.env,
+            &run_axiom_names,
+            &s.const_axiom_masks,
+            &cfg,
+        )
+        .map_err(|e| format!("audit execution error: {e}"))?;
+        audit_ms += t_aud.elapsed().as_secs_f64() * 1000.0;
+        overall_ok &= rep.ok;
+
+        let verified_arr = fmt_str_array(&rep.verified_theorems);
+        let viol_arr = fmt_str_array(&rep.violations);
+        let mut fp_entries = Vec::new();
+        for (thm, axs) in &rep.axiom_footprints {
+            fp_entries.push(format!("{}:{}", json_str(thm), fmt_str_array(axs)));
+        }
+        audit_json = format!(
+            "{{\"ok\":{},\"verifiedTheorems\":{verified_arr},\"axiomFootprints\":{{{}}},\"violations\":{viol_arr}}}",
+            if rep.ok { "true" } else { "false" },
+            fp_entries.join(",")
+        );
+    }
+
+    let mut olean_equiv_json = String::from("null");
+    if !req.oracle_oleans.is_empty() || req.check_withheld_equiv {
+        let t_eq = Instant::now();
+        let olean_paths: Vec<PathBuf> = req.oracle_oleans.iter().map(PathBuf::from).collect();
+        let withheld_slice: &[ExtractedDecl] = if req.check_withheld_equiv {
+            &s.extracted
+        } else {
+            &[]
+        };
+        let eq_rep = audit_strict_olean_equivalence(
+            &mut s.env,
+            &olean_paths,
+            withheld_slice,
+            &compiled_decls_all,
+        )
+        .map_err(|e| format!(".olean strict equivalence error: {e}"))?;
+        audit_ms += t_eq.elapsed().as_secs_f64() * 1000.0;
+        overall_ok &= eq_rep.ok;
+
+        let mut cert_strs = Vec::with_capacity(eq_rep.decl_certs.len());
+        for c in &eq_rep.decl_certs {
+            cert_strs.push(format!(
+                "{{\"name\":{},\"kind\":{},\"typeDefEq\":{},\"valueDefEq\":{},\"typeAlphaEq\":{},\"valueAlphaEq\":{},\"exactExprIdEq\":{}}}",
+                json_str(&c.name),
+                json_str(&c.kind),
+                c.type_def_eq,
+                c.value_def_eq,
+                c.type_alpha_eq,
+                c.value_alpha_eq,
+                c.exact_expr_id_eq
+            ));
+        }
+        olean_equiv_json = format!(
+            "{{\"ok\":{},\"verifiedBinaryOleanDecls\":{},\"declCerts\":[{}],\"violations\":{}}}",
+            eq_rep.ok,
+            fmt_str_array(&eq_rep.verified_binary_olean_decls),
+            cert_strs.join(","),
+            fmt_str_array(&eq_rep.violations)
+        );
+    }
+
+    Ok(format!(
+        "{{\"ok\":{},\"sessionHit\":{session_hit},\"hasTodoHoles\":{has_todo_holes},\"compiledConstants\":{},\"liftedDecls\":{lifted_decls},\"liftedLines\":{lifted_lines},\"loadMs\":{load_ms:.2},\"liftMs\":{lift_ms:.2},\"compileMs\":{compile_ms:.2},\"auditMs\":{audit_ms:.2},\"audit\":{audit_json},\"oleanEquiv\":{olean_equiv_json}}}",
+        if overall_ok { "true" } else { "false" },
+        fmt_str_array(&compiled_all)
+    ))
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn fmt_str_array(items: &[String]) -> String {
+    let inner: Vec<String> = items.iter().map(|s| json_str(s)).collect();
+    format!("[{}]", inner.join(","))
+}

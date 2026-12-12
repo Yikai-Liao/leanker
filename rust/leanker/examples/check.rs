@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         jobs: 1,
         allowed_axioms: Some(vec![]),
         required_constants: vec!["PropId".into()],
+        ..CheckOptions::default()
     };
     let reference = std::fs::read("proofs/prop_id.claim.ndjson")?;
     let claims = ClaimSet::from_bytes(&reference, &policy)?;

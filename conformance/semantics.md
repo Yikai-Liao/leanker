@@ -1,20 +1,36 @@
-# Shared semantics
+# Conformance and Soundness Specification
 
-This document defines the behavioral, error/panic, and memory guarantees shared across all language implementations of leanker.
+`leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a strict two-tier De Bruijn architecture:
 
-1. Every public operation produces output equivalent to the reference oracle across empty, boundary, adversarial, and randomized canary inputs.
-2. Invalid inputs fail deterministically without undefined behavior, leaks, or partial corruption of caller-owned state.
+- **Layer 0 Soundness TCB (`nat`, `level`, `expr`, `env`, `induct`, `tc`, and `io/equiv.rs`)**: `#![forbid(unsafe_code)]`, zero external `crates.io` dependencies, responsible for well-formedness, universe algebra, inductive positivity/elimination, definitional equality, and anti-masking equivalence auditing.
+- **Layer 1 Certifying Toolchain (`lang`, `solve`, `io/lift`, `io/resugar`, `olean`, `import`, `driver`)**: untrusted term producers and format readers; every constant produced by Layer 1 must pass Layer 0 before admission into `Environment`.
 
-## Incremental proof imports
+## 1. Universe Algebra (`level.rs`, `tc.rs`)
 
-An accepted NDJSON or packed base supplies the same environment and export IDs. An incremental batch becomes usable only after parsing, declaration checks, deferred body checks and policy checks all succeed. On any returned error, `ImporterSession::ingest_ndjson` discards the entire session, including previously accepted batches. Create a new session and reload the trusted base before retrying. The `serve` process reports that error and exits with status 1. A standalone `CHECK path` uses a fresh environment and leaves the incremental session unchanged.
+1. **Non-cumulativity**: `Sort u : Sort (u + 1)` with no subtyping `Sort u <= Sort (u + 1)`. In particular, `Sort u : Sort u` (Girard self-containment) is rejected for every `u` including `Prop` (`Sort 0`).
+2. **Impredicative `Prop` via `imax`**:
+   - `imax(u, 0) = 0` for all `u`; `imax(0, v) = v`; `imax(u, succ v) = max(u, succ v)`.
+   - For polymorphic `Pi (x : A) -> B` with `A : Sort u` and `B : Sort v`, the product inhabits `Sort (imax u v)`. A polymorphic level expression `l1 <= l2` holds iff normalization and assignment check pass across concrete substitutions (preventing `imax(u, v)` from collapsing to `0` while `v` may instantiate to `succ _`).
+3. **Closed universe parameter discipline**: every `LevelData::Param(p)` occurring in a declaration's type or value must belong to that declaration's deduplicated `level_params` list.
 
-## Claim audits
+## 2. Closed-Term Admission, Safety Lattice, and Acyclicity (`env.rs`, `expr.rs`)
 
-`ClaimSet` and `leanker audit` require a separately reviewed export and one or more named goals. Each goal in the reference is a safe theorem or an axiom stating a proposition. Such an axiom is a requirement. It is never imported into the candidate. Every candidate goal must be a checked safe theorem with the same universe arity and a definitionally equal proposition after positional universe renaming. Binder names and export IDs may differ.
+1. **Zero loose De Bruijn variables at admission**: `Environment::check_expr_wf` rejects any root expression with `loose_bvar_range > 0` or any lingering `ExprKind::FVar` (`has_fvar == true`).
+2. **Safety lattice (`Safe < Partial < Unsafe`)**:
+   - `Safety::Safe` declarations (and all `Theorem`s) may only reference `Safety::Safe` constants.
+   - `Safety::Partial` declarations may not reference `Safety::Unsafe` constants.
+3. **Topological `order_id` acyclicity**: constants receive strictly monotonic `order_id`s upon `Environment::insert` (except mutual inductive blocks checked atomically by `induct.rs`); any constant reference outside the admitted environment or violating `order_id` ordering is rejected.
 
-Every other declaration in the reference pins the context. Its type, declaration kind, retained definition body and computation rules must agree structurally after renaming. Hidden opaque bodies and non-safe declarations cannot pin a context. Use a small self-contained reference. Extra verified helpers may appear in the candidate.
+## 3. Inductive Types, Strict Positivity, and Large Elimination (`induct.rs`)
 
-The audit rechecks each candidate in an empty declaration environment. It checks all imported axioms, including those used only in proofs. Each needs explicit permission and a declaration with the same type in the reference. Audits reject `sorryAx`. Policy paths name nonempty string components separated by dots. A numeric component or one containing a literal dot cannot match that spelling. Display strings are diagnostic only.
+1. **Strict positivity**: in every constructor telescope of an inductive family `I`, recursive occurrences of `I` may appear only strictly positively in parameter domains—never to the left of an arrow inside a constructor argument (`(I -> False) -> I` Curry paradox and `((I -> Prop) -> Prop) -> I` Cantor nested non-positivity are rejected).
+2. **`Prop` large elimination restriction**: an inductive type `I : ... -> Prop` may eliminate into `Sort u` with `u != 0` (`Type _`) only when `I` has zero constructors (`False`), or `I` has exactly one constructor and every non-parameter field of that constructor either inhabits `Prop` or appears as an index of `I` (syntactic subsingleton criterion; e.g., `Eq`, `Acc`). Multi-constructor `Prop` inductives (`Or`) and existential wrappers carrying data (`Exists`, `PBoxNat`) cannot eliminate or project (`ExprKind::Proj`) into `Type _`.
+3. **Canonical recursor synthesis**: `induct.rs` synthesizes canonical eliminator signatures and reduction rules (`RecRule`); imported recursors whose type or iota-rules diverge from the synthesized signature are rejected.
 
-A successful audit covers the submitted statements in the checked environment. A caller must independently bind the reference and inputs to a reviewed program or artifact. No cached acceptance or theorem name alone supplies that binding.
+## 4. Definitional Equality, Proof Irrelevance, and Anti-Masking (`tc.rs`, `io/equiv.rs`)
+
+1. **Reduction and proof irrelevance**: `is_def_eq` decides beta, delta (respecting `Reducibility` hints and `Theorem`/`Opaque` opacity barriers), zeta (`let`), iota (recursor rules), structure eta, `Proj` reduction, `Quot.lift` (`Quot.mk`), kernel `Nat` literal arithmetic, and **proof irrelevance** (any two inhabitants `p, q : P` where `P : Prop` are definitionally equal).
+2. **Scoped open-term invariance (`ScopedTcSession`)**: `TypeChecker` public entry points require `loose_bvar_range == 0`. `ScopedTcSession` opens bound variables into fresh high-bit `FVarId`s (`1 << 31 | slot`) when pushing binders and abstracts them back on exit while preserving `closed_whnf`, `closed_infer`, and `equiv` caches across scopes (`FVar`-free terms remain valid across `pop_binder`).
+3. **Anti-masking equivalence auditing (`io/equiv.rs`)**:
+   - `audit_against_challenge_ndjson` loads the trusted challenge environment independently, imports the candidate's target type into the verified solution environment, checks `is_def_eq(candidate_ty, target_ty)` across a fresh `TypeChecker`, verifies `DeclKind::Theorem` and `Safety::Safe`, and checks that the transitive axiom bitmask is a subset of `permitted_axioms` (`sorryAx` and `UNSAFE_OR_PARTIAL_BIT` are unconditionally rejected).
+   - `audit_strict_olean_equivalence` decodes upstream Lean 4 `.olean` binaries directly and certifies `typeDefEq` and `valueDefEq` for every target and withheld declaration.

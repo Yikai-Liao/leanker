@@ -10,3 +10,13 @@ sample_ms = 25
 shards = 2
 
 [[include]]
+operation = "kernel_ndjson_verify"
+
+[[include]]
+operation = "kernel_def_eq_whnf"
+
+[[include]]
+operation = "lk_python_compile"
+
+[[include]]
+operation = "lk_resugar_lift"

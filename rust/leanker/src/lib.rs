@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 //! `leanker`: Invisible-bedrock Lean 4 formal verification kernel built on
-//! `dct8` (Layer 0 arenas), `stria` (64B SIMD `InternTable`/`FlatMap`),
+//! `stria` (64B SIMD `InternTable`/`FlatMap`),
 //! `flexser` (zero-staging SIMD NDJSON + 8B-aligned columnar `.leanker` frames),
-//! and `unipar` (work-stealing parallel runtime).
+//! `rayon` (work-stealing parallel runtime), and `tessera-order` (stable radix ordering).
 
 mod audit;
+pub mod driver;
 pub mod env;
 pub mod expr;
 pub mod import;
@@ -16,14 +17,16 @@ pub mod lang;
 pub mod level;
 pub mod nat;
 pub mod olean;
+pub mod perf;
+pub mod solve;
 pub mod tc;
 
 pub use audit::ClaimSet;
 pub use env::{
-    ConstantInfo, DeclKind, Environment, KernelError, NameArena, NameData, QuotKind, RecRule,
-    Reducibility, Safety,
+    ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, NameArena, NameData,
+    ParamMeta, QuotKind, RecRule, Reducibility, Safety,
 };
-pub use expr::{BinderInfo, EnvId, ExprArena, ExprId, ExprKind, FVarId};
+pub use expr::{BankSlice, BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,
@@ -31,7 +34,8 @@ pub use import::{
 pub use level::{LevelArena, LevelData, LevelId, NameId};
 pub use nat::NatLit;
 pub use olean::{check_olean_bytes, check_olean_paths, check_path_auto};
-pub use tc::TypeChecker;
+pub use perf::{ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters};
+pub use tc::{ScopedTcSession, TypeChecker, WorkerTcSession};
 
 #[cfg(test)]
 mod tests {

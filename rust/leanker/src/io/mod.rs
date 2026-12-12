@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Layer 1 identifier codecs and source-representation adapters for `leanker`.
+//! Bidirectional `.olean`/NDJSON <-> Python 3.12+ `lk` resugarer, lifter, and equivalence auditor.
 
-pub mod cone_scan;
+mod cone_scan;
+pub mod equiv;
+pub mod lift;
+mod lift_parse;
 pub mod mangle;
+pub mod resugar;

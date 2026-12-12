@@ -25,6 +25,7 @@ fn policy() -> CheckOptions {
         jobs: 2,
         required_constants: vec!["PropId".into()],
         allowed_axioms: None,
+        ..CheckOptions::default()
     }
 }
 

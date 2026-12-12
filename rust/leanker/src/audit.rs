@@ -65,6 +65,7 @@ impl ClaimSet {
             jobs: opts.jobs,
             allowed_axioms: Some(signatures),
             required_constants: Vec::new(),
+            ..CheckOptions::default()
         })?
         .env;
 
@@ -74,7 +75,7 @@ impl ClaimSet {
             let err = |message| KernelError::new(Some(name.clone()), message);
             let info = reference
                 .names
-                .lookup_dotted(name)
+                .lookup_policy_name(name)
                 .and_then(|id| reference.get(id))
                 .ok_or_else(|| err("missing reference statement"))?;
             if info.safety != Safety::Safe

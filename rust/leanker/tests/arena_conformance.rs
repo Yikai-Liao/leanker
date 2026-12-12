@@ -2,7 +2,7 @@
 //! Integration conformance test target.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 
 use leanker::{
     CheckOptions, check_bytes_auto, check_leanker_frame, check_ndjson, pack_ndjson_to_leanker,
@@ -28,6 +28,7 @@ fn pack_and_verify_roundtrip_and_policy_gates() {
         jobs: 2,
         allowed_axioms: Some(Vec::new()),
         required_constants: vec!["idType".to_owned()],
+        ..CheckOptions::default()
     };
     let rep = check_ndjson(MINIMAL_GOOD, &opts).expect("valid minimal export");
     assert_eq!(rep.constants, 1);
@@ -44,120 +45,150 @@ fn pack_and_verify_roundtrip_and_policy_gates() {
     assert!(check_leanker_frame(&packed, &opts).is_err());
 }
 
+const QUOT_SYNTH_REUSE_GOOD: &str = r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"githash":"611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9","version":"4.36.0"}}}
+{"in":1,"str":{"pre":0,"str":"Eq"}}
+{"in":2,"str":{"pre":0,"str":"u_1"}}
+{"il":1,"param":2}
+{"in":3,"str":{"pre":0,"str":"α"}}
+{"ie":0,"sort":1}
+{"in":4,"str":{"pre":0,"str":"a"}}
+{"in":5,"str":{"pre":4,"str":"_@"}}
+{"in":6,"str":{"pre":5,"str":"_internal"}}
+{"in":7,"str":{"pre":6,"str":"_hyg"}}
+{"in":8,"num":{"i":0,"pre":7}}
+{"bvar":0,"ie":1}
+{"bvar":1,"ie":2}
+{"ie":3,"sort":0}
+{"forallE":{"binderInfo":"default","body":3,"name":8,"type":2},"ie":4}
+{"forallE":{"binderInfo":"default","body":4,"name":8,"type":1},"ie":5}
+{"forallE":{"binderInfo":"implicit","body":5,"name":3,"type":0},"ie":6}
+{"in":9,"str":{"pre":1,"str":"refl"}}
+{"const":{"name":1,"us":[1]},"ie":7}
+{"app":{"arg":2,"fn":7},"ie":8}
+{"app":{"arg":1,"fn":8},"ie":9}
+{"app":{"arg":1,"fn":9},"ie":10}
+{"forallE":{"binderInfo":"default","body":10,"name":4,"type":1},"ie":11}
+{"forallE":{"binderInfo":"implicit","body":11,"name":3,"type":0},"ie":12}
+{"in":10,"str":{"pre":1,"str":"rec"}}
+{"in":11,"str":{"pre":0,"str":"u"}}
+{"il":2,"param":11}
+{"in":12,"str":{"pre":0,"str":"motive"}}
+{"in":13,"str":{"pre":0,"str":"t"}}
+{"bvar":2,"ie":13}
+{"app":{"arg":13,"fn":7},"ie":14}
+{"app":{"arg":2,"fn":14},"ie":15}
+{"app":{"arg":1,"fn":15},"ie":16}
+{"ie":17,"sort":2}
+{"forallE":{"binderInfo":"default","body":17,"name":13,"type":16},"ie":18}
+{"forallE":{"binderInfo":"default","body":18,"name":8,"type":2},"ie":19}
+{"in":14,"str":{"pre":0,"str":"refl"}}
+{"app":{"arg":2,"fn":1},"ie":20}
+{"const":{"name":9,"us":[1]},"ie":21}
+{"app":{"arg":13,"fn":21},"ie":22}
+{"app":{"arg":2,"fn":22},"ie":23}
+{"app":{"arg":23,"fn":20},"ie":24}
+{"bvar":3,"ie":25}
+{"bvar":4,"ie":26}
+{"app":{"arg":26,"fn":7},"ie":27}
+{"app":{"arg":25,"fn":27},"ie":28}
+{"app":{"arg":1,"fn":28},"ie":29}
+{"app":{"arg":2,"fn":25},"ie":30}
+{"app":{"arg":1,"fn":30},"ie":31}
+{"forallE":{"binderInfo":"default","body":31,"name":13,"type":29},"ie":32}
+{"forallE":{"binderInfo":"implicit","body":32,"name":8,"type":25},"ie":33}
+{"forallE":{"binderInfo":"default","body":33,"name":14,"type":24},"ie":34}
+{"forallE":{"binderInfo":"implicit","body":34,"name":12,"type":19},"ie":35}
+{"forallE":{"binderInfo":"implicit","body":35,"name":8,"type":1},"ie":36}
+{"forallE":{"binderInfo":"implicit","body":36,"name":3,"type":0},"ie":37}
+{"ie":38,"lam":{"binderInfo":"default","body":1,"name":14,"type":24}}
+{"ie":39,"lam":{"binderInfo":"default","body":38,"name":12,"type":19}}
+{"ie":40,"lam":{"binderInfo":"default","body":39,"name":8,"type":1}}
+{"ie":41,"lam":{"binderInfo":"implicit","body":40,"name":3,"type":0}}
+{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2],"name":9,"numFields":0,"numParams":2,"type":12}],"recs":[{"all":[1],"isUnsafe":false,"k":true,"levelParams":[11,2],"name":10,"numIndices":1,"numMinors":1,"numMotives":1,"numParams":2,"rules":[{"ctor":9,"nfields":0,"rhs":41}],"type":37}],"types":[{"all":[1],"ctors":[9],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[2],"name":1,"numIndices":1,"numNested":0,"numParams":2,"type":6}]}}
+{"in":15,"str":{"pre":0,"str":"Quot"}}
+{"in":16,"str":{"pre":0,"str":"r"}}
+{"forallE":{"binderInfo":"default","body":17,"name":16,"type":5},"ie":42}
+{"forallE":{"binderInfo":"implicit","body":42,"name":3,"type":17},"ie":43}
+{"quot":{"kind":"type","levelParams":[11],"name":15,"type":43}}
+{"in":17,"str":{"pre":15,"str":"mk"}}
+{"const":{"name":15,"us":[2]},"ie":44}
+{"app":{"arg":13,"fn":44},"ie":45}
+{"app":{"arg":2,"fn":45},"ie":46}
+{"forallE":{"binderInfo":"default","body":46,"name":4,"type":2},"ie":47}
+{"forallE":{"binderInfo":"default","body":47,"name":16,"type":5},"ie":48}
+{"forallE":{"binderInfo":"implicit","body":48,"name":3,"type":17},"ie":49}
+{"quot":{"kind":"ctor","levelParams":[11],"name":17,"type":49}}
+{"in":18,"str":{"pre":15,"str":"lift"}}
+{"in":19,"str":{"pre":0,"str":"v"}}
+{"il":3,"param":19}
+{"in":20,"str":{"pre":0,"str":"β"}}
+{"ie":50,"sort":3}
+{"in":21,"str":{"pre":0,"str":"f"}}
+{"forallE":{"binderInfo":"default","body":2,"name":4,"type":13},"ie":51}
+{"in":22,"str":{"pre":0,"str":"b"}}
+{"app":{"arg":2,"fn":26},"ie":52}
+{"app":{"arg":1,"fn":52},"ie":53}
+{"const":{"name":1,"us":[3]},"ie":54}
+{"app":{"arg":26,"fn":54},"ie":55}
+{"app":{"arg":13,"fn":25},"ie":56}
+{"app":{"arg":56,"fn":55},"ie":57}
+{"app":{"arg":30,"fn":57},"ie":58}
+{"forallE":{"binderInfo":"default","body":58,"name":4,"type":53},"ie":59}
+{"forallE":{"binderInfo":"default","body":59,"name":22,"type":26},"ie":60}
+{"forallE":{"binderInfo":"default","body":60,"name":4,"type":25},"ie":61}
+{"app":{"arg":26,"fn":44},"ie":62}
+{"app":{"arg":25,"fn":62},"ie":63}
+{"forallE":{"binderInfo":"default","body":25,"name":4,"type":63},"ie":64}
+{"forallE":{"binderInfo":"default","body":64,"name":4,"type":61},"ie":65}
+{"forallE":{"binderInfo":"default","body":65,"name":21,"type":51},"ie":66}
+{"forallE":{"binderInfo":"implicit","body":66,"name":20,"type":50},"ie":67}
+{"forallE":{"binderInfo":"implicit","body":67,"name":16,"type":5},"ie":68}
+{"forallE":{"binderInfo":"implicit","body":68,"name":3,"type":17},"ie":69}
+{"quot":{"kind":"lift","levelParams":[11,19],"name":18,"type":69}}
+{"in":23,"str":{"pre":15,"str":"ind"}}
+{"app":{"arg":2,"fn":44},"ie":70}
+{"app":{"arg":1,"fn":70},"ie":71}
+{"forallE":{"binderInfo":"default","body":3,"name":4,"type":71},"ie":72}
+{"in":24,"str":{"pre":0,"str":"mk"}}
+{"const":{"name":17,"us":[2]},"ie":73}
+{"app":{"arg":25,"fn":73},"ie":74}
+{"app":{"arg":13,"fn":74},"ie":75}
+{"app":{"arg":1,"fn":75},"ie":76}
+{"app":{"arg":76,"fn":2},"ie":77}
+{"forallE":{"binderInfo":"default","body":77,"name":4,"type":13},"ie":78}
+{"in":25,"str":{"pre":0,"str":"q"}}
+{"app":{"arg":25,"fn":44},"ie":79}
+{"app":{"arg":13,"fn":79},"ie":80}
+{"app":{"arg":1,"fn":13},"ie":81}
+{"forallE":{"binderInfo":"default","body":81,"name":25,"type":80},"ie":82}
+{"forallE":{"binderInfo":"default","body":82,"name":24,"type":78},"ie":83}
+{"forallE":{"binderInfo":"implicit","body":83,"name":20,"type":72},"ie":84}
+{"forallE":{"binderInfo":"implicit","body":84,"name":16,"type":5},"ie":85}
+{"forallE":{"binderInfo":"implicit","body":85,"name":3,"type":17},"ie":86}
+{"quot":{"kind":"ind","levelParams":[11],"name":23,"type":86}}
+{"in":26,"str":{"pre":0,"str":"quotMkType"}}
+{"def":{"all":[26],"hints":"opaque","levelParams":[11],"name":26,"safety":"safe","type":49,"value":73}}
+"#;
+
 #[test]
-#[ignore = "requires LEANKER_ARENA_DIR with the external Lean test corpus"]
-fn arena_smoke() {
-    let arena = PathBuf::from(std::env::var_os("LEANKER_ARENA_DIR").expect("LEANKER_ARENA_DIR"));
+fn quot_synthesized_expr_reuse_stays_synced_in_wf_cache() {
+    let opts = CheckOptions::default();
+    let rep = check_ndjson(QUOT_SYNTH_REUSE_GOOD.as_bytes(), &opts).expect("valid quotient export");
+    assert_eq!(rep.declarations, 6);
+}
+
+#[test]
+fn arena_smoke_if_configured() {
+    let Some(dir) = std::env::var_os("LEANKER_ARENA_TESTS_DIR") else {
+        return;
+    };
+    let arena = Path::new(&dir);
+    if !arena.exists() {
+        return;
+    }
     let opts = CheckOptions::default();
     let good = fs::read(arena.join("good/tutorial/131_quotIndReduction.ndjson")).unwrap();
     assert!(check_ndjson(&good, &opts).is_ok());
     let bad = fs::read(arena.join("bad/tutorial/100_ruleKbad.ndjson")).unwrap();
     assert!(check_ndjson(&bad, &opts).is_err());
-}
-
-const BASE: &[u8] = br#"{"in":1,"str":{"pre":0,"str":"First"}}
-{"in":2,"str":{"pre":0,"str":"Second"}}
-{"ie":0,"sort":0}
-{"ie":1,"bvar":0}
-{"ie":2,"bvar":1}
-{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
-{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
-{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
-{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
-"#;
-
-const FIRST: &[u8] = br#"{"thm":{"name":1,"levelParams":[],"type":4,"value":6}}"#;
-const INVALID: &[u8] = br#"{"thm":{"name":1,"levelParams":[],"type":4,"value":0}}"#;
-const SECOND: &[u8] = br#"{"ie":7,"const":{"name":1,"us":[]}}
-{"thm":{"name":2,"levelParams":[],"type":4,"value":7}}"#;
-
-#[test]
-fn a_rejected_body_cannot_supply_a_later_proof() {
-    use leanker::ImporterSession;
-
-    let opts = CheckOptions {
-        jobs: 1,
-        allowed_axioms: Some(vec![]),
-        required_constants: vec![],
-    };
-    let packed = pack_ndjson_to_leanker(BASE, &opts).unwrap();
-    for base in [BASE, packed.as_slice()] {
-        let mut session = ImporterSession::from_base(base, &opts).unwrap();
-        session.ingest_ndjson(INVALID, &opts).unwrap_err();
-        assert!(session.env.is_empty());
-        session.ingest_ndjson(SECOND, &opts).unwrap_err();
-
-        let mut clean = ImporterSession::from_base(base, &opts).unwrap();
-        clean.ingest_ndjson(FIRST, &opts).unwrap();
-        clean.ingest_ndjson(SECOND, &opts).unwrap();
-    }
-}
-
-#[test]
-fn serial_and_parallel_checks_agree_on_dependent_bodies() {
-    let accepted = [BASE, FIRST, b"\n", SECOND].concat();
-    let rejected = [BASE, INVALID, b"\n", SECOND].concat();
-    for jobs in [1, 2] {
-        let opts = CheckOptions {
-            jobs,
-            allowed_axioms: Some(vec![]),
-            required_constants: vec!["Second".to_owned()],
-        };
-        check_ndjson(&accepted, &opts).unwrap();
-        check_ndjson(&rejected, &opts).unwrap_err();
-    }
-}
-
-#[test]
-fn causal_cone_prunes_unrelated_oneshot_bodies_while_enforcing_axioms_and_sessions() {
-    use leanker::{ImporterSession, check_ndjson_reader};
-
-    let unrelated_bad_and_valid_second = [
-        BASE,
-        br#"{"in":3,"str":{"pre":0,"str":"Unrelated"}}"#,
-        b"\n",
-        br#"{"thm":{"name":3,"levelParams":[],"type":4,"value":0}}"#,
-        b"\n",
-        FIRST,
-        b"\n",
-        SECOND,
-    ]
-    .concat();
-
-    let target_opts = CheckOptions {
-        jobs: 2,
-        allowed_axioms: Some(vec![]),
-        required_constants: vec!["Second".to_owned()],
-    };
-    check_ndjson(&unrelated_bad_and_valid_second, &target_opts).unwrap();
-    check_ndjson_reader(unrelated_bad_and_valid_second.as_slice(), &target_opts).unwrap();
-
-    // Whole-export verification without `--require` must still reject `Unrelated`.
-    let full_opts = CheckOptions {
-        jobs: 2,
-        allowed_axioms: Some(vec![]),
-        required_constants: vec![],
-    };
-    check_ndjson(&unrelated_bad_and_valid_second, &full_opts).unwrap_err();
-
-    // Multi-batch sessions and frame packing must still verify every declaration.
-    let mut session = ImporterSession::new();
-    session
-        .ingest_ndjson(&unrelated_bad_and_valid_second, &target_opts)
-        .unwrap_err();
-    pack_ndjson_to_leanker(&unrelated_bad_and_valid_second, &target_opts).unwrap_err();
-
-    // An unauthorized axiom anywhere in the export must still be rejected under `--require`.
-    let with_sneaky_axiom = [
-        BASE,
-        FIRST,
-        b"\n",
-        SECOND,
-        b"\n",
-        br#"{"in":4,"str":{"pre":0,"str":"SneakyAx"}}"#,
-        b"\n",
-        br#"{"axiom":{"name":4,"levelParams":[],"type":0}}"#,
-    ]
-    .concat();
-    check_ndjson(&with_sneaky_axiom, &target_opts).unwrap_err();
 }

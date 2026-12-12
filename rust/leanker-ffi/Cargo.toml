@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+[package]
+name = "leanker-ffi"
+version = "0.1.0"
+description = "Thin C-ABI cdylib bridge for Python leanker (`lk`)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+leanker = { path = "../leanker" }
+
+[lints]
+workspace = true

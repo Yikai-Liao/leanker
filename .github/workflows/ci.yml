@@ -15,6 +15,8 @@ permissions:
 jobs:
   governance:
     uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+    with:
+      language: rust
 
   test:
     runs-on: ubuntu-24.04
@@ -27,8 +29,12 @@ jobs:
     if: github.event_name == 'pull_request'
     needs: [governance, test]
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    with:
+      language: rust
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, test]
     uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    with:
+      language: rust

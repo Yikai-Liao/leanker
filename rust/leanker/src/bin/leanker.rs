@@ -14,7 +14,7 @@ use leanker::{CheckOptions, ClaimSet, ImporterSession, check_path_auto, pack_ndj
 
 fn usage() -> &'static str {
     "Usage:
-  leanker check [--jobs N] [--json] [--olean-root DIR] [--allow-axioms A,B] [--require C,D] <file...>
+  leanker check [--jobs N] [--json] [--profile] [--profile-top N] [--olean-root DIR] [--allow-axioms A,B] [--require C,D] <file...>
   leanker audit --against <reference> --require C,D [--jobs N] [--json] [--olean-root DIR] [--allow-axioms A,B] <file...>
   leanker pack  [--jobs N] <input.ndjson> <output.leanker>
   leanker serve [--jobs N] [base.ndjson|base.leanker]"
@@ -53,14 +53,14 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliMode {
     Check,
     Audit,
 }
 
-fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
-    let mut reference = None;
+fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
+    let mut reference: Option<PathBuf> = None;
     let mut opts = CheckOptions::default();
     let mut json_out = false;
     let mut olean_roots: Vec<PathBuf> = Vec::new();
@@ -78,13 +78,23 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
                 opts.jobs = v;
             }
             "--json" => json_out = true,
-            "--against" if mode == Mode::Audit && reference.is_none() => {
+            "--profile" => opts.profile = true,
+            "--profile-top" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<usize>().ok()) else {
+                    eprintln!("error: invalid --profile-top value\n{}", usage());
+                    return ExitCode::from(2);
+                };
+                opts.profile = true;
+                opts.profile_top = v;
+            }
+            "--against" if mode == CliMode::Audit && reference.is_none() => {
                 i += 1;
                 let Some(v) = args.get(i).filter(|s| !s.starts_with('-')) else {
                     eprintln!("error: missing --against file");
                     return ExitCode::from(2);
                 };
-                reference = Some(Path::new(v));
+                reference = Some(PathBuf::from(v));
             }
             "--olean-root" => {
                 i += 1;
@@ -139,14 +149,17 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
         eprintln!("error: no input files provided\n{}", usage());
         return ExitCode::from(2);
     }
+    if mode == CliMode::Check && files.len() == 1 {
+        opts.exit_after_check = true;
+    }
 
-    let claims = if mode == Mode::Audit {
-        let Some(path) = reference.filter(|_| !opts.required_constants.is_empty()) else {
+    let claims = if mode == CliMode::Audit {
+        let Some(ref path) = reference.filter(|_| !opts.required_constants.is_empty()) else {
             eprintln!("error: audit requires --against and --require");
             return ExitCode::from(2);
         };
         match ClaimSet::from_path(path, &olean_roots, &opts) {
-            Ok(claims) => Some(claims),
+            Ok(c) => Some(c),
             Err(error) => {
                 if json_out {
                     println!(
@@ -162,13 +175,14 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
     } else {
         None
     };
+
     let mut all_ok = true;
     let mut json_entries = Vec::with_capacity(files.len());
 
     for path in &files {
         let t0 = Instant::now();
         let result = match &claims {
-            Some(claims) => claims.check_path(Path::new(path), &olean_roots),
+            Some(c) => c.check_path(Path::new(path), &olean_roots),
             None => check_path_auto(Path::new(path), &olean_roots, &opts),
         };
         match result {
@@ -181,8 +195,12 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
                         .map(|a| json_escape(a))
                         .collect::<Vec<_>>()
                         .join(",");
+                    let prof_field = match &rep.profile {
+                        Some(p) => format!(",\"profile\":{}", p.to_json()),
+                        None => String::new(),
+                    };
                     json_entries.push(format!(
-                        "{{\"file\":{},\"ok\":true,\"constants\":{},\"declarations\":{},\"axioms\":[{axs}],\"elapsedMs\":{ms:.3}}}",
+                        "{{\"file\":{},\"ok\":true,\"constants\":{},\"declarations\":{},\"axioms\":[{axs}],\"elapsedMs\":{ms:.3}{prof_field}}}",
                         json_escape(path),
                         rep.constants,
                         rep.declarations
@@ -190,11 +208,18 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
                 } else {
                     println!(
                         "{} {path} ({} decls, {} consts, {} axioms, {ms:.2} ms)",
-                        if mode == Mode::Audit { "AUDITED" } else { "OK" },
+                        if mode == CliMode::Audit {
+                            "AUDITED"
+                        } else {
+                            "OK"
+                        },
                         rep.declarations,
                         rep.constants,
                         rep.axioms.len()
                     );
+                    if let Some(ref p) = rep.profile {
+                        print!("{}", p.format_human());
+                    }
                 }
             }
             Err(ke) => {
@@ -217,16 +242,21 @@ fn cmd_check(args: &[String], mode: Mode) -> ExitCode {
     if json_out {
         println!(
             "{{\"mode\":\"{}\",\"ok\":{},\"results\":[{}]}}",
-            if mode == Mode::Audit {
+            if mode == CliMode::Audit {
                 "audit"
             } else {
                 "check"
             },
-            all_ok,
+            if all_ok { "true" } else { "false" },
             json_entries.join(",")
         );
     }
 
+    if opts.exit_after_check {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(if all_ok { 0 } else { 1 });
+    }
     if all_ok {
         ExitCode::SUCCESS
     } else {
@@ -327,7 +357,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let mut stdout = io::stdout();
     for line_res in stdin.lock().lines() {
         let line = match line_res {
-            Ok(line) => line,
+            Ok(l) => l,
             Err(error) => {
                 eprintln!("error reading request: {error}");
                 return ExitCode::from(1);
@@ -362,10 +392,6 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                     "{{\"ok\":false,\"elapsedMs\":{ms:.3},\"error\":{}}}",
                     json_escape(&ke.to_string())
                 );
-                if standalone.is_none() {
-                    let _ = stdout.flush();
-                    return ExitCode::from(1);
-                }
             }
         }
         let _ = stdout.flush();
@@ -384,8 +410,8 @@ fn run_cli() -> ExitCode {
         return ExitCode::from(2);
     };
     match cmd {
-        "check" => cmd_check(&args[1..], Mode::Check),
-        "audit" => cmd_check(&args[1..], Mode::Audit),
+        "check" => cmd_check(&args[1..], CliMode::Check),
+        "audit" => cmd_check(&args[1..], CliMode::Audit),
         "pack" => cmd_pack(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "--help" | "-h" | "help" => {
@@ -400,7 +426,7 @@ fn run_cli() -> ExitCode {
                 || other.ends_with(".olean.private")
                 || Path::new(other).exists() =>
         {
-            cmd_check(&args, Mode::Check)
+            cmd_check(&args, CliMode::Check)
         }
         other => {
             eprintln!("error: unknown command `{other}`\n{}", usage());

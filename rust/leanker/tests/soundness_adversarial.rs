@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+static DRIVER_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
 use leanker::lang::{CompileMode, TODO_HOLE_BIT, compile_module, compile_module_in_session};
 use leanker::{
@@ -628,6 +630,9 @@ def r_right_distrib(R: lk.Impl[lk._raw.sort(lk._raw.lsucc("u"))], cr: lk.Inst[Co
 
 #[test]
 fn cat1_todo_rejected_in_verify_but_tainted_in_check() {
+    let _driver_guard = DRIVER_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut env = build_algebraic_test_env();
     let mark = env.checkpoint();
     let src = r#"
@@ -970,6 +975,9 @@ def bogus_refl(x: lk.Nat) -> lk.Prop:
 
 #[test]
 fn cat5_envmark_rollback_and_driver_session_isolation() {
+    let _driver_guard = DRIVER_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut env = build_algebraic_test_env();
     let mark = env.checkpoint();
 
@@ -1161,6 +1169,9 @@ def linarith_contradiction(a: lk.Nat, b: lk.Nat) -> lk.Prop:
 
 #[test]
 fn cat5_warm_session_70_round_axiom_loop_zero_wraparound_or_leak() {
+    let _driver_guard = DRIVER_SESSION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     for round in 0..70 {
         let req = format!(
             "{{\"cmd\":\"verify\",\"inline_sources\":[\"import leanker as lk\\n@lk.axiom(export_name=\\\"RoundAx_{round}\\\")\\ndef rax() -> lk.Prop: ...\\n\"]}}"

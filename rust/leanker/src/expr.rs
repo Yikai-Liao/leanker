@@ -269,6 +269,23 @@ impl ExprArena {
         }
     }
 
+    pub(crate) fn ensure_interned_for_fork(&mut self) {
+        self.seal_shared();
+        if let Some(prev) = self.base.take() {
+            let mut m = Arc::unwrap_or_clone(prev);
+            if m.intern.is_empty() && !m.entries.is_empty() {
+                m.intern = InternTable::with_capacity(m.entries.len());
+                for (i, ent) in m.entries.iter().copied().enumerate() {
+                    let h = ent.hash_in(&m.llists, 0);
+                    m.intern.insert_unique(h, i as u32, |idx| {
+                        m.entries[idx as usize].hash_in(&m.llists, 0)
+                    });
+                }
+            }
+            self.base = Some(Arc::new(m));
+        }
+    }
+
     /// Seals current expressions into an immutable `Arc` base so parallel workers fork in O(1).
     pub fn seal_shared(&mut self) {
         self.bulk_import = false;

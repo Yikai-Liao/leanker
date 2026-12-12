@@ -95,7 +95,7 @@ dependencies = [
 [[package]]
 name = "stria"
 version = "0.1.0"
-source = "git+https://github.com/Yikai-Liao/stria.git?rev=5253767a0c66350147807a390a7df84ebc630c0a#5253767a0c66350147807a390a7df84ebc630c0a"
+source = "git+https://github.com/Yikai-Liao/stria.git?rev=89b3a3a74fce970660a4425664632ac82c3889bb#89b3a3a74fce970660a4425664632ac82c3889bb"
 dependencies = [
  "fearless_simd",
 ]

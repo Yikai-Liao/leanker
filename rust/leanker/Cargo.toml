@@ -18,7 +18,7 @@ name = "lk"
 path = "src/bin/lk.rs"
 
 [dependencies]
-stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "5253767a0c66350147807a390a7df84ebc630c0a" }
+stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "89b3a3a74fce970660a4425664632ac82c3889bb" }
 flexser = { git = "https://github.com/Yikai-Liao/flexser.git", rev = "826b4fe5abea21cffd1140be7c815203942ac79e" }
 fearless_simd = "1.3"
 rayon = "1.12"

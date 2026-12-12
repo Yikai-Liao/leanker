@@ -220,6 +220,11 @@ impl<'env> TypeChecker<'env> {
             .lookup_visible(self.local_consts, self.order_ceiling, cname)
     }
 
+    #[inline]
+    pub(crate) fn reset_for_next_decl(&mut self) {
+        self.prepare_for_decl(u32::MAX);
+    }
+
     /// Resets per-declaration state and enforces worker overlay recycling.
     pub fn prepare_for_decl(&mut self, order_ceiling: u32) {
         (self.order_ceiling, self.local_consts, self.binder_depth) = (order_ceiling, None, 0);

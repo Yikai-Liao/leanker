@@ -6,6 +6,7 @@
 //! `flexser` (zero-staging SIMD NDJSON + 8B-aligned columnar `.leanker` frames),
 //! `rayon` (work-stealing parallel runtime), and `tessera-order` (stable radix ordering).
 
+mod audit;
 pub mod driver;
 pub mod env;
 pub mod expr;
@@ -20,6 +21,7 @@ pub mod perf;
 pub mod solve;
 pub mod tc;
 
+pub use audit::ClaimSet;
 pub use env::{
     ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, NameArena, NameData,
     ParamMeta, QuotKind, RecRule, Reducibility, Safety,

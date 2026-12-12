@@ -5,5 +5,6 @@
 mod cone_scan;
 pub mod equiv;
 pub mod lift;
+mod lift_parse;
 pub mod mangle;
 pub mod resugar;

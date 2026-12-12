@@ -67,6 +67,49 @@ pub struct CheckReport {
     pub profile: Option<PerfReport>,
 }
 
+/// Carries a kernel-checked environment to the independent claim check.
+pub(crate) struct VerifiedExport {
+    pub(crate) env: Environment,
+    pub(crate) report: CheckReport,
+}
+
+impl CheckOptions {
+    pub(crate) fn validate_policy(&self, env: &Environment) -> Result<(), KernelError> {
+        if let Some(allowed) = &self.allowed_axioms {
+            for id in env.axiom_ids() {
+                if !allowed
+                    .iter()
+                    .any(|name| env.names.lookup_policy_name(name) == Some(id))
+                {
+                    return Err(KernelError::new(
+                        Some(env.names.display(id)),
+                        "unauthorized axiom used outside manifest whitelist",
+                    ));
+                }
+            }
+        }
+        for req in &self.required_constants {
+            let info = env
+                .names
+                .lookup_policy_name(req)
+                .and_then(|id| env.get(id))
+                .ok_or_else(|| {
+                    KernelError::new(
+                        Some(req.clone()),
+                        "required constant missing from verified environment",
+                    )
+                })?;
+            if info.safety != Safety::Safe || matches!(info.kind, DeclKind::Axiom) {
+                return Err(KernelError::new(
+                    Some(req.clone()),
+                    "required constant must be a Safe non-axiom definition or theorem",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 macro_rules! read_field {
     ($s:expr, $c:expr, $err:expr, opt_name) => {
         Some(resolved($c, $err, |raw| $s.resolve_name(raw))?)
@@ -1109,7 +1152,7 @@ struct DeferredBody {
     task: DeferredTask,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExportIdTable {
     identity_len: u32,
     contig_len: u32,
@@ -1503,7 +1546,20 @@ impl ImporterSession {
     /// Creates a fresh [`ImporterSession`] pre-sized for `unique_cap` unique AST nodes
     /// and `export_id_cap` raw export expression IDs.
     pub fn with_capacities(unique_cap: usize, export_id_cap: usize) -> Self {
-        let env = Environment::with_expr_capacity(unique_cap);
+        Self::start(None, unique_cap, export_id_cap)
+    }
+
+    /// Starts an [`ImporterSession`] pre-loaded with a verified NDJSON or `.leanker` base.
+    pub fn from_base(bytes: &[u8], opts: &CheckOptions) -> Result<Self, KernelError> {
+        let records = export_records(bytes)?;
+        let est = (records.len() / 56).clamp(64, 64_000_000);
+        let mut session = Self::with_capacities(est, est * 2);
+        session.ingest_ndjson(records, opts)?;
+        Ok(session)
+    }
+
+    fn start(syntax: Option<&Environment>, unique_cap: usize, export_id_cap: usize) -> Self {
+        let env = Environment::for_import(syntax, unique_cap);
         let mut name_map = if export_id_cap > 65_536 {
             ExportIdTable::with_dense_capacity((unique_cap / 8).max(4096))
         } else {
@@ -1655,36 +1711,8 @@ impl ImporterSession {
             )?
         };
         let parallel_wall_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+        opts.validate_policy(&self.env)?;
         let axioms = self.env.axiom_names();
-        if let Some(ref allowed) = opts.allowed_axioms {
-            for ax in &axioms {
-                if !allowed.iter().any(|a| a == ax) {
-                    return Err(KernelError::new(
-                        Some(ax.clone()),
-                        "unauthorized axiom used outside manifest whitelist",
-                    ));
-                }
-            }
-        }
-        for req in &opts.required_constants {
-            let nid = self.env.names.parse_dotted(req);
-            match self.env.get(nid) {
-                Some(info)
-                    if info.safety == Safety::Safe && !matches!(info.kind, DeclKind::Axiom) => {}
-                Some(_) => {
-                    return Err(KernelError::new(
-                        Some(req.clone()),
-                        "required constant must be a Safe non-axiom definition or theorem",
-                    ));
-                }
-                None => {
-                    return Err(KernelError::new(
-                        Some(req.clone()),
-                        "required constant missing from verified environment",
-                    ));
-                }
-            }
-        }
 
         let profile = if opts.profile {
             let total_wall_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1731,7 +1759,28 @@ impl ImporterSession {
         ndjson: &[u8],
         opts: &CheckOptions,
     ) -> Result<CheckReport, KernelError> {
-        self.ingest_ndjson_mode(ndjson, opts, false)
+        let mark = self.env.checkpoint();
+        let prev_decls = self.decl_count;
+        let saved_maps = (
+            self.name_map.clone(),
+            self.level_map.clone(),
+            self.expr_map.clone(),
+        );
+        match self.ingest_ndjson_mode(ndjson, opts, false) {
+            Ok(rep) => {
+                self.env.commit_checkpoint();
+                Ok(rep)
+            }
+            Err(e) => {
+                self.env.rollback(&mark);
+                self.env.commit_checkpoint();
+                self.decl_count = prev_decls;
+                (self.name_map, self.level_map, self.expr_map) = saved_maps;
+                self.wf_cache = WfCache::new();
+                self.env.sync_wf_cache(&mut self.wf_cache);
+                Err(e)
+            }
+        }
     }
 
     fn ingest_ndjson_mode(
@@ -4185,7 +4234,7 @@ pub fn check_ndjson_reader_sized(
 }
 
 /// Verifies a zero-copy `.leanker` binary columnar frame (`LNKR` v1).
-pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+fn frame_payload(frame: &[u8]) -> Result<&[u8], KernelError> {
     let reader = ColumnFrameReader::open(frame, LEANKER_MAGIC)
         .map_err(|e| KernelError::new(None, format!("invalid .leanker columnar frame: {e}")))?;
     if reader.version() != LEANKER_VERSION {
@@ -4200,10 +4249,70 @@ pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckRep
     let offsets = reader
         .section_by_tag(SEC_RECORD_OFFSETS)
         .map_err(|e| KernelError::new(None, format!("missing .leanker offsets section: {e}")))?;
-    if offsets.count != payload.count + 1 && offsets.count != payload.count {
-        return Err(KernelError::new(None, "mismatched .leanker record count"));
+    let count = payload.count as usize;
+    let entries = offsets.count as usize;
+    if reader.section_count() != 2
+        || entries.checked_mul(4) != Some(offsets.bytes.len())
+        || !matches!(entries.checked_sub(count), Some(0 | 1))
+        || payload.bytes.len() > u32::MAX as usize
+    {
+        return Err(KernelError::new(None, "invalid .leanker record directory"));
     }
-    check_ndjson(payload.bytes, opts)
+    let mut lines = payload.bytes.split_inclusive(|&byte| byte == b'\n');
+    let mut start = 0u32;
+    for index in 0..count {
+        if offsets.read_u32(index) != Ok(start) {
+            return Err(KernelError::new(None, "invalid .leanker record offset"));
+        }
+        let line = lines
+            .next()
+            .ok_or_else(|| KernelError::new(None, "missing .leanker record"))?;
+        start += line.len() as u32;
+    }
+    if start as usize != payload.bytes.len()
+        || (entries > count && offsets.read_u32(count) != Ok(start))
+    {
+        return Err(KernelError::new(
+            None,
+            "incomplete .leanker record directory",
+        ));
+    }
+    Ok(payload.bytes)
+}
+
+fn export_records(bytes: &[u8]) -> Result<&[u8], KernelError> {
+    if bytes.starts_with(&LEANKER_MAGIC) {
+        frame_payload(bytes)
+    } else {
+        Ok(bytes)
+    }
+}
+
+pub(crate) fn load_bytes(
+    bytes: &[u8],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, KernelError> {
+    if flexser::is_olean_bytes(bytes) {
+        return crate::olean::load_olean_bytes(bytes, opts, syntax);
+    }
+    let records = export_records(bytes)?;
+    let est = (records.len() / 56).clamp(64, 64_000_000);
+    let mut session = ImporterSession::start(syntax, est, est * 2);
+    if syntax.is_some() {
+        session.env.exprs.set_bulk_import(false);
+    }
+    let report = session.ingest_ndjson_mode(records, opts, syntax.is_none())?;
+    session.env.ensure_expr_intern_ready();
+    Ok(VerifiedExport {
+        env: session.env,
+        report,
+    })
+}
+
+/// Verifies an 8-byte aligned `.leanker` columnar binary frame (`LNKR` v1).
+pub fn check_leanker_frame(frame: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
+    check_ndjson(frame_payload(frame)?, opts)
 }
 
 /// Auto-detects `.leanker` binary frames (`LNKR` magic), Lean 4 `.olean` images,

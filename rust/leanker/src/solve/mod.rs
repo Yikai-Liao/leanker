@@ -1017,3 +1017,126 @@ fn project_alg_inst(
     }
     None
 }
+
+pub(super) fn project_ring_class(
+    tc: &mut ScopedTcSession<'_>,
+    ty: ExprId,
+    u: LevelId,
+    src: &str,
+    inst: ExprId,
+    dst: &str,
+) -> Option<ExprId> {
+    if src == dst {
+        return Some(inst);
+    }
+    let chains: &[&[&str]] = match src {
+        "CommRing" => &[
+            &[
+                "CommRing.toRing",
+                "Ring.toAddCommGroup",
+                "AddCommGroup.toAddGroup",
+                "AddGroup.toSubNegMonoid",
+                "SubNegMonoid.toAddMonoid",
+                "AddMonoid.toAddZeroClass",
+                "AddZeroClass.toAdd",
+            ],
+            &[
+                "CommRing.toRing",
+                "Ring.toAddCommGroup",
+                "AddCommGroup.toAddCommMonoid",
+                "AddCommMonoid.toAddCommSemigroup",
+                "AddCommSemigroup.toAddCommMagma",
+            ],
+            &[
+                "CommRing.toCommSemiring",
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toNonUnitalNonAssocSemiring",
+                "NonUnitalNonAssocSemiring.toDistrib",
+            ],
+            &[
+                "CommRing.toCommSemiring",
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toMulZeroClass",
+            ],
+            &[
+                "CommRing.toCommSemiring",
+                "CommSemiring.toCommMonoidWithZero",
+                "CommMonoidWithZero.toMulZeroOneClass",
+                "MulZeroOneClass.toMulOneClass",
+            ],
+            &[
+                "CommRing.toCommMonoid",
+                "CommMonoid.toCommSemigroup",
+                "CommSemigroup.toCommMagma",
+            ],
+            &[
+                "CommRing.toCommMonoid",
+                "CommMonoid.toMonoid",
+                "Monoid.toSemigroup",
+            ],
+        ],
+        "CommSemiring" => &[
+            &[
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toAddCommMonoid",
+                "AddCommMonoid.toAddMonoid",
+                "AddMonoid.toAddZeroClass",
+            ],
+            &[
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toAddCommMonoid",
+                "AddCommMonoid.toAddCommSemigroup",
+                "AddCommSemigroup.toAddCommMagma",
+            ],
+            &[
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toNonUnitalNonAssocSemiring",
+                "NonUnitalNonAssocSemiring.toDistrib",
+            ],
+            &[
+                "CommSemiring.toSemiring",
+                "Semiring.toNonUnitalSemiring",
+                "NonUnitalSemiring.toMulZeroClass",
+            ],
+            &[
+                "CommSemiring.toCommMonoidWithZero",
+                "CommMonoidWithZero.toMulZeroOneClass",
+                "MulZeroOneClass.toMulOneClass",
+            ],
+            &[
+                "CommSemiring.toCommMonoid",
+                "CommMonoid.toCommSemigroup",
+                "CommSemigroup.toCommMagma",
+            ],
+            &[
+                "CommSemiring.toCommMonoid",
+                "CommMonoid.toMonoid",
+                "Monoid.toSemigroup",
+            ],
+        ],
+        _ => &[],
+    };
+    let suffix = format!(".to{dst}");
+    for chain in chains {
+        for (i, step) in chain.iter().enumerate() {
+            if step.ends_with(&suffix) {
+                let mut cur = inst;
+                for &p in &chain[..=i] {
+                    let id = lookup_const(tc.tc.env, p)?;
+                    let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+                    cur = tc.tc.exprs.mk_app_many(f, &[ty, cur]);
+                }
+                return Some(cur);
+            }
+        }
+    }
+    let direct = format!("{src}.to{dst}");
+    let id = lookup_const(tc.tc.env, &direct)?;
+    let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+    Some(tc.tc.exprs.mk_app_many(f, &[ty, inst]))
+}

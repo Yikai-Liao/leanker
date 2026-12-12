@@ -214,6 +214,17 @@ impl NameArena {
         })
     }
 
+    /// Resolves policy names consisting strictly of non-empty string segments.
+    pub(crate) fn lookup_policy_name(&self, path: &str) -> Option<NameId> {
+        path.split('.').try_fold(Self::ANON, |pre, part| {
+            if part.is_empty() {
+                None
+            } else {
+                self.lookup_str(pre, part)
+            }
+        })
+    }
+
     /// Looks up a dotted path without mutating `self`.
     pub fn lookup_dotted(&self, dotted: &str) -> Option<NameId> {
         let mut cur = Self::ANON;
@@ -289,7 +300,7 @@ impl Reducibility {
 }
 
 /// Recursor computation rule for one constructor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecRule {
     /// Constructor constant name.
     pub ctor: NameId,
@@ -313,7 +324,7 @@ pub enum QuotKind {
 }
 
 /// Admitted declaration payload inside [`Environment`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeclKind {
     /// Postulated axiom.
     Axiom,
@@ -724,6 +735,47 @@ impl Environment {
         }
     }
 
+    pub(crate) fn for_import(syntax: Option<&Self>, expr_cap: usize) -> Self {
+        match syntax {
+            Some(base) => {
+                let mut exprs = base.exprs.clone();
+                exprs.ensure_interned_for_fork();
+                let mut levels = base.levels.clone();
+                levels.seal_shared();
+                Self {
+                    names: base.names.clone(),
+                    levels,
+                    exprs,
+                    wk: base.wk,
+                    const_vec: Vec::with_capacity(256),
+                    const_idx: vec![u32::MAX; base.names.len().max(1024)],
+                    sigs: FlatMap::new(),
+                    axioms_used: FlatSet::new(),
+                    nat_verified: false,
+                    nat_verified_at: u32::MAX,
+                    bool_verified: false,
+                    quot_initialized: false,
+                    sealed_watermark: None,
+                    sealed_plans: None,
+                    tc_saved: CachedTcHolder(None),
+                }
+            }
+            None => Self::with_expr_capacity(expr_cap),
+        }
+    }
+
+    pub(crate) fn declarations(&self) -> impl Iterator<Item = &ConstantInfo> {
+        self.const_vec.iter()
+    }
+
+    pub(crate) fn axiom_ids(&self) -> impl Iterator<Item = NameId> + '_ {
+        self.axioms_used.iter().copied()
+    }
+
+    pub(crate) fn ensure_expr_intern_ready(&mut self) {
+        self.exprs.ensure_interned_for_fork();
+    }
+
     pub(crate) fn invalidate_tc_cache(&mut self) {
         self.tc_saved.0 = None;
         self.sealed_plans = None;
@@ -1007,6 +1059,10 @@ impl Environment {
             bool_verified: self.bool_verified,
             quot_initialized: self.quot_initialized,
         }
+    }
+
+    pub(crate) fn commit_checkpoint(&mut self) {
+        self.sealed_watermark = None;
     }
 
     /// Rolls the environment back to `mark`.

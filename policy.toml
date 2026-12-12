@@ -104,6 +104,7 @@ files = [
   "rust/leanker/src/lang/*.rs",
   "rust/leanker/src/solve/*.rs",
   "rust/leanker/src/io/*.rs",
+  "rust/leanker/src/audit.rs",
   "rust/leanker/src/driver.rs",
 ]
 max_lines = 1500

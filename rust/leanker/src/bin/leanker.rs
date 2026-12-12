@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #![forbid(unsafe_code)]
 
-//! `leanker` CLI: Lean 4 formal verification kernel (`check`, `pack`, `serve`).
+//! `leanker` CLI: Lean 4 formal verification kernel (`check`, `audit`, `pack`, `serve`).
 
 use std::env;
 use std::fs;
@@ -10,26 +10,26 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use leanker::{
-    CheckOptions, ImporterSession, LEANKER_MAGIC, check_bytes_auto, check_path_auto,
-    pack_ndjson_to_leanker,
-};
+use leanker::{CheckOptions, ClaimSet, ImporterSession, check_path_auto, pack_ndjson_to_leanker};
 
 fn usage() -> &'static str {
     "Usage:
   leanker check [--jobs N] [--json] [--profile] [--profile-top N] [--olean-root DIR] [--allow-axioms A,B] [--require C,D] <file...>
+  leanker audit --against <reference> --require C,D [--jobs N] [--json] [--olean-root DIR] [--allow-axioms A,B] <file...>
   leanker pack  [--jobs N] <input.ndjson> <output.leanker>
   leanker serve [--jobs N] [base.ndjson|base.leanker]"
 }
 
-fn split_csv(raw: &str) -> Vec<String> {
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
+fn policy_names(raw: &str) -> Option<Vec<String>> {
     raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(|item| {
+            let name = item.trim();
+            if name.starts_with('-') || name.split('.').any(str::is_empty) {
+                None
+            } else {
+                Some(name.to_owned())
+            }
+        })
         .collect()
 }
 
@@ -53,7 +53,14 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn cmd_check(args: &[String]) -> ExitCode {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CliMode {
+    Check,
+    Audit,
+}
+
+fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
+    let mut reference: Option<PathBuf> = None;
     let mut opts = CheckOptions::default();
     let mut json_out = false;
     let mut olean_roots: Vec<PathBuf> = Vec::new();
@@ -81,6 +88,14 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 opts.profile = true;
                 opts.profile_top = v;
             }
+            "--against" if mode == CliMode::Audit && reference.is_none() => {
+                i += 1;
+                let Some(v) = args.get(i).filter(|s| !s.starts_with('-')) else {
+                    eprintln!("error: missing --against file");
+                    return ExitCode::from(2);
+                };
+                reference = Some(PathBuf::from(v));
+            }
             "--olean-root" => {
                 i += 1;
                 let Some(v) = args.get(i) else {
@@ -95,7 +110,19 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     eprintln!("error: missing --allow-axioms argument");
                     return ExitCode::from(2);
                 };
-                opts.allowed_axioms = Some(split_csv(v));
+                if opts.allowed_axioms.is_some() {
+                    eprintln!("error: repeated --allow-axioms");
+                    return ExitCode::from(2);
+                }
+                opts.allowed_axioms = if v.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    policy_names(v)
+                };
+                if opts.allowed_axioms.is_none() {
+                    eprintln!("error: invalid axiom name");
+                    return ExitCode::from(2);
+                }
             }
             "--require" => {
                 i += 1;
@@ -103,7 +130,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     eprintln!("error: missing --require argument");
                     return ExitCode::from(2);
                 };
-                opts.required_constants.extend(split_csv(v));
+                let Some(names) = policy_names(v) else {
+                    eprintln!("error: invalid required name");
+                    return ExitCode::from(2);
+                };
+                opts.required_constants.extend(names);
             }
             flag if flag.starts_with('-') => {
                 eprintln!("error: unknown option `{flag}`\n{}", usage());
@@ -118,16 +149,43 @@ fn cmd_check(args: &[String]) -> ExitCode {
         eprintln!("error: no input files provided\n{}", usage());
         return ExitCode::from(2);
     }
-    if files.len() == 1 {
+    if mode == CliMode::Check && files.len() == 1 {
         opts.exit_after_check = true;
     }
+
+    let claims = if mode == CliMode::Audit {
+        let Some(ref path) = reference.filter(|_| !opts.required_constants.is_empty()) else {
+            eprintln!("error: audit requires --against and --require");
+            return ExitCode::from(2);
+        };
+        match ClaimSet::from_path(path, &olean_roots, &opts) {
+            Ok(c) => Some(c),
+            Err(error) => {
+                if json_out {
+                    println!(
+                        "{{\"mode\":\"audit\",\"ok\":false,\"error\":{},\"results\":[]}}",
+                        json_escape(&format!("invalid reference: {error}"))
+                    );
+                } else {
+                    eprintln!("invalid reference: {error}");
+                }
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
 
     let mut all_ok = true;
     let mut json_entries = Vec::with_capacity(files.len());
 
     for path in &files {
         let t0 = Instant::now();
-        match check_path_auto(Path::new(path), &olean_roots, &opts) {
+        let result = match &claims {
+            Some(c) => c.check_path(Path::new(path), &olean_roots),
+            None => check_path_auto(Path::new(path), &olean_roots, &opts),
+        };
+        match result {
             Ok(rep) => {
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if json_out {
@@ -149,7 +207,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
                     ));
                 } else {
                     println!(
-                        "OK {path} ({} decls, {} consts, {} axioms, {ms:.2} ms)",
+                        "{} {path} ({} decls, {} consts, {} axioms, {ms:.2} ms)",
+                        if mode == CliMode::Audit {
+                            "AUDITED"
+                        } else {
+                            "OK"
+                        },
                         rep.declarations,
                         rep.constants,
                         rep.axioms.len()
@@ -178,7 +241,12 @@ fn cmd_check(args: &[String]) -> ExitCode {
 
     if json_out {
         println!(
-            "{{\"ok\":{},\"results\":[{}]}}",
+            "{{\"mode\":\"{}\",\"ok\":{},\"results\":[{}]}}",
+            if mode == CliMode::Audit {
+                "audit"
+            } else {
+                "check"
+            },
             if all_ok { "true" } else { "false" },
             json_entries.join(",")
         );
@@ -257,35 +325,44 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 };
                 opts.jobs = v;
             }
-            p => base_path = Some(p.to_owned()),
+            p if !p.starts_with('-') && base_path.is_none() => base_path = Some(p.to_owned()),
+            p => {
+                eprintln!("error: invalid serve argument {p}");
+                return ExitCode::from(2);
+            }
         }
         i += 1;
     }
 
-    let mut base_session = ImporterSession::new();
-    if let Some(ref bp) = base_path {
-        let bytes = match fs::read(bp) {
+    let mut base_session = if let Some(bp) = base_path {
+        let bytes = match fs::read(&bp) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("error reading base {bp}: {e}");
                 return ExitCode::from(1);
             }
         };
-        if bytes.starts_with(&LEANKER_MAGIC) {
-            if let Err(ke) = check_bytes_auto(&bytes, &opts) {
+        match ImporterSession::from_base(&bytes, &opts) {
+            Ok(session) => session,
+            Err(ke) => {
                 eprintln!("base verification failed: {ke}");
                 return ExitCode::from(1);
             }
-        } else if let Err(ke) = base_session.ingest_ndjson(&bytes, &opts) {
-            eprintln!("base verification failed: {ke}");
-            return ExitCode::from(1);
         }
-    }
+    } else {
+        ImporterSession::new()
+    };
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else { break };
+        let line = match line_res {
+            Ok(l) => l,
+            Err(error) => {
+                eprintln!("error reading request: {error}");
+                return ExitCode::from(1);
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -294,7 +371,8 @@ fn cmd_serve(args: &[String]) -> ExitCode {
             break;
         }
         let t0 = Instant::now();
-        let res = if let Some(path) = trimmed.strip_prefix("CHECK ") {
+        let standalone = trimmed.strip_prefix("CHECK ");
+        let res = if let Some(path) = standalone {
             check_path_auto(Path::new(path.trim()), &[], &opts)
         } else {
             base_session.ingest_ndjson(trimmed.as_bytes(), &opts)
@@ -332,7 +410,8 @@ fn run_cli() -> ExitCode {
         return ExitCode::from(2);
     };
     match cmd {
-        "check" => cmd_check(&args[1..]),
+        "check" => cmd_check(&args[1..], CliMode::Check),
+        "audit" => cmd_check(&args[1..], CliMode::Audit),
         "pack" => cmd_pack(&args[1..]),
         "serve" => cmd_serve(&args[1..]),
         "--help" | "-h" | "help" => {
@@ -347,7 +426,7 @@ fn run_cli() -> ExitCode {
                 || other.ends_with(".olean.private")
                 || Path::new(other).exists() =>
         {
-            cmd_check(&args)
+            cmd_check(&args, CliMode::Check)
         }
         other => {
             eprintln!("error: unknown command `{other}`\n{}", usage());

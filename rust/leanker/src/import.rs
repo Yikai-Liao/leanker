@@ -1499,6 +1499,7 @@ impl ImporterSession {
             0
         };
         let mut dep_rec = DepRecorder::new(decl_cap);
+        env.sync_wf_cache(&mut wf_cache);
         dep_rec.expr_start = env.exprs.len() as u32;
         Self {
             env,
@@ -1720,6 +1721,11 @@ impl ImporterSession {
         self.track_profile = opts.profile;
         self.wf_ns = 0;
         self.ind_serial_ns = 0;
+        self.env.sync_wf_cache(&mut self.wf_cache);
+        if !oneshot {
+            self.dep_rec = DepRecorder::default();
+            self.dep_rec.expr_start = self.env.exprs.len() as u32;
+        }
         if ndjson.len() >= 65_536 {
             self.env.exprs.set_bulk_import(true);
         }
@@ -2140,6 +2146,9 @@ impl ImporterSession {
             let ds = self.compute_expr_dep(eid, here);
             self.wf_cache.put_dep(eid, wf, ds);
         } else {
+            if (eid as usize) >= self.wf_cache.len() {
+                self.wf_cache.put(eid, wf);
+            }
             self.dep_rec.on_root(&self.wf_cache, eid, here);
         }
         if !self.expr_map.insert(u64::from(id), eid) {
@@ -2909,6 +2918,7 @@ impl ImporterSession {
         self.validate_decl_header(n, &lparams)?;
         let prev_c = self.env.len();
         check_and_add_quot(&mut self.env, n, lparams, t, &ks)?;
+        self.env.sync_wf_cache(&mut self.wf_cache);
         let cur_u = self.dep_rec.unit_spans.len() as u32;
         self.dep_rec.finish_non_deferred(
             prev_c,

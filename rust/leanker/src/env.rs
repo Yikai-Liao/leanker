@@ -561,6 +561,12 @@ impl WfCache {
         }
     }
 
+    /// Number of expression entries recorded in this cache.
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
     #[inline(always)]
     pub(crate) fn get_raw(&self, a: ExprId) -> (u32, u32, u32) {
         let n = self.nodes[a as usize];
@@ -1100,6 +1106,20 @@ impl Environment {
             _ => unreachable!(),
         };
         cache.put(e, wf);
+    }
+
+    /// Synchronizes `cache` with expressions appended directly to `self.exprs`
+    /// outside bottom-up `"ie"` ingestion (such as quotient/inductive synthesis
+    /// or pre-populated session arenas).
+    #[inline]
+    pub fn sync_wf_cache(&self, cache: &mut WfCache) {
+        let target = self.exprs.len();
+        let start = cache.len();
+        if start < target {
+            for raw in (start as u32)..(target as u32) {
+                self.record_expr_wf(cache, raw);
+            }
+        }
     }
 
     /// Monotonic-ceiling well-formedness check sharing an O(|E|) causal & 64-bit universe [`WfCache`].

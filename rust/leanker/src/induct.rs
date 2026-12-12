@@ -610,6 +610,7 @@ pub fn try_admit_inductive_deferred(
             .any(|t| t.num_nested > 0 || t.name == env.wk.nat || t.name == env.wk.bool_ty)
     {
         check_and_add_inductive(env, types, ctors, recs)?;
+        env.sync_wf_cache(wf_cache);
         return Ok(None);
     }
     let d = prepare_block(env, types, ctors, recs)?;
@@ -617,8 +618,10 @@ pub fn try_admit_inductive_deferred(
     if let Err(e) = stage_block(env, &d, wf_cache) {
         discard_block(env, &d, flags);
         *wf_cache = WfCache::new();
+        env.sync_wf_cache(wf_cache);
         return Err(e);
     }
+    env.sync_wf_cache(wf_cache);
     Ok(Some(d))
 }
 

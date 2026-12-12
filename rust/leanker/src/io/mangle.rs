@@ -90,12 +90,12 @@ pub fn encode_name(names: &NameArena, id: NameId) -> String {
         match names.get(cur) {
             NameData::Anon => break,
             NameData::Str(pre, s) => {
-                segs.push(Segment::Str(s.clone()));
-                cur = *pre;
+                segs.push(Segment::Str(s.to_owned()));
+                cur = pre;
             }
             NameData::Num(pre, n) => {
-                segs.push(Segment::Num(*n));
-                cur = *pre;
+                segs.push(Segment::Num(n));
+                cur = pre;
             }
         }
     }

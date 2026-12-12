@@ -2,7 +2,7 @@
 [package]
 name = "leanker"
 version = "0.1.0"
-description = "Minimalist, zero-unsafe parallel Lean 4 proof verification kernel powered by dct8, stria, and flexser"
+description = "Minimalist, zero-unsafe parallel Lean 4 proof verification kernel"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,10 +18,11 @@ name = "lk"
 path = "src/bin/lk.rs"
 
 [dependencies]
-dct8 = { path = "../../../dct8-rust/rust/dct8" }
 stria = { path = "../../../stria-rust/rust/stria" }
 flexser = { path = "../../../flexser-rust/rust/flexser" }
-unipar = { path = "../../../../unipar/rust/unipar" }
+fearless_simd = "1.3"
+rayon = "1.12"
+tessera-order = "0.2"
 
 [lints]
 workspace = true

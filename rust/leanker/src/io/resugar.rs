@@ -196,7 +196,7 @@ fn render_clean_expr(
                 None
             }
         }
-        ExprKind::FVar(_) | ExprKind::Subst(_, _) => None,
+        ExprKind::FVar(_) => None,
         ExprKind::Sort(LevelArena::ZERO) => Some("lk.Prop".to_owned()),
         ExprKind::Sort(l) => Some(format!("lk._raw.sort({})", fmt_level(env, l))),
         ExprKind::NatVal(nid) => Some(format!(
@@ -584,7 +584,6 @@ fn render_dag_node(
                 sd + 1,
             )
         }
-        ExprKind::Subst(_, _) => unreachable!(),
     }
 }
 

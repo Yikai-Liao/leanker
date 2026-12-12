@@ -10,8 +10,6 @@
 
 use std::collections::HashMap;
 
-use dct8::{Edge, Gc, Heap, Scope, Trace, Tracer};
-
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::level::LevelId;
 use crate::solve::{
@@ -20,56 +18,41 @@ use crate::solve::{
 };
 use crate::tc::ScopedTcSession;
 
-#[derive(Clone, Debug)]
+type PolyId = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HPoly {
     Const(i128),
     /// Canonical `p * var(v) + q` with `p != Const(0)`, `min_var(p) >= v`, `min_var(q) > v`.
     Horner {
-        p: Edge<HPoly>,
+        p: PolyId,
         v: usize,
-        q: Edge<HPoly>,
+        q: PolyId,
     },
 }
 
-impl Trace for HPoly {
-    fn trace(&self, tracer: &mut Tracer<'_>) {
-        if let Self::Horner { p, q, .. } = self {
-            p.trace(tracer);
-            q.trace(tracer);
-        }
-    }
-}
-
-impl HPoly {
-    fn is_zero(&self) -> bool {
-        matches!(self, Self::Const(0))
-    }
-}
-
 #[derive(Clone, Copy)]
-struct NormTerm<'s> {
-    poly: Gc<'s, HPoly>,
+struct NormTerm {
+    poly: PolyId,
     expr: ExprId,
     proof: ExprId,
 }
 
-struct RingEngine<'a, 'env, 's, 'h> {
+struct RingEngine<'a, 'env> {
     tc: &'a mut ScopedTcSession<'env>,
-    scope: &'a mut Scope<'s, 'h>,
-    zero_poly: Gc<'s, HPoly>,
-    one_poly: Gc<'s, HPoly>,
+    polys: Vec<HPoly>,
+    zero_poly: PolyId,
+    one_poly: PolyId,
     ctx: AlgebraicCtx,
     eq_u: LevelId,
     atoms: Vec<ExprId>,
-    norm_dag: HashMap<ExprId, NormTerm<'s>>,
+    norm_dag: HashMap<ExprId, NormTerm>,
     const_expr_cache: HashMap<i128, ExprId>,
 }
 
-/// Certifies polynomial equality `lhs == rhs` over concrete or abstract commutative (semi)rings,
-/// allocating transient recursive Horner DAGs inside `heap`.
+/// Certifies polynomial equality `lhs == rhs` over concrete or abstract commutative (semi)rings.
 pub fn prove_ring(
     tc: &mut ScopedTcSession<'_>,
-    heap: &mut Heap,
     goal_bvar: ExprId,
     hyps: &[HypEntry],
 ) -> Result<ExprId, SolveError> {
@@ -82,14 +65,12 @@ pub fn prove_ring(
     }
     let hyps_open = open_hyps(tc, hyps);
     let ctx = AlgebraicCtx::discover(tc, ty, &hyps_open)?;
-    heap.scope(|scope| {
-        let zero_poly = scope.alloc(HPoly::Const(0));
-        let one_poly = scope.alloc(HPoly::Const(1));
+    {
         let mut eng = RingEngine {
             tc,
-            scope,
-            zero_poly,
-            one_poly,
+            polys: vec![HPoly::Const(0), HPoly::Const(1)],
+            zero_poly: 0,
+            one_poly: 1,
             ctx,
             eq_u,
             atoms: Vec::new(),
@@ -117,38 +98,49 @@ pub fn prove_ring(
             ));
         };
         Ok(eng.tc.close_to_bvars(pf_open))
-    })
+    }
 }
 
-impl<'s> RingEngine<'_, '_, 's, '_> {
+impl RingEngine<'_, '_> {
     #[inline]
-    fn mk_const_poly(&mut self, c: i128) -> Gc<'s, HPoly> {
+    fn alloc_poly(&mut self, p: HPoly) -> PolyId {
+        let id = self.polys.len() as PolyId;
+        self.polys.push(p);
+        id
+    }
+
+    #[inline]
+    fn mk_const_poly(&mut self, c: i128) -> PolyId {
         match c {
             0 => self.zero_poly,
             1 => self.one_poly,
-            _ => self.scope.alloc(HPoly::Const(c)),
+            _ => self.alloc_poly(HPoly::Const(c)),
         }
     }
 
     #[inline]
-    fn mk_horner_poly(&mut self, p: Gc<'s, HPoly>, v: usize, q: Gc<'s, HPoly>) -> Gc<'s, HPoly> {
-        self.scope.alloc(HPoly::Horner {
-            p: Edge::from_gc(p),
-            v,
-            q: Edge::from_gc(q),
-        })
+    fn mk_horner_poly(&mut self, p: PolyId, v: usize, q: PolyId) -> PolyId {
+        self.alloc_poly(HPoly::Horner { p, v, q })
     }
 
     #[inline]
-    fn load_poly(&mut self, edge: &Edge<HPoly>) -> Gc<'s, HPoly> {
-        self.scope.load(edge).expect("live Horner edge")
+    fn load_poly(&self, edge: &PolyId) -> PolyId {
+        *edge
     }
 
-    fn poly_eq(&mut self, a: Gc<'s, HPoly>, b: Gc<'s, HPoly>) -> bool {
-        if Gc::ptr_eq(a, b) {
+    #[inline]
+    fn top_var(&self, p: PolyId) -> Option<usize> {
+        match self.polys[p as usize] {
+            HPoly::Const(_) => None,
+            HPoly::Horner { v, .. } => Some(v),
+        }
+    }
+
+    fn poly_eq(&self, a: PolyId, b: PolyId) -> bool {
+        if a == b {
             return true;
         }
-        match ((*a).clone(), (*b).clone()) {
+        match (self.polys[a as usize], self.polys[b as usize]) {
             (HPoly::Const(c1), HPoly::Const(c2)) => c1 == c2,
             (
                 HPoly::Horner {
@@ -281,8 +273,8 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
         }
     }
 
-    fn poly_expr(&mut self, p: Gc<'s, HPoly>) -> Result<ExprId, SolveError> {
-        match (*p).clone() {
+    fn poly_expr(&mut self, p: PolyId) -> Result<ExprId, SolveError> {
+        match self.polys[p as usize] {
             HPoly::Const(c) => self.const_expr(c),
             HPoly::Horner { p: coeff, v, q } => {
                 let cp = self.load_poly(&coeff);
@@ -307,7 +299,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
         Ok(idx)
     }
 
-    fn eval_dag(&mut self, e: ExprId) -> Result<NormTerm<'s>, SolveError> {
+    fn eval_dag(&mut self, e: ExprId) -> Result<NormTerm, SolveError> {
         if let Some(&res) = self.norm_dag.get(&e) {
             return Ok(res);
         }
@@ -513,13 +505,13 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
 
     fn horner_add(
         &mut self,
-        p1: Gc<'s, HPoly>,
+        p1: PolyId,
         e1: ExprId,
-        p2: Gc<'s, HPoly>,
+        p2: PolyId,
         e2: ExprId,
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    ) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let lhs = self.ctx.mk_add(self.tc, e1, e2)?;
-        match ((*p1).clone(), (*p2).clone()) {
+        match (self.polys[p1 as usize], self.polys[p2 as usize]) {
             (HPoly::Const(0), _) => {
                 let pf = self.lemma(&["zero_add", "Nat.zero_add", "Int.zero_add"], &[e2])?;
                 Ok((p2, e2, pf))
@@ -593,7 +585,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
                     q: b1_edge,
                 },
                 _,
-            ) if top_var(p2).is_none_or(|v2| v1 < v2) => {
+            ) if self.top_var(p2).is_none_or(|v2| v1 < v2) => {
                 let x1 = self.atoms[v1];
                 let a1 = self.load_poly(&a1_edge);
                 let b1 = self.load_poly(&b1_edge);
@@ -626,15 +618,15 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
 
     fn mk_horner_clean(
         &mut self,
-        (ap, ae): (Gc<'s, HPoly>, ExprId),
+        (ap, ae): (PolyId, ExprId),
         v: usize,
-        (bp, be): (Gc<'s, HPoly>, ExprId),
+        (bp, be): (PolyId, ExprId),
         (orig_lhs, pf_to_aex_be): (ExprId, ExprId),
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    ) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let x = self.atoms[v];
         let aex = self.ctx.mk_mul(self.tc, ae, x)?;
         let cur = self.ctx.mk_add(self.tc, aex, be)?;
-        if ap.is_zero() {
+        if matches!(self.polys[ap as usize], HPoly::Const(0)) {
             let zm = self.lemma(&["zero_mul", "Nat.zero_mul", "Int.zero_mul"], &[x])?;
             let zero_e = self.const_expr(0)?;
             let add_fn = self.ctx.add_fn.unwrap();
@@ -650,13 +642,9 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
         }
     }
 
-    fn horner_neg(
-        &mut self,
-        p: Gc<'s, HPoly>,
-        e: ExprId,
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    fn horner_neg(&mut self, p: PolyId, e: ExprId) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let lhs = self.ctx.mk_neg(self.tc, e)?;
-        match (*p).clone() {
+        match self.polys[p as usize] {
             HPoly::Const(0) => {
                 let z = self.const_expr(0)?;
                 let pf = self.prove_neg_zero(z)?;
@@ -715,13 +703,13 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
 
     fn horner_mul(
         &mut self,
-        p1: Gc<'s, HPoly>,
+        p1: PolyId,
         e1: ExprId,
-        p2: Gc<'s, HPoly>,
+        p2: PolyId,
         e2: ExprId,
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    ) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let lhs = self.ctx.mk_mul(self.tc, e1, e2)?;
-        match ((*p1).clone(), (*p2).clone()) {
+        match (self.polys[p1 as usize], self.polys[p2 as usize]) {
             (HPoly::Const(0), _) => {
                 let z = self.const_expr(0)?;
                 let pf = self.lemma(&["zero_mul", "Nat.zero_mul", "Int.zero_mul"], &[e2])?;
@@ -748,7 +736,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
                     q: b1_edge,
                 },
                 _,
-            ) if top_var(p2).is_none_or(|v2| v1 <= v2) => {
+            ) if self.top_var(p2).is_none_or(|v2| v1 <= v2) => {
                 let v = v1;
                 let x = self.atoms[v];
                 let a1 = self.load_poly(&a1_edge);
@@ -787,7 +775,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
                 let s3 = self.congr_bin(add_fn, (a1e2_x, ae_x, ax_pf), (b1_e2, be, bpf))?;
                 let p13 = self.trans(lhs, mid2, mid3, p12, s3)?;
 
-                if top_var(bp).is_some_and(|vb| vb <= v) {
+                if self.top_var(bp).is_some_and(|vb| vb <= v) {
                     let zero_e = self.const_expr(0)?;
                     let aex_0 = self.ctx.mk_add(self.tc, ae_x, zero_e)?;
                     let az = self.lemma(&["add_zero", "Nat.add_zero", "Int.add_zero"], &[ae_x])?;
@@ -831,7 +819,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
         e1: ExprId,
         c2: i128,
         e2: ExprId,
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    ) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let s = c1
             .checked_add(c2)
             .ok_or_else(|| SolveError::new("ring i128 add overflow"))?;
@@ -1059,7 +1047,7 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
         e1: ExprId,
         c2: i128,
         e2: ExprId,
-    ) -> Result<(Gc<'s, HPoly>, ExprId, ExprId), SolveError> {
+    ) -> Result<(PolyId, ExprId, ExprId), SolveError> {
         let prod = c1
             .checked_mul(c2)
             .ok_or_else(|| SolveError::new("ring i128 mul overflow"))?;
@@ -1420,13 +1408,6 @@ impl<'s> RingEngine<'_, '_, 's, '_> {
             }
         }
         None
-    }
-}
-
-fn top_var(p: Gc<'_, HPoly>) -> Option<usize> {
-    match &*p {
-        HPoly::Const(_) => None,
-        HPoly::Horner { v, .. } => Some(*v),
     }
 }
 

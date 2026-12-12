@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! Single-owner `VerifierSession` JSON command driver (`check`, `verify`, `lift`, `stubgen`)
-//! backed by `Environment` `EnvMark` rollback and `dct8::Heap` generational tracing GC.
+//! backed by `Environment` `EnvMark` rollback.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use dct8::Heap;
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 
 use crate::env::{EnvMark, Environment};
@@ -31,7 +30,6 @@ struct SessionKey {
 struct VerifierSession {
     key: SessionKey,
     env: Environment,
-    heap: Heap,
     base_mark: EnvMark,
     extracted: Vec<ExtractedDecl>,
     base_axiom_names: Vec<String>,
@@ -46,10 +44,6 @@ impl VerifierSession {
             let _ = masks.remove(&removed);
         });
         self.base_axiom_names.truncate(self.base_axioms_len);
-        self.heap.collect_minor();
-        if self.heap.stats().traced_live_bytes > 2 * 1024 * 1024 {
-            self.heap.collect_major();
-        }
     }
 }
 
@@ -191,7 +185,6 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
     let sess = VerifierSession {
         key,
         env,
-        heap: Heap::new(),
         base_mark,
         extracted,
         base_axiom_names,
@@ -275,7 +268,6 @@ fn run_inner(req_json: &str) -> Result<String, String> {
             .map_err(|e| format!("failed reading Python module `{spath}`: {e}"))?;
         let rep = compile_module_in_session(
             &mut s.env,
-            &mut s.heap,
             &mut s.const_axiom_masks,
             &mut run_axiom_names,
             &src,
@@ -289,7 +281,6 @@ fn run_inner(req_json: &str) -> Result<String, String> {
     for (idx, inline) in req.inline_sources.iter().enumerate() {
         let rep = compile_module_in_session(
             &mut s.env,
-            &mut s.heap,
             &mut s.const_axiom_masks,
             &mut run_axiom_names,
             inline,

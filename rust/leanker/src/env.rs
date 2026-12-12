@@ -1,58 +1,60 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Kernel `Environment`, hierarchical `NameArena`, declaration table, safety
-//! tracking, and structural verification of built-in primitive types.
+//! Kernel `Environment`, hierarchical `NameArena`, declaration table, and causal `WfCache`.
 
-use dct8::{BankId, BankMark, TypedBank};
 use stria::{FlatMap, FlatSet, InternTable, hash_bytes, hash_u64_pair};
 
-use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind};
-use crate::level::{LevelArena, LevelData, NameId};
+use crate::expr::BankSlice;
+use crate::expr::{
+    BinderInfo, ExprArena, ExprId, ExprKind, FVarId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
+    TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
+use crate::level::{LevelArena, LevelData, LevelId, NameId};
 
-/// Hierarchical Lean `Name` segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NameData {
+/// Hierarchical Lean `Name` segment view backed by [`NameArena`]'s contiguous string slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NameData<'a> {
     /// Root anonymous name (`0`).
     Anon,
     /// `prefix.str`.
-    Str(NameId, String),
+    Str(NameId, &'a str),
     /// `prefix.num`.
     Num(NameId, u64),
 }
 
+const NAME_KIND_ANON: u32 = u32::MAX;
+const NAME_KIND_NUM: u32 = u32::MAX - 1;
+
+#[derive(Clone, Copy)]
 struct NameEntry {
-    data: NameData,
     hash: u64,
+    payload: u64,
+    pre: NameId,
+    kind_len: u32,
 }
 
-/// Hash-consed hierarchical `Name` table (`0` is always `Anon`).
-#[derive(Default)]
+#[derive(Clone)]
+struct NameStore {
+    entries: Vec<NameEntry>,
+    text: String,
+}
+
+/// Hash-consed hierarchical `Name` table (`0` is always `Anon`) backed by a contiguous UTF-8 slab.
+#[derive(Clone)]
 pub struct NameArena {
-    entries: TypedBank<NameEntry>,
+    store: NameStore,
     intern: InternTable,
+}
+
+impl Default for NameArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl std::fmt::Debug for NameArena {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "NameArena(len={})", self.entries.len())
-    }
-}
-
-impl Clone for NameArena {
-    fn clone(&self) -> Self {
-        let mut out = Self::new();
-        for i in 1..self.entries.len() as u32 {
-            match self.get(i).clone() {
-                NameData::Anon => {}
-                NameData::Str(p, s) => {
-                    let _ = out.mk_str(p, &s);
-                }
-                NameData::Num(p, n) => {
-                    let _ = out.mk_num(p, n);
-                }
-            }
-        }
-        out
+        write!(f, "NameArena(len={})", self.store.entries.len())
     }
 }
 
@@ -62,164 +64,186 @@ impl NameArena {
 
     /// Creates a new [`NameArena`] with `0 = Anon`.
     pub fn new() -> Self {
-        let mut entries: TypedBank<NameEntry> =
-            TypedBank::with_limits(1024, TypedBank::<NameEntry>::DEFAULT_MAX_ITEMS);
-        let mut intern = InternTable::with_capacity(1024);
+        Self::with_capacity(512)
+    }
+
+    /// Creates a [`NameArena`] pre-sized for `cap` unique names.
+    pub fn with_capacity(cap: usize) -> Self {
+        let cap = cap.max(16);
+        let mut entries = Vec::with_capacity(cap);
+        let mut intern = InternTable::with_capacity(cap);
         let h = hash_u64_pair(0, 0);
-        let id = intern.intern_in(
-            &mut entries,
-            h,
-            |b, i| b.get(BankId::from_raw(i)).data == NameData::Anon,
-            |b| {
-                b.push(NameEntry {
-                    data: NameData::Anon,
-                    hash: h,
-                })
-                .expect("name cap")
-                .raw()
+        entries.push(NameEntry {
+            hash: h,
+            payload: 0,
+            pre: 0,
+            kind_len: NAME_KIND_ANON,
+        });
+        intern.insert_unique(h, 0, |i| entries[i as usize].hash);
+        Self {
+            store: NameStore {
+                entries,
+                text: String::with_capacity(cap.saturating_mul(10)),
             },
-            |b, i| b.get(BankId::from_raw(i)).hash,
-        );
-        debug_assert_eq!(id, Self::ANON);
-        Self { entries, intern }
+            intern,
+        }
     }
 
     /// Number of interned names (including `0 = Anon`).
-    #[inline]
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.store.entries.len()
     }
 
     /// Returns `true` when only `Anon` is present.
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.entries.len() <= 1
+        self.store.entries.len() <= 1
     }
 
     /// Captures the current watermark for a subsequent [`Self::rewind`].
-    #[inline]
-    pub fn mark(&self) -> BankMark {
-        self.entries.mark()
+    #[inline(always)]
+    pub fn mark(&self) -> usize {
+        self.store.entries.len()
     }
 
     /// Rewinds any names interned after `mark` in O(|delta|) without tombstones.
-    pub fn rewind(&mut self, mark: BankMark) {
-        debug_assert!(!mark.is_empty());
-        let cur = self.entries.len() as u32;
-        let target = (mark.len() as u32).max(1);
-        if target >= cur {
-            return;
+    pub fn rewind(&mut self, mark: usize) {
+        let target = mark.max(1);
+        let mut min_off = self.store.text.len();
+        for id in (target..self.store.entries.len()).rev() {
+            let e = self.store.entries[id];
+            let _ = self.intern.remove_id(e.hash, id as u32);
+            if e.kind_len < NAME_KIND_NUM {
+                min_off = min_off.min(e.payload as usize);
+            }
         }
-        for id in (target..cur).rev() {
-            let h = self.entries.get(BankId::from_raw(id)).hash;
-            let removed = self.intern.remove_id(h, id);
-            debug_assert!(removed);
-        }
-        self.entries.rewind(mark);
+        self.store.entries.truncate(target);
+        self.store.text.truncate(min_off);
     }
 
     /// Retrieves [`NameData`] for `id`.
     #[inline(always)]
-    pub fn get(&self, id: NameId) -> &NameData {
-        &self.entries.get(BankId::from_raw(id)).data
+    pub fn get(&self, id: NameId) -> NameData<'_> {
+        let e = self.store.entries[id as usize];
+        match e.kind_len {
+            NAME_KIND_ANON => NameData::Anon,
+            NAME_KIND_NUM => NameData::Num(e.pre, e.payload),
+            len => NameData::Str(
+                e.pre,
+                &self.store.text[e.payload as usize..e.payload as usize + len as usize],
+            ),
+        }
     }
 
     /// Interns `pre.s`.
+    #[inline]
     pub fn mk_str(&mut self, pre: NameId, s: &str) -> NameId {
-        let h = hash_u64_pair(hash_u64_pair(1, pre as u64), hash_bytes(s.as_bytes()));
+        let h = hash_u64_pair((pre as u64) ^ 1, hash_bytes(s.as_bytes()));
+        let slen = s.len() as u32;
         self.intern.intern_in(
-            &mut self.entries,
+            &mut self.store,
             h,
-            |b, i| matches!(&b.get(BankId::from_raw(i)).data, NameData::Str(p, x) if *p == pre && x == s),
-            |b| {
-                b.push(NameEntry {
-                    data: NameData::Str(pre, s.to_owned()),
-                    hash: h,
-                })
-                .expect("name cap")
-                .raw()
+            |st, i| {
+                let e = st.entries[i as usize];
+                e.pre == pre
+                    && e.kind_len == slen
+                    && &st.text[e.payload as usize..e.payload as usize + slen as usize] == s
             },
-            |b, i| b.get(BankId::from_raw(i)).hash,
+            |st| {
+                let off = st.text.len() as u64;
+                st.text.push_str(s);
+                let id = st.entries.len() as u32;
+                st.entries.push(NameEntry {
+                    hash: h,
+                    payload: off,
+                    pre,
+                    kind_len: slen,
+                });
+                id
+            },
+            |st, i| st.entries[i as usize].hash,
         )
     }
 
     /// Interns `pre.num`.
+    #[inline]
     pub fn mk_num(&mut self, pre: NameId, num: u64) -> NameId {
-        let h = hash_u64_pair(hash_u64_pair(2, pre as u64), num);
+        let h = hash_u64_pair((pre as u64) ^ 2, num);
         self.intern.intern_in(
-            &mut self.entries,
+            &mut self.store,
             h,
-            |b, i| matches!(b.get(BankId::from_raw(i)).data, NameData::Num(p, n) if p == pre && n == num),
-            |b| {
-                b.push(NameEntry {
-                    data: NameData::Num(pre, num),
-                    hash: h,
-                })
-                .expect("name cap")
-                .raw()
+            |st, i| {
+                let e = st.entries[i as usize];
+                e.kind_len == NAME_KIND_NUM && e.pre == pre && e.payload == num
             },
-            |b, i| b.get(BankId::from_raw(i)).hash,
+            |st| {
+                let id = st.entries.len() as u32;
+                st.entries.push(NameEntry {
+                    hash: h,
+                    payload: num,
+                    pre,
+                    kind_len: NAME_KIND_NUM,
+                });
+                id
+            },
+            |st, i| st.entries[i as usize].hash,
         )
     }
 
     /// Looks up `pre.s` without mutating the arena.
-    #[inline]
     pub fn lookup_str(&self, pre: NameId, s: &str) -> Option<NameId> {
-        let h = hash_u64_pair(hash_u64_pair(1, pre as u64), hash_bytes(s.as_bytes()));
+        let h = hash_u64_pair((pre as u64) ^ 1, hash_bytes(s.as_bytes()));
+        let slen = s.len() as u32;
         self.intern.find_id(h, |i| {
-            matches!(&self.entries.get(BankId::from_raw(i)).data, NameData::Str(p, x) if *p == pre && x == s)
+            let e = self.store.entries[i as usize];
+            e.pre == pre
+                && e.kind_len == slen
+                && &self.store.text[e.payload as usize..e.payload as usize + slen as usize] == s
         })
     }
 
     /// Looks up `pre.num` without mutating the arena.
-    #[inline]
     pub fn lookup_num(&self, pre: NameId, num: u64) -> Option<NameId> {
-        let h = hash_u64_pair(hash_u64_pair(2, pre as u64), num);
+        let h = hash_u64_pair((pre as u64) ^ 2, num);
         self.intern.find_id(h, |i| {
-            matches!(self.entries.get(BankId::from_raw(i)).data, NameData::Num(p, n) if p == pre && n == num)
+            let e = self.store.entries[i as usize];
+            e.kind_len == NAME_KIND_NUM && e.pre == pre && e.payload == num
         })
     }
 
-    /// Looks up a dotted path (supporting both string and numeric segments) without mutating `self`.
+    /// Looks up a dotted path without mutating `self`.
     pub fn lookup_dotted(&self, dotted: &str) -> Option<NameId> {
-        if dotted.is_empty() {
-            return Some(Self::ANON);
-        }
         let mut cur = Self::ANON;
-        for part in dotted.split('.') {
-            if part.is_empty() {
-                continue;
-            }
-            cur = if let Ok(num) = part.parse::<u64>()
-                && let Some(id) = self.lookup_num(cur, num)
+        for part in dotted.split('.').filter(|p| !p.is_empty()) {
+            cur = match part
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| self.lookup_num(cur, n))
             {
-                id
-            } else {
-                self.lookup_str(cur, part)?
+                Some(id) => id,
+                None => self.lookup_str(cur, part)?,
             };
         }
         Some(cur)
     }
 
-    /// Interns a dotted ASCII path such as `"Nat.add"` or `"Quot.lift"`.
+    /// Interns a dotted ASCII path such as `"Nat.add"`.
     pub fn parse_dotted(&mut self, dotted: &str) -> NameId {
-        let mut cur = Self::ANON;
-        for part in dotted.split('.') {
-            if !part.is_empty() {
-                cur = self.mk_str(cur, part);
-            }
-        }
-        cur
+        dotted
+            .split('.')
+            .filter(|p| !p.is_empty())
+            .fold(Self::ANON, |c, p| self.mk_str(c, p))
     }
 
     /// Formats `id` into human-readable dotted notation.
     pub fn display(&self, id: NameId) -> String {
         match self.get(id) {
             NameData::Anon => "[anonymous]".to_owned(),
-            NameData::Str(0, s) => s.clone(),
+            NameData::Str(0, s) => s.to_owned(),
             NameData::Num(0, n) => n.to_string(),
-            NameData::Str(p, s) => format!("{}.{s}", self.display(*p)),
-            NameData::Num(p, n) => format!("{}.{n}", self.display(*p)),
+            NameData::Str(p, s) => format!("{}.{s}", self.display(p)),
+            NameData::Num(p, n) => format!("{}.{n}", self.display(p)),
         }
     }
 }
@@ -231,11 +255,11 @@ pub enum Safety {
     Safe,
     /// Potentially non-terminating (`partial`), opaque to conversion.
     Partial,
-    /// Unrestricted (`unsafe`), forbidden inside `Safe` and `Partial` declarations.
+    /// Unrestricted (`unsafe`), forbidden inside `Safe` and `Partial`.
     Unsafe,
 }
 
-/// Reducibility hint controlling lazy $\delta$-unfolding order.
+/// Reducibility hint controlling lazy delta-unfolding order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reducibility {
     /// Transparent abbreviation (`abbrev`).
@@ -246,6 +270,22 @@ pub enum Reducibility {
     Opaque,
 }
 
+impl Reducibility {
+    #[inline]
+    pub(crate) fn cmp_prio(self, other: Self) -> core::cmp::Ordering {
+        use core::cmp::Ordering;
+        match (self, other) {
+            (Self::Abbrev, Self::Abbrev) => Ordering::Equal,
+            (Self::Abbrev, _) => Ordering::Less,
+            (_, Self::Abbrev) => Ordering::Greater,
+            (Self::Regular(a), Self::Regular(b)) => b.cmp(&a),
+            (Self::Regular(_), _) => Ordering::Less,
+            (_, Self::Regular(_)) => Ordering::Greater,
+            _ => Ordering::Equal,
+        }
+    }
+}
+
 /// Recursor computation rule for one constructor.
 #[derive(Clone, Debug)]
 pub struct RecRule {
@@ -253,14 +293,14 @@ pub struct RecRule {
     pub ctor: NameId,
     /// Number of non-parameter constructor fields.
     pub nfields: u32,
-    /// Right-hand side expression applied to `(params, motives, minors, fields)`.
+    /// Right-hand side expression.
     pub rhs: ExprId,
 }
 
 /// Quotient constant role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotKind {
-    /// `Quot : {α : Sort u} -> (α -> α -> Prop) -> Sort u`.
+    /// `Quot`.
     Type,
     /// `Quot.mk`.
     Mk,
@@ -277,12 +317,12 @@ pub enum DeclKind {
     Axiom,
     /// Definition (`value` present when `Safe` and non-opaque).
     Def {
-        /// Optional reducible body (`None` for opaque/partial definitions).
+        /// Optional reducible body.
         value: Option<ExprId>,
         /// Unfolding priority hint.
         reducibility: Reducibility,
     },
-    /// Proved theorem (proof irrelevance: body is NEVER stored for unfolding!).
+    /// Proved theorem.
     Theorem,
     /// Opaque constant.
     Opaque,
@@ -307,7 +347,7 @@ pub enum DeclKind {
     Constructor {
         /// Owning inductive type name.
         induct: NameId,
-        /// Constructor ordinal `0..ctors.len()`.
+        /// Constructor ordinal.
         cidx: u32,
         /// Number of inductive parameters.
         num_params: u32,
@@ -328,7 +368,7 @@ pub enum DeclKind {
         num_minors: u32,
         /// Per-constructor reduction rules.
         rules: Vec<RecRule>,
-        /// K-like reduction enabled (singleton syntactic Prop eliminator).
+        /// K-like reduction enabled.
         k: bool,
     },
 }
@@ -344,131 +384,39 @@ pub struct ConstantInfo {
     pub ty: ExprId,
     /// Safety tier.
     pub safety: Safety,
-    /// Monotonic admission order stamp (`0..`), enforcing strict causal order in parallel checks.
+    /// Monotonic admission order stamp (`0..`).
     pub order_id: u32,
     /// Kind-specific metadata.
     pub kind: DeclKind,
 }
 
-/// Pre-interned well-known names used for structurally-verified kernel primitives.
-#[derive(Clone, Debug)]
-pub struct WellKnownNames {
-    /// `Nat`
-    pub nat: NameId,
-    /// `Nat.zero`
-    pub nat_zero: NameId,
-    /// `Nat.succ`
-    pub nat_succ: NameId,
-    /// `Nat.add`
-    pub nat_add: NameId,
-    /// `Nat.sub`
-    pub nat_sub: NameId,
-    /// `Nat.mul`
-    pub nat_mul: NameId,
-    /// `Nat.pow`
-    pub nat_pow: NameId,
-    /// `Nat.div`
-    pub nat_div: NameId,
-    /// `Nat.mod`
-    pub nat_mod: NameId,
-    /// `Nat.gcd`
-    pub nat_gcd: NameId,
-    /// `Nat.beq`
-    pub nat_beq: NameId,
-    /// `Nat.ble`
-    pub nat_ble: NameId,
-    /// `Nat.land`
-    pub nat_land: NameId,
-    /// `Nat.lor`
-    pub nat_lor: NameId,
-    /// `Nat.xor`
-    pub nat_xor: NameId,
-    /// `Nat.shiftLeft`
-    pub nat_shl: NameId,
-    /// `Nat.shiftRight`
-    pub nat_shr: NameId,
-    /// `Bool`
-    pub bool_ty: NameId,
-    /// `Bool.false`
-    pub bool_false: NameId,
-    /// `Bool.true`
-    pub bool_true: NameId,
-    /// `String`
-    pub string_ty: NameId,
-    /// `String.mk`
-    pub string_mk: NameId,
-    /// `String.ofList`
-    pub string_of_list: NameId,
-    /// `Char`
-    pub char_ty: NameId,
-    /// `Char.ofNat`
-    pub char_of_nat: NameId,
-    /// `List`
-    pub list_ty: NameId,
-    /// `List.nil`
-    pub list_nil: NameId,
-    /// `List.cons`
-    pub list_cons: NameId,
-    /// `Quot`
-    pub quot: NameId,
-    /// `Quot.mk`
-    pub quot_mk: NameId,
-    /// `Quot.lift`
-    pub quot_lift: NameId,
-    /// `Quot.ind`
-    pub quot_ind: NameId,
-    /// `outParam`
-    pub out_param: NameId,
-    /// `semiOutParam`
-    pub semi_out_param: NameId,
-    /// `optParam`
-    pub opt_param: NameId,
-    /// `autoParam`
-    pub auto_param: NameId,
+macro_rules! def_wk {
+    ($($field:ident => $lit:literal),* $(,)?) => {
+        /// Pre-interned well-known names for structurally-verified kernel primitives.
+        #[derive(Clone, Copy, Debug)]
+        pub struct WellKnownNames { $(#[doc = $lit] pub $field: NameId,)* }
+        impl WellKnownNames {
+            /// Interns all well-known names in `names`.
+            pub fn new(names: &mut NameArena) -> Self {
+                Self { $($field: names.parse_dotted($lit),)* }
+            }
+        }
+    };
 }
 
-impl WellKnownNames {
-    /// Interns all well-known names in `names`.
-    pub fn new(names: &mut NameArena) -> Self {
-        Self {
-            nat: names.parse_dotted("Nat"),
-            nat_zero: names.parse_dotted("Nat.zero"),
-            nat_succ: names.parse_dotted("Nat.succ"),
-            nat_add: names.parse_dotted("Nat.add"),
-            nat_sub: names.parse_dotted("Nat.sub"),
-            nat_mul: names.parse_dotted("Nat.mul"),
-            nat_pow: names.parse_dotted("Nat.pow"),
-            nat_div: names.parse_dotted("Nat.div"),
-            nat_mod: names.parse_dotted("Nat.mod"),
-            nat_gcd: names.parse_dotted("Nat.gcd"),
-            nat_beq: names.parse_dotted("Nat.beq"),
-            nat_ble: names.parse_dotted("Nat.ble"),
-            nat_land: names.parse_dotted("Nat.land"),
-            nat_lor: names.parse_dotted("Nat.lor"),
-            nat_xor: names.parse_dotted("Nat.xor"),
-            nat_shl: names.parse_dotted("Nat.shiftLeft"),
-            nat_shr: names.parse_dotted("Nat.shiftRight"),
-            bool_ty: names.parse_dotted("Bool"),
-            bool_false: names.parse_dotted("Bool.false"),
-            bool_true: names.parse_dotted("Bool.true"),
-            string_ty: names.parse_dotted("String"),
-            string_mk: names.parse_dotted("String.mk"),
-            string_of_list: names.parse_dotted("String.ofList"),
-            char_ty: names.parse_dotted("Char"),
-            char_of_nat: names.parse_dotted("Char.ofNat"),
-            list_ty: names.parse_dotted("List"),
-            list_nil: names.parse_dotted("List.nil"),
-            list_cons: names.parse_dotted("List.cons"),
-            quot: names.parse_dotted("Quot"),
-            quot_mk: names.parse_dotted("Quot.mk"),
-            quot_lift: names.parse_dotted("Quot.lift"),
-            quot_ind: names.parse_dotted("Quot.ind"),
-            out_param: names.parse_dotted("outParam"),
-            semi_out_param: names.parse_dotted("semiOutParam"),
-            opt_param: names.parse_dotted("optParam"),
-            auto_param: names.parse_dotted("autoParam"),
-        }
-    }
+def_wk! {
+    nat => "Nat", nat_zero => "Nat.zero", nat_succ => "Nat.succ", nat_add => "Nat.add",
+    nat_sub => "Nat.sub", nat_mul => "Nat.mul", nat_pow => "Nat.pow", nat_div => "Nat.div",
+    nat_mod => "Nat.mod", nat_gcd => "Nat.gcd", nat_beq => "Nat.beq", nat_ble => "Nat.ble",
+    nat_land => "Nat.land", nat_lor => "Nat.lor", nat_xor => "Nat.xor",
+    nat_shl => "Nat.shiftLeft", nat_shr => "Nat.shiftRight",
+    bool_ty => "Bool", bool_false => "Bool.false", bool_true => "Bool.true",
+    string_ty => "String", string_mk => "String.mk", string_of_list => "String.ofList",
+    char_ty => "Char", char_of_nat => "Char.ofNat",
+    list_ty => "List", list_nil => "List.nil", list_cons => "List.cons",
+    quot => "Quot", quot_mk => "Quot.mk", quot_lift => "Quot.lift", quot_ind => "Quot.ind",
+    out_param => "outParam", semi_out_param => "semiOutParam",
+    opt_param => "optParam", auto_param => "autoParam",
 }
 
 /// Kernel verification error with precise diagnostic reason.
@@ -504,25 +452,25 @@ impl std::error::Error for KernelError {}
 /// Surface binder name and implicitness metadata for one telescope slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParamMeta {
-    /// Original binder name (`NameArena::ANON` if anonymous).
+    /// Original binder name.
     pub name: NameId,
-    /// Original Lean binder info (`Default`, `Implicit`, `StrictImplicit`, `InstImplicit`).
+    /// Original Lean binder info.
     pub bi: BinderInfo,
 }
 
-/// Surface signature metadata attached to a [`ConstantInfo`] (outside 16B `ExprEntry`).
+/// Surface signature metadata attached to a [`ConstantInfo`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeclSigMeta {
-    /// Outer `Pi` telescope parameter names and `BinderInfo`s (`outer -> inner`).
+    /// Outer `Pi` telescope parameter names and `BinderInfo`s.
     pub params: Vec<ParamMeta>,
-    /// Outer `Lam` + leading `Let` binder names/infos on the body (`outer -> inner`).
+    /// Outer `Lam` + leading `Let` binder names/infos on the body.
     pub val_binders: Vec<ParamMeta>,
 }
 
 /// Single-owner watermark capturing [`Environment`] state for O(|delta|) session rollback.
 #[derive(Clone, Debug)]
 pub struct EnvMark {
-    names_mark: BankMark,
+    names_mark: usize,
     const_log_len: usize,
     base_expr_nodes: u32,
     base_level_len: u32,
@@ -532,10 +480,9 @@ pub struct EnvMark {
 }
 
 #[derive(Default)]
-struct CachedTcHolder(Option<Box<crate::tc::SavedTcState>>);
+struct CachedTcHolder(Option<Box<SavedTcState>>);
 
 impl Clone for CachedTcHolder {
-    #[inline]
     fn clone(&self) -> Self {
         Self(None)
     }
@@ -556,23 +503,23 @@ pub struct Environment {
     pub names: NameArena,
     /// Interned universe levels.
     pub levels: LevelArena,
-    /// Interned expressions (environment types + reducible bodies; theorem proofs excluded!).
+    /// Interned expressions.
     pub exprs: ExprArena,
     /// Well-known primitive identifiers.
     pub wk: WellKnownNames,
-    constants: FlatMap<NameId, ConstantInfo>,
-    const_log: Vec<NameId>,
+    const_vec: Vec<ConstantInfo>,
+    const_idx: Vec<u32>,
     sigs: FlatMap<NameId, DeclSigMeta>,
     axioms_used: FlatSet<NameId>,
     /// True only after `Nat` has been verified with standard `zero` / `succ` shape.
     pub nat_verified: bool,
+    nat_verified_at: u32,
     /// True only after `Bool` has been verified with standard `false` / `true` shape.
     pub bool_verified: bool,
     /// True once `Quot` type has been initialized.
     pub quot_initialized: bool,
     sealed_watermark: Option<(usize, usize)>,
     tc_saved: CachedTcHolder,
-    tc_persist_ceiling: u32,
 }
 
 impl Default for Environment {
@@ -581,15 +528,24 @@ impl Default for Environment {
     }
 }
 
-/// Reusable O(|E|) causal-order & polymorphic well-formedness summary cache.
+#[derive(Clone, Copy, Debug)]
+struct WfNode {
+    params: u32,
+    order: u32,
+    dep_sum: u32,
+}
+#[inline(always)]
+fn fold_pm(m: u64) -> u32 {
+    (m as u32) | (u32::from((m >> 31) != 0) << 31)
+}
+
+/// Reusable O(|E|) causal-order & 64-bit universe-parameter well-formedness summary cache.
 #[derive(Clone, Debug, Default)]
 pub struct WfCache {
-    safe_max_order: Vec<u32>,
-    poly_ok_mask: Vec<u8>,
-    lp_dict: Vec<Vec<NameId>>,
+    nodes: Vec<WfNode>,
     visited: Vec<u64>,
     touched: Vec<usize>,
-    post_order: Vec<ExprId>,
+    stack: Vec<(ExprId, bool)>,
 }
 
 impl WfCache {
@@ -598,24 +554,89 @@ impl WfCache {
         Self::default()
     }
 
-    /// Pre-allocates exact capacity for `cap` expression nodes to avoid realloc fragmentation.
+    /// Pre-allocates exact capacity for `cap` expression nodes.
     pub fn reserve_exact_nodes(&mut self, cap: usize) {
-        if cap > self.safe_max_order.capacity() {
-            self.safe_max_order
-                .reserve_exact(cap - self.safe_max_order.len());
-            self.poly_ok_mask
-                .reserve_exact(cap - self.poly_ok_mask.len());
-            let words = cap.div_ceil(64);
-            if words > self.visited.capacity() {
-                self.visited.reserve_exact(words - self.visited.len());
-            }
+        if cap > self.nodes.capacity() {
+            self.nodes.reserve_exact(cap - self.nodes.len());
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn get_raw(&self, a: ExprId) -> (u32, u32, u32) {
+        let n = self.nodes[a as usize];
+        (n.order, n.params, n.dep_sum)
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_one(&self, a: ExprId) -> (u32, u32) {
+        let n = self.nodes[a as usize];
+        (n.order, n.params)
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_pair(&self, a: ExprId, b: ExprId) -> (u32, u32) {
+        let (na, nb) = (self.nodes[a as usize], self.nodes[b as usize]);
+        (na.order.max(nb.order), na.params | nb.params)
+    }
+
+    #[inline(always)]
+    pub(crate) fn node_triple(&self, a: ExprId, b: ExprId, c: ExprId) -> (u32, u32) {
+        let (na, nb, nc) = (
+            self.nodes[a as usize],
+            self.nodes[b as usize],
+            self.nodes[c as usize],
+        );
+        (
+            na.order.max(nb.order).max(nc.order),
+            na.params | nb.params | nc.params,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn dep_sum(&self, a: ExprId) -> u32 {
+        self.nodes.get(a as usize).map_or(0, |n| n.dep_sum)
+    }
+
+    #[inline(always)]
+    pub(crate) fn put_dep(&mut self, e: ExprId, (order, params): (u32, u32), dep_sum: u32) {
+        let idx = e as usize;
+        let nd = WfNode {
+            params,
+            order,
+            dep_sum,
+        };
+        if idx == self.nodes.len() {
+            self.nodes.push(nd);
+        } else {
+            if idx >= self.nodes.len() {
+                self.nodes.resize(
+                    idx + 1,
+                    WfNode {
+                        params: 0,
+                        order: u32::MAX,
+                        dep_sum: 0,
+                    },
+                );
+            }
+            self.nodes[idx] = nd;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn put(&mut self, e: ExprId, wf: (u32, u32)) {
+        self.put_dep(e, wf, 0);
+    }
+
     fn ensure_cap(&mut self, expr_len: usize) {
-        if self.safe_max_order.len() < expr_len {
-            self.safe_max_order.resize(expr_len, u32::MAX);
-            self.poly_ok_mask.resize(expr_len, 0);
+        if self.nodes.len() < expr_len {
+            self.nodes.resize(
+                expr_len,
+                WfNode {
+                    params: 0,
+                    order: u32::MAX,
+                    dep_sum: 0,
+                },
+            );
         }
         let words = expr_len.div_ceil(64);
         if self.visited.len() < words {
@@ -623,99 +644,113 @@ impl WfCache {
         }
     }
 
-    fn intern_lparams(&mut self, lparams: &[NameId]) -> u8 {
-        if lparams.is_empty() {
-            return 0;
-        }
-        if let Some(pos) = self.lp_dict.iter().position(|x| x.as_slice() == lparams) {
-            return 1u8 << pos;
-        }
-        if self.lp_dict.len() < 8 {
-            let bit = 1u8 << self.lp_dict.len();
-            self.lp_dict.push(lparams.to_vec());
-            bit
-        } else {
-            0
-        }
-    }
-
     fn clear_visited(&mut self) {
         for idx in self.touched.drain(..) {
             self.visited[idx] = 0;
         }
-        self.post_order.clear();
+        self.stack.clear();
     }
 }
 
 impl Environment {
     /// Creates an empty [`Environment`].
-    #[inline]
     pub fn new() -> Self {
-        Self::with_expr_capacity(4096)
+        Self::with_expr_capacity(1024)
     }
 
     /// Creates an empty [`Environment`] pre-sized for `expr_cap` expression nodes.
     pub fn with_expr_capacity(expr_cap: usize) -> Self {
-        let mut names = NameArena::new();
+        let mut names = NameArena::with_capacity((expr_cap / 16).max(512));
         let wk = WellKnownNames::new(&mut names);
+        let ccap = (expr_cap / 64).max(256);
         Self {
             names,
             levels: LevelArena::new(),
             exprs: ExprArena::with_node_capacity(expr_cap),
             wk,
-            constants: FlatMap::with_capacity(1024),
-            const_log: Vec::with_capacity(1024),
-            sigs: FlatMap::with_capacity(256),
+            const_vec: Vec::with_capacity(ccap),
+            const_idx: vec![u32::MAX; (ccap * 4).max(1024)],
+            sigs: FlatMap::new(),
             axioms_used: FlatSet::new(),
             nat_verified: false,
+            nat_verified_at: u32::MAX,
             bool_verified: false,
             quot_initialized: false,
             sealed_watermark: None,
             tc_saved: CachedTcHolder(None),
-            tc_persist_ceiling: u32::MAX,
         }
     }
 
-    /// Sets the maximum `order_id + 1` allowed to enter persistent closed-term caches.
-    #[inline]
-    pub(crate) fn set_tc_persist_ceiling(&mut self, ceiling: u32) -> u32 {
-        std::mem::replace(&mut self.tc_persist_ceiling, ceiling)
-    }
-
-    /// Drops cached single-threaded typechecker state.
-    #[inline]
     pub(crate) fn invalidate_tc_cache(&mut self) {
         self.tc_saved.0 = None;
     }
 
-    /// Removes a temporary constant pre-inserted during inductive block checking.
-    #[inline]
     pub(crate) fn remove_constant(&mut self, name: NameId) {
-        if let Some(removed) = self.constants.remove(&name) {
-            if removed.order_id < self.tc_persist_ceiling {
-                self.tc_saved.0 = None;
+        if let Some(&pos) = self.const_idx.get(name as usize)
+            && pos != u32::MAX
+        {
+            self.const_idx[name as usize] = u32::MAX;
+            let _ = self.const_vec.remove(pos as usize);
+            for i in (pos as usize)..self.const_vec.len() {
+                let nm = self.const_vec[i].name;
+                self.const_idx[nm as usize] = i as u32;
             }
-            if let Some(pos) = self.const_log.iter().rposition(|&n| n == name) {
-                self.const_log.remove(pos);
-            }
+            self.tc_saved.0 = None;
         }
         let _ = self.sigs.remove(&name);
         let _ = self.axioms_used.remove(&name);
     }
 
-    /// Seals expression and level arenas into immutable `Arc` bases for O(1) worker forks.
+    /// Seals shared arenas for zero-copy parallel worker sessions.
     pub fn seal_shared(&mut self) {
         self.tc_saved.0 = None;
         self.levels.seal_shared();
         self.exprs.seal_shared();
     }
 
-    /// Captures a single-owner [`EnvMark`] watermark so subsequent declarations and arena
-    /// allocations can be rolled back in O(|delta|) via [`Self::rollback`].
+    pub(crate) fn pin_order_ceiling(&self) -> u32 {
+        let mut pin = if self.nat_verified_at != u32::MAX {
+            self.nat_verified_at
+        } else {
+            0
+        };
+        let w = &self.wk;
+        for nm in [
+            w.nat,
+            w.nat_zero,
+            w.nat_succ,
+            w.bool_ty,
+            w.bool_false,
+            w.bool_true,
+            w.quot,
+            w.quot_mk,
+            w.quot_lift,
+            w.quot_ind,
+        ] {
+            if let Some(i) = self.get(nm) {
+                pin = pin.max(i.order_id + 1);
+            }
+        }
+        pin
+    }
+
+    pub(crate) fn permute_constants(&mut self, old_to_new: &[u32]) {
+        let mut slots: Vec<Option<ConstantInfo>> = Vec::with_capacity(self.const_vec.len());
+        slots.resize_with(self.const_vec.len(), || None);
+        for mut info in self.const_vec.drain(..) {
+            let ni = old_to_new[info.order_id as usize];
+            self.const_idx[info.name as usize] = ni;
+            info.order_id = ni;
+            slots[ni as usize] = Some(info);
+        }
+        self.const_vec.extend(slots.into_iter().map(|s| s.unwrap()));
+    }
+
+    /// Captures a single-owner [`EnvMark`] watermark for O(|delta|) rollback.
     pub fn checkpoint(&mut self) -> EnvMark {
         if let Some((sc, sn)) = self.sealed_watermark {
             assert!(
-                self.const_log.len() == sc
+                self.const_vec.len() == sc
                     && self.names.len() == sn
                     && self.exprs.overlay_is_empty()
                     && self.levels.overlay_is_empty(),
@@ -723,10 +758,10 @@ impl Environment {
             );
         }
         self.seal_shared();
-        self.sealed_watermark = Some((self.const_log.len(), self.names.len()));
+        self.sealed_watermark = Some((self.const_vec.len(), self.names.len()));
         EnvMark {
             names_mark: self.names.mark(),
-            const_log_len: self.const_log.len(),
+            const_log_len: self.const_vec.len(),
             base_expr_nodes: self.exprs.base_len(),
             base_level_len: self.levels.base_len(),
             nat_verified: self.nat_verified,
@@ -735,43 +770,40 @@ impl Environment {
         }
     }
 
-    /// Rolls the environment back to `mark`, removing delta constants/signatures/names
-    /// without tombstones and resetting `levels` + `exprs` overlays in O(1).
+    /// Rolls the environment back to `mark`.
     pub fn rollback(&mut self, mark: &EnvMark) {
         self.rollback_with(mark, |_| {});
     }
 
     /// Rolls the environment back to `mark`, invoking `on_remove` for each delta `NameId`.
     pub fn rollback_with(&mut self, mark: &EnvMark, mut on_remove: impl FnMut(NameId)) {
-        assert_eq!(
-            self.exprs.base_len(),
-            mark.base_expr_nodes,
-            "cannot rollback past a nested seal_shared/checkpoint"
-        );
-        assert_eq!(
-            self.levels.base_len(),
-            mark.base_level_len,
-            "cannot rollback past a nested level seal_shared/checkpoint"
-        );
-        if mark.const_log_len < self.const_log.len() {
-            for name in self.const_log.drain(mark.const_log_len..).rev() {
-                let _ = self.constants.remove(&name);
+        assert_eq!(self.exprs.base_len(), mark.base_expr_nodes);
+        assert_eq!(self.levels.base_len(), mark.base_level_len);
+        if mark.const_log_len < self.const_vec.len() {
+            for info in self.const_vec.drain(mark.const_log_len..).rev() {
+                let name = info.name;
+                if let Some(slot) = self.const_idx.get_mut(name as usize) {
+                    *slot = u32::MAX;
+                }
                 let _ = self.sigs.remove(&name);
                 let _ = self.axioms_used.remove(&name);
                 on_remove(name);
             }
         }
         self.names.rewind(mark.names_mark);
+        self.const_idx.truncate(self.names.len());
         self.levels.reset_overlay();
         self.exprs.reset_worker_overlay();
         self.nat_verified = mark.nat_verified;
+        if !self.nat_verified {
+            self.nat_verified_at = u32::MAX;
+        }
         self.bool_verified = mark.bool_verified;
         self.quot_initialized = mark.quot_initialized;
         self.tc_saved.0 = None;
     }
 
     /// Attaches surface binder signature metadata for constant `name`.
-    #[inline]
     pub fn set_sig_meta(&mut self, name: NameId, meta: DeclSigMeta) {
         if !meta.params.is_empty() || !meta.val_binders.is_empty() {
             self.sigs.insert(name, meta);
@@ -779,14 +811,11 @@ impl Environment {
     }
 
     /// Looks up surface binder signature metadata for constant `name`.
-    #[inline]
     pub fn get_sig_meta(&self, name: NameId) -> Option<&DeclSigMeta> {
         self.sigs.get(&name)
     }
 
-    /// Runs a single-threaded typechecker pass inside a transient expression overlay
-    /// when sealed, or reuses the primary arena directly during unsealed ingestion.
-    #[inline]
+    /// Runs a single-threaded typechecker pass inside a transient expression overlay when sealed.
     pub fn with_transient_tc<R>(
         &mut self,
         f: impl FnOnce(&mut crate::tc::TypeChecker<'_>) -> R,
@@ -794,16 +823,15 @@ impl Environment {
         if !self.exprs.has_base() {
             return self.with_tc(f);
         }
-        let unseal = self.exprs.begin_transient_scope();
+        let scope = self.exprs.begin_transient_scope();
         let res = self.with_tc(f);
-        if self.exprs.end_transient_scope(unseal) {
+        if self.exprs.end_transient_scope(scope) {
             self.tc_saved.0 = None;
         }
         res
     }
-    /// Runs a single-threaded typechecker pass mutating `self.exprs` and `self.levels` in place,
-    /// reusing persistent closed-term caches across sequential calls.
-    #[inline]
+
+    /// Runs a single-threaded typechecker pass reusing persistent closed-term caches.
     pub fn with_tc<R>(&mut self, f: impl FnOnce(&mut crate::tc::TypeChecker<'_>) -> R) -> R {
         let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
         let levels = std::mem::replace(&mut self.levels, LevelArena::empty_placeholder());
@@ -811,19 +839,19 @@ impl Environment {
             .tc_saved
             .0
             .take()
-            .unwrap_or_else(|| Box::new(crate::tc::SavedTcState::new()));
-        let persist_ceil = self.tc_persist_ceiling.min(self.constants.len() as u32);
-        let mut tc = crate::tc::TypeChecker::from_saved(self, exprs, levels, saved, persist_ceil);
+            .map(|b| *b)
+            .unwrap_or_else(SavedTcState::new);
+        let ceil = self.const_vec.len() as u32;
+        let mut tc = crate::tc::TypeChecker::from_saved(self, exprs, levels, saved, ceil);
         let res = f(&mut tc);
         let (exprs, levels, saved) = tc.into_parts();
         self.exprs = exprs;
         self.levels = levels;
-        self.tc_saved.0 = Some(saved);
+        self.tc_saved.0 = Some(Box::new(saved));
         res
     }
 
-    /// Runs a persistent local-context [`crate::tc::ScopedTcSession`] mutating `self.exprs` and `self.levels` in place.
-    #[inline]
+    /// Runs a persistent local-context [`crate::tc::ScopedTcSession`].
     pub fn with_scoped_tc<R>(
         &mut self,
         f: impl FnOnce(&mut crate::tc::ScopedTcSession<'_>) -> R,
@@ -834,34 +862,35 @@ impl Environment {
             .tc_saved
             .0
             .take()
-            .unwrap_or_else(|| Box::new(crate::tc::SavedTcState::new()));
-        let persist_ceil = self.tc_persist_ceiling.min(self.constants.len() as u32);
-        let mut sess =
-            crate::tc::ScopedTcSession::from_saved(self, exprs, levels, saved, persist_ceil);
+            .map(|b| *b)
+            .unwrap_or_else(SavedTcState::new);
+        let ceil = self.const_vec.len() as u32;
+        let mut sess = crate::tc::ScopedTcSession::from_saved(self, exprs, levels, saved, ceil);
         let res = f(&mut sess);
         let (exprs, levels, saved) = sess.into_parts();
         self.exprs = exprs;
         self.levels = levels;
-        self.tc_saved.0 = Some(saved);
+        self.tc_saved.0 = Some(Box::new(saved));
         res
     }
 
     /// Number of admitted constants in the environment.
-    #[inline]
+    #[inline(always)]
     pub fn len(&self) -> usize {
-        self.constants.len()
+        self.const_vec.len()
     }
 
     /// Returns `true` when no constants have been admitted.
-    #[inline]
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
-        self.constants.is_empty()
+        self.const_vec.is_empty()
     }
 
     /// Looks up a constant by [`NameId`].
     #[inline(always)]
     pub fn get(&self, name: NameId) -> Option<&ConstantInfo> {
-        self.constants.get(&name)
+        let idx = *self.const_idx.get(name as usize)?;
+        (idx != u32::MAX).then(|| &self.const_vec[idx as usize])
     }
 
     /// Looks up a constant visible strictly before `order_ceiling`.
@@ -873,7 +902,9 @@ impl Environment {
     /// Returns `true` if `name` is already declared.
     #[inline(always)]
     pub fn contains(&self, name: NameId) -> bool {
-        self.constants.contains_key(&name)
+        self.const_idx
+            .get(name as usize)
+            .is_some_and(|&i| i != u32::MAX)
     }
 
     /// Sorted list of axiom names present in the environment.
@@ -887,8 +918,7 @@ impl Environment {
         out
     }
 
-    /// Inserts a newly verified [`ConstantInfo`], rejecting duplicate declarations
-    /// and stamping `order_id` monotonically.
+    /// Inserts a newly verified [`ConstantInfo`], rejecting duplicate declarations.
     pub fn insert(&mut self, mut info: ConstantInfo) -> Result<(), KernelError> {
         if self.contains(info.name) {
             return Err(KernelError::new(
@@ -896,32 +926,41 @@ impl Environment {
                 "duplicate declaration name",
             ));
         }
-        info.order_id = self.constants.len() as u32;
+        let idx = self.const_vec.len() as u32;
+        info.order_id = idx;
         if matches!(info.kind, DeclKind::Axiom) {
             self.axioms_used.insert(info.name);
         }
         let is_quot = matches!(info.kind, DeclKind::Quot(_));
         let name = info.name;
-        self.constants.insert(name, info);
-        self.const_log.push(name);
+        if (name as usize) >= self.const_idx.len() {
+            self.const_idx
+                .resize((name as usize + 1).next_power_of_two(), u32::MAX);
+        }
+        self.const_idx[name as usize] = idx;
+        self.const_vec.push(info);
+        let wk = self.wk;
         if is_quot
-            || name == self.wk.string_of_list
-            || name == self.wk.string_mk
-            || name == self.wk.list_cons
-            || name == self.wk.list_nil
-            || name == self.wk.char_ty
-            || name == self.wk.char_of_nat
+            || [
+                wk.string_of_list,
+                wk.string_mk,
+                wk.list_cons,
+                wk.list_nil,
+                wk.char_ty,
+                wk.char_of_nat,
+            ]
+            .contains(&name)
         {
             self.tc_saved.0 = None;
         }
-        if name == self.wk.nat_succ || name == self.wk.nat {
+        if name == wk.nat_succ || name == wk.nat {
             let prev = self.nat_verified;
             self.refresh_nat_verified();
             if self.nat_verified != prev {
                 self.tc_saved.0 = None;
             }
         }
-        if name == self.wk.bool_true || name == self.wk.bool_ty {
+        if name == wk.bool_true || name == wk.bool_ty {
             let prev = self.bool_verified;
             self.refresh_bool_verified();
             if self.bool_verified != prev {
@@ -935,59 +974,36 @@ impl Environment {
         let Some(ind) = self.get(self.wk.nat) else {
             return;
         };
-        if ind.safety != Safety::Safe || !ind.level_params.is_empty() {
-            return;
-        }
-        if self.exprs.kind(ind.ty) != ExprKind::Sort(LevelArena::ONE) {
-            return;
-        }
-        let DeclKind::Inductive {
-            num_params: 0,
-            num_indices: 0,
-            ref ctors,
-            ref all,
-            ..
-        } = ind.kind
-        else {
-            return;
-        };
-        if all.as_slice() != [self.wk.nat]
-            || ctors.as_slice() != [self.wk.nat_zero, self.wk.nat_succ]
+        if ind.safety == Safety::Safe
+            && ind.level_params.is_empty()
+            && self.exprs.kind(ind.ty) == ExprKind::Sort(LevelArena::ONE)
+            && matches!(&ind.kind, DeclKind::Inductive { num_params: 0, num_indices: 0, ctors, all, .. }
+                if all.as_slice() == [self.wk.nat] && ctors.as_slice() == [self.wk.nat_zero, self.wk.nat_succ])
+            && self.get(self.wk.nat_zero).is_some_and(|z| {
+                matches!(
+                    z.kind,
+                    DeclKind::Constructor {
+                        num_fields: 0,
+                        cidx: 0,
+                        ..
+                    }
+                )
+            })
+            && let Some(s) = self.get(self.wk.nat_succ)
+            && matches!(
+                s.kind,
+                DeclKind::Constructor {
+                    num_fields: 1,
+                    cidx: 1,
+                    ..
+                }
+            )
+            && let ExprKind::Pi(_, _, dom, cod) = self.exprs.kind(s.ty)
+            && matches!((self.exprs.kind(dom), self.exprs.kind(cod)),
+                (ExprKind::Const(dn, ds), ExprKind::Const(cn, cs)) if dn == self.wk.nat && cn == self.wk.nat && ds.is_empty() && cs.is_empty())
         {
-            return;
-        }
-        let Some(z) = self.get(self.wk.nat_zero) else {
-            return;
-        };
-        let Some(s) = self.get(self.wk.nat_succ) else {
-            return;
-        };
-        if matches!(
-            z.kind,
-            DeclKind::Constructor {
-                num_fields: 0,
-                cidx: 0,
-                ..
-            }
-        ) && matches!(
-            s.kind,
-            DeclKind::Constructor {
-                num_fields: 1,
-                cidx: 1,
-                ..
-            }
-        ) {
-            // Verify `Nat.succ : Nat -> Nat`
-            if let ExprKind::Pi(_, _, dom, cod) = self.exprs.kind(s.ty)
-                && let ExprKind::Const(dn, dsl) = self.exprs.kind(dom)
-                && let ExprKind::Const(cn, csl) = self.exprs.kind(cod)
-                && dn == self.wk.nat
-                && cn == self.wk.nat
-                && dsl.is_empty()
-                && csl.is_empty()
-            {
-                self.nat_verified = true;
-            }
+            self.nat_verified = true;
+            self.nat_verified_at = self.const_vec.len() as u32;
         }
     }
 
@@ -995,65 +1011,94 @@ impl Environment {
         let Some(ind) = self.get(self.wk.bool_ty) else {
             return;
         };
-        if ind.safety != Safety::Safe || !ind.level_params.is_empty() {
-            return;
-        }
-        if let ExprKind::Sort(u) = self.exprs.kind(ind.ty)
-            && self.levels.get(u) == LevelData::Succ(LevelArena::ZERO)
-            && let DeclKind::Inductive {
-                num_params: 0,
-                num_indices: 0,
-                ref ctors,
-                ref all,
-                ..
-            } = ind.kind
-            && all.as_slice() == [self.wk.bool_ty]
-            && ctors.as_slice() == [self.wk.bool_false, self.wk.bool_true]
-            && let (Some(bf), Some(bt)) =
-                (self.get(self.wk.bool_false), self.get(self.wk.bool_true))
-            && matches!(
-                bf.kind,
-                DeclKind::Constructor {
-                    num_fields: 0,
-                    cidx: 0,
-                    ..
-                }
-            )
-            && matches!(
-                bt.kind,
-                DeclKind::Constructor {
-                    num_fields: 0,
-                    cidx: 1,
-                    ..
-                }
-            )
+        if ind.safety == Safety::Safe
+            && ind.level_params.is_empty()
+            && matches!(self.exprs.kind(ind.ty), ExprKind::Sort(u) if self.levels.get(u) == LevelData::Succ(LevelArena::ZERO))
+            && matches!(&ind.kind, DeclKind::Inductive { num_params: 0, num_indices: 0, ctors, all, .. }
+                if all.as_slice() == [self.wk.bool_ty] && ctors.as_slice() == [self.wk.bool_false, self.wk.bool_true])
+            && self.get(self.wk.bool_false).is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    DeclKind::Constructor {
+                        num_fields: 0,
+                        cidx: 0,
+                        ..
+                    }
+                )
+            })
+            && self.get(self.wk.bool_true).is_some_and(|b| {
+                matches!(
+                    b.kind,
+                    DeclKind::Constructor {
+                        num_fields: 0,
+                        cidx: 1,
+                        ..
+                    }
+                )
+            })
         {
             self.bool_verified = true;
         }
     }
 
-    /// Checks static well-formedness of expression `e` against constants admitted strictly
-    /// before `order_ceiling` (plus `allowed_self` for `Unsafe` mutual definitions).
-    pub fn check_expr_wf_upto(
-        &self,
-        e: ExprId,
-        level_params: &[NameId],
-        caller_safety: Safety,
-        order_ceiling: u32,
-        allowed_self: &[NameId],
-    ) -> Result<(), KernelError> {
-        let mut scratch = WfCache::new();
-        self.check_expr_wf_monotonic(
-            e,
-            level_params,
-            caller_safety,
-            order_ceiling,
-            allowed_self,
-            &mut scratch,
-        )
+    #[inline(always)]
+    pub(crate) fn nat_wf(&self) -> (u32, u32) {
+        (self.nat_verified_at, 0)
     }
 
-    /// Monotonic-ceiling well-formedness check sharing an O(|E|) causal & polymorphic [`WfCache`].
+    #[inline(always)]
+    pub(crate) fn str_wf(&self) -> (u32, u32) {
+        let mo = match (self.nat_verified, self.get(self.wk.string_ty)) {
+            (true, Some(si)) => self.nat_verified_at.max(si.order_id.saturating_add(1)),
+            _ => u32::MAX,
+        };
+        (mo, 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn sort_wf(&self, u: LevelId) -> (u32, u32) {
+        (0, fold_pm(self.levels.param_mask(u)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn const_wf(&self, cname: NameId, us: &[LevelId]) -> (u32, u32) {
+        match self.get(cname) {
+            Some(i) if i.safety == Safety::Safe && us.len() == i.level_params.len() => {
+                let pm = us
+                    .iter()
+                    .fold(0u32, |m, u| m | fold_pm(self.levels.param_mask(*u)));
+                (i.order_id.saturating_add(1), pm)
+            }
+            _ => (u32::MAX, 0),
+        }
+    }
+
+    /// Propagates O(1) bottom-up `(safe_max_order, param_mask)` summary when `e` is constructed.
+    #[inline(always)]
+    pub fn record_expr_wf(&self, cache: &mut WfCache, e: ExprId) {
+        let ent = self.exprs.entry(e);
+        let wf = match (ent.w0 & 0xF) as u8 {
+            TAG_BVAR | TAG_FVAR => (0, 0),
+            TAG_NAT => self.nat_wf(),
+            TAG_STR => self.str_wf(),
+            TAG_SORT => self.sort_wf(ent.w1),
+            TAG_CONST => self.const_wf(
+                ent.w1,
+                if ent.w3 == 0 {
+                    &[]
+                } else {
+                    self.exprs.level_slice(BankSlice::from_raw(ent.w2, ent.w3))
+                },
+            ),
+            TAG_APP | TAG_LAM | TAG_PI => cache.node_pair(ent.w1, ent.w2),
+            TAG_LET => cache.node_triple(ent.w1, ent.w2, ent.w3),
+            TAG_PROJ => cache.node_one(ent.w3),
+            _ => unreachable!(),
+        };
+        cache.put(e, wf);
+    }
+
+    /// Monotonic-ceiling well-formedness check sharing an O(|E|) causal & 64-bit universe [`WfCache`].
     pub fn check_expr_wf_monotonic(
         &self,
         e: ExprId,
@@ -1069,60 +1114,36 @@ impl Environment {
                 "expression contains loose bound variables",
             ));
         }
+        let allowed_mask = (self.levels.allowed_param_mask(level_params) as u32) & !(1u32 << 31);
+        let root_idx = e as usize;
+        if let Some(rn) = cache.nodes.get(root_idx)
+            && rn.order != u32::MAX
+            && rn.order <= order_ceiling
+            && (rn.params & !allowed_mask) == 0
+        {
+            return Ok(());
+        }
         cache.ensure_cap(self.exprs.len());
         cache.clear_visited();
         let can_promote = caller_safety == Safety::Safe && allowed_self.is_empty();
-        let lp_bit = cache.intern_lparams(level_params);
-        let mut stack: Vec<(ExprId, bool)> = vec![(e, false)];
+        cache.stack.push((e, false));
         let res = (|| -> Result<(), KernelError> {
-            while let Some((cur, post)) = stack.pop() {
+            while let Some((cur, post)) = cache.stack.pop() {
+                let idx = cur as usize;
                 if post {
-                    let mo = match self.exprs.kind(cur) {
-                        ExprKind::BVar(_)
-                        | ExprKind::FVar(_)
-                        | ExprKind::NatVal(_)
-                        | ExprKind::StrVal(_)
-                        | ExprKind::Sort(_) => 0,
-                        ExprKind::Const(name, _) => self
-                            .get(name)
-                            .map_or(u32::MAX, |i| i.order_id.saturating_add(1)),
-                        ExprKind::App(a, b)
-                        | ExprKind::Lam(_, _, a, b)
-                        | ExprKind::Pi(_, _, a, b) => {
-                            cache.safe_max_order[a as usize].max(cache.safe_max_order[b as usize])
-                        }
-                        ExprKind::Let(_, t, v, b) => cache.safe_max_order[t as usize]
-                            .max(cache.safe_max_order[v as usize])
-                            .max(cache.safe_max_order[b as usize]),
-                        ExprKind::Proj(_, _, s) => cache.safe_max_order[s as usize],
-                        ExprKind::Subst(inner, env_id) => self
-                            .exprs
-                            .env_slice(env_id)
-                            .iter()
-                            .fold(cache.safe_max_order[inner as usize], |acc, &v| {
-                                acc.max(cache.safe_max_order[v as usize])
-                            }),
-                    };
-                    if mo != u32::MAX {
-                        cache.safe_max_order[cur as usize] = mo;
-                        if self.exprs.has_level_param(cur) {
-                            cache.poly_ok_mask[cur as usize] |= lp_bit;
-                        }
+                    if can_promote {
+                        self.record_expr_wf(cache, cur);
                     }
                     continue;
                 }
-
-                let idx = cur as usize;
-                let has_lp = self.exprs.has_level_param(cur);
-                let mo = cache.safe_max_order[idx];
-                if mo != u32::MAX
-                    && mo <= order_ceiling
-                    && (!has_lp || (cache.poly_ok_mask[idx] & lp_bit) != 0)
+                let cn = cache.nodes[idx];
+                if cn.order != u32::MAX
+                    && cn.order <= order_ceiling
+                    && (cn.params & !allowed_mask) == 0
                 {
                     continue;
                 }
-                let word = idx >> 6;
-                let bit = 1u64 << (cur & 63);
+                let (word, bit) = (idx >> 6, 1u64 << (cur & 63));
                 if (cache.visited[word] & bit) != 0 {
                     continue;
                 }
@@ -1131,35 +1152,32 @@ impl Environment {
                 }
                 cache.visited[word] |= bit;
                 if can_promote {
-                    stack.push((cur, true));
+                    cache.stack.push((cur, true));
                 }
-
                 match self.exprs.kind(cur) {
                     ExprKind::BVar(_) | ExprKind::FVar(_) => {}
-                    ExprKind::NatVal(_) => {
-                        if !self.nat_verified {
-                            return Err(KernelError::new(
-                                None,
-                                "Nat literal used before valid Nat type",
-                            ));
-                        }
+                    ExprKind::NatVal(_) if !self.nat_verified => {
+                        return Err(KernelError::new(
+                            None,
+                            "Nat literal used before valid Nat type",
+                        ));
                     }
-                    ExprKind::StrVal(_) => {
-                        if !self.nat_verified || !self.contains(self.wk.string_ty) {
-                            return Err(KernelError::new(
-                                None,
-                                "String literal used before String/Nat types",
-                            ));
-                        }
+                    ExprKind::StrVal(_)
+                        if !self.nat_verified || !self.contains(self.wk.string_ty) =>
+                    {
+                        return Err(KernelError::new(
+                            None,
+                            "String literal used before String/Nat types",
+                        ));
                     }
-                    ExprKind::Sort(u) => {
-                        if !self.levels.check_params(u, level_params) {
-                            return Err(KernelError::new(
-                                None,
-                                "undeclared universe parameter in Sort",
-                            ));
-                        }
+                    ExprKind::NatVal(_) | ExprKind::StrVal(_) => {}
+                    ExprKind::Sort(u) if !self.levels.check_params(u, level_params) => {
+                        return Err(KernelError::new(
+                            None,
+                            "undeclared universe parameter in Sort",
+                        ));
                     }
+                    ExprKind::Sort(_) => {}
                     ExprKind::Const(name, sl) => {
                         let Some(info) = self.get(name) else {
                             return Err(KernelError::new(
@@ -1199,52 +1217,35 @@ impl Environment {
                             return Err(KernelError::new(
                                 None,
                                 format!(
-                                    "universe level arity mismatch on `{}`: expected {}, got {}",
-                                    self.names.display(name),
-                                    info.level_params.len(),
-                                    us.len()
+                                    "universe level arity mismatch on `{}`",
+                                    self.names.display(name)
                                 ),
                             ));
                         }
-                        for &u in us {
-                            if !self.levels.check_params(u, level_params) {
-                                return Err(KernelError::new(
-                                    None,
-                                    format!(
-                                        "undeclared universe parameter in `{}`",
-                                        self.names.display(name)
-                                    ),
-                                ));
-                            }
+                        if us
+                            .iter()
+                            .any(|&u| !self.levels.check_params(u, level_params))
+                        {
+                            return Err(KernelError::new(
+                                None,
+                                format!(
+                                    "undeclared universe parameter in `{}`",
+                                    self.names.display(name)
+                                ),
+                            ));
                         }
                     }
-                    ExprKind::App(f, a) => {
-                        stack.push((a, false));
-                        stack.push((f, false));
-                    }
-                    ExprKind::Lam(_, _, t, b) | ExprKind::Pi(_, _, t, b) => {
-                        stack.push((b, false));
-                        stack.push((t, false));
+                    ExprKind::App(f, a) | ExprKind::Lam(_, _, f, a) | ExprKind::Pi(_, _, f, a) => {
+                        cache.stack.extend([(a, false), (f, false)]);
                     }
                     ExprKind::Let(_, t, v, b) => {
-                        stack.push((b, false));
-                        stack.push((v, false));
-                        stack.push((t, false));
+                        cache.stack.extend([(b, false), (v, false), (t, false)])
                     }
-                    ExprKind::Proj(_, _, s) => {
-                        stack.push((s, false));
-                    }
-                    ExprKind::Subst(inner, env_id) => {
-                        for &v in self.exprs.env_slice(env_id) {
-                            stack.push((v, false));
-                        }
-                        stack.push((inner, false));
-                    }
+                    ExprKind::Proj(_, _, s) => cache.stack.push((s, false)),
                 }
             }
             Ok(())
         })();
-
         cache.clear_visited();
         res
     }
@@ -1256,6 +1257,1633 @@ impl Environment {
         level_params: &[NameId],
         caller_safety: Safety,
     ) -> Result<(), KernelError> {
-        self.check_expr_wf_upto(e, level_params, caller_safety, u32::MAX, &[])
+        self.check_expr_wf_monotonic(
+            e,
+            level_params,
+            caller_safety,
+            u32::MAX,
+            &[],
+            &mut WfCache::new(),
+        )
+    }
+}
+
+impl Environment {
+    #[inline]
+    pub(crate) fn lookup_visible<'a>(
+        &'a self,
+        local: Option<&'a FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        cname: NameId,
+    ) -> Option<&'a ConstantInfo> {
+        if let Some(lc) = local
+            && let Some(info) = lc.get(&cname)
+        {
+            return Some(info);
+        }
+        self.get_visible(cname, ceil)
+    }
+
+    #[inline]
+    pub(crate) fn nat_binop(&self, cname: NameId) -> Option<crate::nat::NatOp> {
+        use crate::nat::NatOp;
+        let wk = &self.wk;
+        Some(match cname {
+            c if c == wk.nat_add => NatOp::Add,
+            c if c == wk.nat_sub => NatOp::Sub,
+            c if c == wk.nat_mul => NatOp::Mul,
+            c if c == wk.nat_pow => NatOp::Pow,
+            c if c == wk.nat_div => NatOp::Div,
+            c if c == wk.nat_mod => NatOp::Mod,
+            c if c == wk.nat_gcd => NatOp::Gcd,
+            c if c == wk.nat_land => NatOp::Land,
+            c if c == wk.nat_lor => NatOp::Lor,
+            c if c == wk.nat_xor => NatOp::Xor,
+            c if c == wk.nat_shl => NatOp::Shl,
+            c if c == wk.nat_shr => NatOp::Shr,
+            c if c == wk.nat_beq => NatOp::Beq,
+            c if c == wk.nat_ble => NatOp::Ble,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn is_nat_prim(&self, cname: NameId) -> bool {
+        cname == self.wk.nat_succ || self.nat_binop(cname).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn is_nat_backed(&self, cname: NameId) -> bool {
+        self.is_nat_prim(cname)
+            || matches!(self.names.get(cname), NameData::Str(p, _) | NameData::Num(p, _) if self.is_nat_prim(p))
+    }
+
+    pub(crate) fn single_ctor_struct<'a>(
+        &'a self,
+        local: Option<&'a FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        ind_name: NameId,
+        allow_rec: bool,
+    ) -> Option<(&'a ConstantInfo, NameId, u32, u32)> {
+        let ind_info = self.lookup_visible(local, ceil, ind_name)?;
+        let DeclKind::Inductive {
+            num_params,
+            num_indices: 0,
+            ref ctors,
+            is_rec,
+            ..
+        } = ind_info.kind
+        else {
+            return None;
+        };
+        if !allow_rec && is_rec {
+            return None;
+        }
+        let &[ctor_name] = ctors.as_slice() else {
+            return None;
+        };
+        let DeclKind::Constructor {
+            num_params: cp,
+            num_fields,
+            ..
+        } = self.lookup_visible(local, ceil, ctor_name)?.kind
+        else {
+            return None;
+        };
+        (cp == num_params).then_some((ind_info, ctor_name, num_params, num_fields))
+    }
+
+    pub(crate) fn is_partial_eta_cand(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        cname: NameId,
+        len: u32,
+    ) -> bool {
+        let Some(info) = self.lookup_visible(local, ceil, cname) else {
+            return false;
+        };
+        match &info.kind {
+            DeclKind::Constructor {
+                induct,
+                num_params,
+                num_fields,
+                ..
+            } => {
+                len < num_params + num_fields
+                    && self
+                        .single_ctor_struct(local, ceil, *induct, false)
+                        .is_some()
+            }
+            DeclKind::Recursor {
+                all,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                k,
+                ..
+            } => {
+                len <= num_params + num_motives + num_minors + num_indices
+                    && (*k
+                        || (all.len() == 1
+                            && self
+                                .single_ctor_struct(local, ceil, all[0], false)
+                                .is_some()))
+            }
+            _ => false,
+        }
+    }
+
+    fn strip_pis(exprs: &ExprArena, mut ty: ExprId, n: usize) -> Option<ExprId> {
+        for _ in 0..n {
+            let ce = exprs.entry(ty);
+            ((ce.w0 & 0xF) as u8 == TAG_PI).then_some(())?;
+            ty = ce.w2;
+        }
+        Some(ty)
+    }
+
+    pub(crate) fn const_pos_sort(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        levels: &LevelArena,
+        cname: NameId,
+        len: usize,
+    ) -> bool {
+        self.lookup_visible(local, ceil, cname)
+            .and_then(|i| Self::strip_pis(exprs, i.ty, len))
+            .is_some_and(|s| {
+                let se = exprs.entry(s);
+                (se.w0 & 0xF) as u8 == TAG_SORT && levels.is_always_nonzero(se.w1)
+            })
+    }
+
+    pub(crate) fn const_not_proof(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        levels: &LevelArena,
+        cname: NameId,
+        len: u32,
+    ) -> bool {
+        let Some(cod) = self
+            .lookup_visible(local, ceil, cname)
+            .and_then(|i| Self::strip_pis(exprs, i.ty, len as usize))
+        else {
+            return false;
+        };
+        if (exprs.entry(cod).w0 & 0xF) as u8 == TAG_SORT {
+            return true;
+        }
+        let (h, arity) = exprs.app_head_and_arity(cod);
+        let he = exprs.entry(h);
+        (he.w0 & 0xF) as u8 == TAG_CONST
+            && self.const_pos_sort(local, ceil, exprs, levels, he.w1, arity)
+    }
+
+    fn is_syn_prop(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        mut e: ExprId,
+        doms: &mut Vec<ExprId>,
+    ) -> bool {
+        let ent = exprs.entry(e);
+        if (ent.w0 & 0xF) as u8 == TAG_PI {
+            doms.push(ent.w1);
+            let r = self.is_syn_prop(local, ceil, exprs, ent.w2, doms);
+            doms.pop();
+            return r;
+        }
+        let mut arity = 0usize;
+        while (exprs.entry(e).w0 & 0xF) as u8 == TAG_APP {
+            (e, arity) = (exprs.entry(e).w1, arity + 1);
+        }
+        let he = exprs.entry(e);
+        let head_ty = match (he.w0 & 0xF) as u8 {
+            TAG_CONST => match self.lookup_visible(local, ceil, he.w1) {
+                Some(info) => info.ty,
+                None => return false,
+            },
+            TAG_BVAR => match doms.len().checked_sub(he.w1 as usize + 1) {
+                Some(i) => doms[i],
+                None => return false,
+            },
+            _ => return false,
+        };
+        Self::strip_pis(exprs, head_ty, arity).is_some_and(|s| {
+            let se = exprs.entry(s);
+            (se.w0 & 0xF) as u8 == TAG_SORT && se.w1 == LevelArena::ZERO
+        })
+    }
+
+    #[inline(always)]
+    pub(crate) fn valid_nat_def(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        cname: NameId,
+    ) -> bool {
+        self.lookup_visible(local, ceil, cname).is_some_and(|i| {
+            i.safety == Safety::Safe
+                && i.level_params.is_empty()
+                && matches!(i.kind, DeclKind::Def { value: Some(_), .. })
+        })
+    }
+
+    pub(crate) fn val_not_proof(
+        &self,
+        bank: &ValueBank,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        levels: &LevelArena,
+        v: ValId,
+    ) -> bool {
+        match bank.decode(v) {
+            crate::expr::Val::Sort(_)
+            | crate::expr::Val::Pi(..)
+            | crate::expr::Val::NatSmall(_)
+            | crate::expr::Val::NatBig(_)
+            | crate::expr::Val::Str(_) => true,
+            crate::expr::Val::Neu(Head::Const(cname, _), _, len) => {
+                self.const_not_proof(local, ceil, exprs, levels, cname, len)
+            }
+            crate::expr::Val::Neu(Head::Local(lidx), _, 0) => {
+                match bank.decode(bank.locals[lidx as usize].1) {
+                    crate::expr::Val::Sort(_) => true,
+                    crate::expr::Val::Neu(Head::Const(tc_name, _), _, len) => {
+                        self.const_pos_sort(local, ceil, exprs, levels, tc_name, len as usize)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn const_relevant_mask64(
+        &self,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        cname: NameId,
+        count: usize,
+        typed: bool,
+    ) -> u64 {
+        let capped = count.min(64);
+        let mut mask = if capped == 64 {
+            u64::MAX
+        } else {
+            (1u64 << capped) - 1
+        };
+        if self.is_nat_prim(cname) {
+            return mask;
+        }
+        let Some(info) = self.lookup_visible(local, ceil, cname) else {
+            return mask;
+        };
+        if let DeclKind::Def {
+            value: Some(mut body),
+            ..
+        } = info.kind
+        {
+            let mut consumed = 0usize;
+            while consumed < capped && (exprs.entry(body).w0 & 0xF) as u8 == TAG_LAM {
+                (body, consumed) = (exprs.entry(body).w2, consumed + 1);
+            }
+            if consumed > 0
+                && let Some(mut rem) = exprs.bvar_mask63(body)
+            {
+                mask &= !if consumed == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << consumed) - 1
+                };
+                while rem != 0 {
+                    let j = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    if let Some(arg_i) = consumed.checked_sub(j + 1) {
+                        mask |= 1u64 << arg_i;
+                    }
+                }
+            }
+        }
+        if typed {
+            let (mut ty, mut doms) = (info.ty, Vec::new());
+            for i in 0..capped {
+                let te = exprs.entry(ty);
+                if (te.w0 & 0xF) as u8 != TAG_PI {
+                    break;
+                }
+                if ((mask >> i) & 1) != 0 && self.is_syn_prop(local, ceil, exprs, te.w1, &mut doms)
+                {
+                    mask &= !(1u64 << i);
+                }
+                doms.push(te.w1);
+                ty = te.w2;
+            }
+        }
+        mask
+    }
+}
+
+/// Persistent local-context [`crate::tc::TypeChecker`] session preserving caches across binder scopes.
+pub struct ScopedTcSession<'env> {
+    /// Underlying persistent kernel [`crate::tc::TypeChecker`].
+    pub tc: crate::tc::TypeChecker<'env>,
+    scope_fvars: Vec<FVarId>,
+    scope_fvar_exprs: Vec<ExprId>,
+}
+
+impl<'env> ScopedTcSession<'env> {
+    /// Creates a new [`ScopedTcSession`] over `env`.
+    pub fn new(env: &'env Environment) -> Self {
+        Self::with_arenas(env, env.exprs.fork(), env.levels.fork())
+    }
+
+    /// Creates a [`ScopedTcSession`] taking ownership of explicit `(exprs, levels)` arenas.
+    pub fn with_arenas(env: &'env Environment, exprs: ExprArena, levels: LevelArena) -> Self {
+        Self {
+            tc: crate::tc::TypeChecker::with_arenas(env, exprs, levels),
+            scope_fvars: Vec::new(),
+            scope_fvar_exprs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn from_saved(
+        env: &'env Environment,
+        exprs: ExprArena,
+        levels: LevelArena,
+        saved: SavedTcState,
+        persist_ceiling: u32,
+    ) -> Self {
+        Self {
+            tc: crate::tc::TypeChecker::from_saved(env, exprs, levels, saved, persist_ceiling),
+            scope_fvars: Vec::new(),
+            scope_fvar_exprs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (ExprArena, LevelArena, SavedTcState) {
+        self.tc.into_parts()
+    }
+
+    /// Current active binder depth `D`.
+    pub fn depth(&self) -> usize {
+        self.scope_fvars.len()
+    }
+
+    /// Active `FVarId`s ordered outermost-to-innermost.
+    pub fn fvars(&self) -> &[FVarId] {
+        &self.scope_fvars
+    }
+
+    /// Active `FVar` expressions ordered outermost-to-innermost.
+    pub fn fvar_exprs(&self) -> &[ExprId] {
+        &self.scope_fvar_exprs
+    }
+
+    /// Replaces loose `BVar(0..D)` in `bvar_expr` with active `FVar`s.
+    pub fn open_bvars(&mut self, bvar_expr: ExprId) -> ExprId {
+        if self.scope_fvar_exprs.is_empty() || self.tc.exprs.loose_bvar_range(bvar_expr) == 0 {
+            bvar_expr
+        } else {
+            self.tc
+                .exprs
+                .instantiate_rev(bvar_expr, &self.scope_fvar_exprs)
+        }
+    }
+
+    /// Abstracts active `FVar`s `[0..D]` back into `BVar(D-1)..BVar(0)`.
+    pub fn close_to_bvars(&mut self, open_expr: ExprId) -> ExprId {
+        if self.scope_fvars.is_empty() || !self.tc.exprs.has_fvar(open_expr) {
+            open_expr
+        } else {
+            self.tc.exprs.abstract_fvars(open_expr, &self.scope_fvars)
+        }
+    }
+
+    /// Pushes a binder written in `BVar` form at depth `D`.
+    pub fn push_binder_bvar(
+        &mut self,
+        dom_bvar: ExprId,
+        val_bvar: Option<ExprId>,
+    ) -> (FVarId, ExprId) {
+        let (d, v) = (
+            self.open_bvars(dom_bvar),
+            val_bvar.map(|x| self.open_bvars(x)),
+        );
+        self.push_binder_open(d, v)
+    }
+
+    /// Pushes a binder whose domain and optional value are already `FVar`-opened.
+    pub fn push_binder_open(
+        &mut self,
+        dom_open: ExprId,
+        val_open: Option<ExprId>,
+    ) -> (FVarId, ExprId) {
+        let (fv, fv_e) = self.tc.push_local_with_id(dom_open, val_open);
+        self.scope_fvars.push(fv);
+        self.scope_fvar_exprs.push(fv_e);
+        (fv, fv_e)
+    }
+
+    /// Pops the innermost binder.
+    pub fn pop_binder(&mut self) {
+        self.scope_fvars.pop();
+        self.scope_fvar_exprs.pop();
+    }
+
+    /// Truncates the active binder stack back to `saved_depth`.
+    pub fn truncate_binders(&mut self, saved_depth: usize) {
+        self.scope_fvars.truncate(saved_depth);
+        self.scope_fvar_exprs.truncate(saved_depth);
+    }
+
+    fn check_bvar_depth(&self, e: ExprId) -> Result<(), KernelError> {
+        if self.tc.exprs.loose_bvar_range(e) as usize > self.scope_fvars.len() {
+            return Err(KernelError::new(
+                None,
+                "expression loose_bvar_range exceeds active binder depth",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Infers the `FVar`-opened type of `open_expr`.
+    pub fn infer_open(&mut self, open_expr: ExprId) -> Result<ExprId, KernelError> {
+        self.tc.infer_type(open_expr)
+    }
+
+    /// Infers the `BVar`-scoped type of `bvar_expr` at depth `D`.
+    pub fn infer_bvar(&mut self, bvar_expr: ExprId) -> Result<ExprId, KernelError> {
+        self.check_bvar_depth(bvar_expr)?;
+        let open_e = self.open_bvars(bvar_expr);
+        let open_ty = self.tc.infer_type(open_e)?;
+        Ok(self.close_to_bvars(open_ty))
+    }
+
+    /// Weak-head normalizes `open_expr`.
+    pub fn whnf_open(&mut self, open_expr: ExprId) -> Result<ExprId, KernelError> {
+        self.tc.whnf(open_expr)
+    }
+
+    /// Weak-head normalizes `bvar_expr` at depth `D`.
+    pub fn whnf_bvar(&mut self, bvar_expr: ExprId) -> Result<ExprId, KernelError> {
+        self.check_bvar_depth(bvar_expr)?;
+        let open_e = self.open_bvars(bvar_expr);
+        let open_w = self.tc.whnf(open_e)?;
+        Ok(self.close_to_bvars(open_w))
+    }
+
+    /// Checks typed definitional equality on two `FVar`-opened expressions.
+    pub fn is_def_eq_open(&mut self, a_open: ExprId, b_open: ExprId) -> Result<bool, KernelError> {
+        self.tc.is_def_eq_typed(a_open, b_open)
+    }
+
+    /// Checks typed definitional equality on two `BVar`-scoped expressions at depth `D`.
+    pub fn is_def_eq_bvar(&mut self, a_bvar: ExprId, b_bvar: ExprId) -> bool {
+        if a_bvar == b_bvar {
+            return true;
+        }
+        if self.check_bvar_depth(a_bvar).is_err() || self.check_bvar_depth(b_bvar).is_err() {
+            return false;
+        }
+        let (oa, ob) = (self.open_bvars(a_bvar), self.open_bvars(b_bvar));
+        self.tc.is_def_eq_typed(oa, ob).unwrap_or(false)
+    }
+
+    /// Ensures `ty_open` is a `Sort(u)` and returns `u`.
+    pub fn ensure_sort_open(&mut self, ty_open: ExprId) -> Result<LevelId, KernelError> {
+        self.tc.ensure_type_sort(ty_open)
+    }
+}
+
+pub(crate) const WORKER_QUOTA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const EXTENDED_STACK_BUDGET: usize = 10 * 1024 * 1024;
+const GLOBAL_HARD_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
+static ACTIVE_OVERLAY_BYTES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[inline(never)]
+pub(crate) fn stack_addr() -> usize {
+    let x = 0usize;
+    core::ptr::from_ref(core::hint::black_box(&x)).addr()
+}
+
+pub(crate) struct MemQuotaGuard(pub(crate) usize);
+
+impl MemQuotaGuard {
+    #[inline(always)]
+    pub(crate) fn reset(&mut self) {
+        if self.0 != 0 {
+            ACTIVE_OVERLAY_BYTES.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+            self.0 = 0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, cur: usize) -> bool {
+        let prev = core::mem::replace(&mut self.0, cur);
+        let tot = if cur >= prev {
+            ACTIVE_OVERLAY_BYTES.fetch_add(cur - prev, std::sync::atomic::Ordering::Relaxed)
+                + (cur - prev)
+        } else {
+            ACTIVE_OVERLAY_BYTES
+                .fetch_sub(prev - cur, std::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(prev - cur)
+        };
+        tot <= GLOBAL_HARD_CAP_BYTES
+    }
+}
+
+impl Drop for MemQuotaGuard {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn run_on_extended_stack<T: Send>(
+    f: impl FnOnce(usize) -> T + Send,
+) -> Result<T, Option<String>> {
+    let mut serr = None;
+    let res = std::thread::scope(|sc| {
+        match std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(sc, || f(stack_addr()))
+        {
+            Ok(h) => h.join().map_err(|_| ()),
+            Err(e) => {
+                serr = Some(format!("stack extension failed: {e}"));
+                Err(())
+            }
+        }
+    });
+    res.map_err(|()| serr)
+}
+
+/// Lifetime-free parallel worker state owning forked arenas and persistent value caches.
+pub struct WorkerTcSession {
+    exprs: ExprArena,
+    levels: LevelArena,
+    saved: Option<SavedTcState>,
+    stack_top: usize,
+    ext_stack: bool,
+}
+
+impl WorkerTcSession {
+    /// Creates a worker session from a sealed [`Environment`].
+    pub fn new(env: &Environment) -> Self {
+        Self {
+            exprs: env.exprs.fork(),
+            levels: env.levels.fork(),
+            saved: Some(SavedTcState::new()),
+            stack_top: 0,
+            ext_stack: false,
+        }
+    }
+
+    /// Enables 12 MiB stack budget on dedicated 16 MiB worker threads.
+    pub fn set_extended_stack(&mut self) {
+        self.ext_stack = true;
+    }
+
+    /// Snapshots current accumulated [`crate::perf::TcCounters`].
+    pub fn counters(&self) -> crate::perf::TcCounters {
+        self.saved.as_ref().expect("saved").counters
+    }
+
+    /// Executes `f` against `env` at `order_ceiling` with an optional worker-local constant overlay.
+    pub fn with_tc<'a, T>(
+        &mut self,
+        env: &'a Environment,
+        order_ceiling: u32,
+        local_consts: Option<&'a FlatMap<NameId, ConstantInfo>>,
+        allow_quota_reset: bool,
+        f: impl FnOnce(&mut crate::tc::TypeChecker<'a>) -> T,
+    ) -> T {
+        if self.stack_top == 0 {
+            self.stack_top = stack_addr();
+        }
+        let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
+        let levels = std::mem::replace(&mut self.levels, LevelArena::empty_placeholder());
+        let mut tc = crate::tc::TypeChecker::enter_worker(
+            env,
+            (exprs, levels, self.saved.take().expect("saved")),
+            (self.stack_top, self.ext_stack),
+            (order_ceiling, local_consts, allow_quota_reset),
+        );
+        let res = f(&mut tc);
+        let s;
+        (self.exprs, self.levels, s) = tc.into_parts();
+        self.saved = Some(s);
+        res
+    }
+
+    pub(crate) fn finish_inductive_block(&mut self) {
+        if let Some(s) = &mut self.saved {
+            s.finish_local_consts();
+        }
+    }
+}
+
+use crate::expr::{
+    CHECKED_BIT, DUMMY_VAL, EMPTY_VENV, ExprEntry, FLAG_HAS_LEVEL_PARAM, FVAR_UID_BIT, Head,
+    IDX_MASK, NAT0_VAL, NONE, OPEN_BIT, SENTINEL_VALS, SMALL_NAT_CAP, SORT1_VAL, VENV_FRAME,
+    VEnvId, VEnvNode, VT_LAM, VT_NATB, VT_NATS, VT_NEU, Val, ValId, ValRaw, ValueBank, pack_open,
+    pack_sym, pack_u64,
+};
+use crate::level::{EMPTY_LSLICE, LSliceId, SUB_ID, SubBank, SubId};
+use crate::nat::NatLit;
+use crate::perf::TcCounters;
+use stria::{EpochCache, IdTable, WordMap, hash_u32_pair_slices, hash_u32x2, mix64};
+
+pub(crate) const HOT_NEVER: u32 = 1 << 30;
+pub(crate) const HOT_RULE: u32 = 1 << 31;
+pub(crate) const V_PFAIL: u8 = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) enum DNode {
+    Fail,
+    Leaf(ValId),
+    Split(u16, u32, u16),
+}
+
+pub(crate) struct SavedTcState {
+    pub(crate) bank: ValueBank,
+    pub(crate) subs: SubBank,
+    pub(crate) it: [IdTable; 3],
+    pub(crate) wm: [WordMap<u32>; 3],
+    pub(crate) wm64: [WordMap<u64>; 3],
+    pub(crate) verdicts: WordMap<u8>,
+    pub(crate) rec_rules: FlatMap<(NameId, u32, LSliceId), ValId>,
+    pub(crate) ec2: [EpochCache<[u32; 2], u32>; 3],
+    pub(crate) ec_open: [EpochCache<u64, u32>; 2],
+    pub(crate) ecp: [EpochCache<[u32; 2], [u32; 2]>; 2],
+    pub(crate) prunes: EpochCache<(VEnvId, u64), VEnvId>,
+    pub(crate) checked_lam: EpochCache<[u32; 4], bool>,
+    pub(crate) drules: Vec<(u16, u32)>,
+    pub(crate) dnodes: Vec<DNode>,
+    pub(crate) dbranches: Vec<(NameId, LSliceId, u16, u16, u32)>,
+    pub(crate) zeta_memo: [WordMap<u32>; 2],
+    pub(crate) fvar_decls: Vec<(ExprId, Option<ExprId>, ValId)>,
+    pub(crate) fvar_base: u32,
+    pub(crate) next_local_uid: u32,
+    pub(crate) derivations: u32,
+    pub(crate) last_ceiling: u32,
+    pub(crate) last_prims: (bool, bool),
+    pub(crate) had_local_consts: bool,
+    pub(crate) tainted: bool,
+    pub(crate) counters: TcCounters,
+}
+
+impl SavedTcState {
+    pub(crate) fn new() -> Self {
+        let mut s = Self {
+            bank: ValueBank::new(),
+            subs: SubBank::new(),
+            it: [8_192, 32_768, 2_048].map(IdTable::with_capacity),
+            wm: [16_384, 16_384, 512].map(WordMap::with_capacity),
+            wm64: [8_192, 2_048, 512].map(WordMap::with_capacity),
+            verdicts: WordMap::with_capacity(4_096),
+            rec_rules: FlatMap::with_capacity(256),
+            ec2: core::array::from_fn(|_| EpochCache::with_capacity(32_768)),
+            ec_open: core::array::from_fn(|_| EpochCache::with_capacity(16_384)),
+            ecp: core::array::from_fn(|_| EpochCache::with_capacity(16_384)),
+            prunes: EpochCache::with_capacity(4_096),
+            checked_lam: EpochCache::with_capacity(16_384),
+            drules: Vec::new(),
+            dnodes: Vec::new(),
+            dbranches: Vec::new(),
+            zeta_memo: [WordMap::new(), WordMap::new()],
+            fvar_decls: Vec::new(),
+            fvar_base: 0,
+            next_local_uid: 1,
+            derivations: 0,
+            last_ceiling: 0,
+            last_prims: (false, false),
+            had_local_consts: false,
+            tainted: false,
+            counters: TcCounters::default(),
+        };
+        s.seed();
+        s
+    }
+
+    fn seed(&mut self) {
+        for (l, id) in [(LevelArena::ZERO, DUMMY_VAL), (LevelArena::ONE, SORT1_VAL)] {
+            self.it[0].insert_unique(hash_u64_pair((l as u64) << 32, 0), id);
+        }
+    }
+
+    pub(crate) fn reset_all(&mut self) {
+        (self.fvar_base, self.next_local_uid, self.derivations) = (0, 1, 0);
+        (self.had_local_consts, self.tainted) = (false, false);
+        self.fvar_decls.clear();
+        self.bank.reset();
+        self.subs.reset();
+        for (t, k) in self.it.iter_mut().zip([65_536, 262_144, 16_384]) {
+            t.clear_shrinking(k);
+        }
+        for (m, k) in self.wm.iter_mut().zip([131_072, 131_072, 4_096]) {
+            m.clear_shrinking(k);
+        }
+        for (m, k) in self.wm64.iter_mut().zip([16_384, 8_192, 2_048]) {
+            m.clear_shrinking(k);
+        }
+        self.verdicts.clear_shrinking(65_536);
+        self.rec_rules.clear();
+        self.ec2.iter_mut().for_each(|c| c.clear_shrinking(32_768));
+        self.ec_open.iter_mut().for_each(|c| c.clear_shrinking(16_384));
+        self.ecp.iter_mut().for_each(|c| c.clear_shrinking(16_384));
+        self.prunes.clear_shrinking(4_096);
+        self.checked_lam.clear_shrinking(16_384);
+        self.drules.clear();
+        self.dnodes.clear();
+        self.dbranches.clear();
+        self.zeta_memo.iter_mut().for_each(WordMap::clear);
+        self.seed();
+    }
+
+    pub(crate) fn finish_local_consts(&mut self) {
+        if self.had_local_consts {
+            self.verdicts.clear();
+            self.ec_open.iter_mut().for_each(EpochCache::clear);
+            self.ecp.iter_mut().for_each(EpochCache::clear);
+            self.had_local_consts = false;
+        }
+    }
+
+    pub(crate) fn approx_used_bytes(&self) -> usize {
+        self.bank.used_bytes()
+            + self.subs.bytes()
+            + self.it.iter().map(IdTable::allocated_bytes).sum::<usize>()
+            + self.wm.iter().map(WordMap::allocated_bytes).sum::<usize>()
+            + self
+                .wm64
+                .iter()
+                .map(WordMap::allocated_bytes)
+                .sum::<usize>()
+            + self.verdicts.allocated_bytes()
+            + self.rec_rules.allocated_bytes()
+            + self
+                .ec2
+                .iter()
+                .map(EpochCache::allocated_bytes)
+                .sum::<usize>()
+            + self
+                .ec_open
+                .iter()
+                .map(EpochCache::allocated_bytes)
+                .sum::<usize>()
+            + self
+                .ecp
+                .iter()
+                .map(EpochCache::allocated_bytes)
+                .sum::<usize>()
+            + self.prunes.allocated_bytes()
+            + self.checked_lam.allocated_bytes()
+            + self.drules.capacity() * 8
+            + self.dnodes.capacity() * 12
+            + self.dbranches.capacity() * 20
+    }
+
+    #[inline]
+    pub(crate) fn hc_intern(&mut self, v: ValRaw, open: bool) -> ValId {
+        let h = hash_u64_pair(v.0[0], v.0[1]);
+        let raw = self.it[0].intern_in(
+            &mut self.bank,
+            h,
+            |b, id| b.raws[id as usize] == v,
+            |b| b.push_raw(v),
+        );
+        raw | if open { OPEN_BIT } else { 0 }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mk_sort(&mut self, l: LevelId) -> ValId {
+        match l {
+            LevelArena::ZERO => DUMMY_VAL,
+            LevelArena::ONE => SORT1_VAL,
+            _ => self.hc_intern(ValRaw([(l as u64) << 32, 0]), false),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mk_nat_u64(&mut self, n: u64) -> ValId {
+        if n < SMALL_NAT_CAP {
+            NAT0_VAL + n as u32
+        } else {
+            self.hc_intern(ValRaw([VT_NATS, n]), false)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mk_nat(&mut self, n: NatLit) -> ValId {
+        match n {
+            NatLit::Small(v) => self.mk_nat_u64(v),
+            big => {
+                let ni = self.bank.nats.len() as u32;
+                self.bank.nats.push(big);
+                self.bank
+                    .push_val(ValRaw([((ni as u64) << 32) | VT_NATB, 0]), false)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mk_local_raw(&mut self, uid: u32, ty: ValId, let_val: ValId) -> ValId {
+        let li = self.bank.locals.len() as u32;
+        self.bank.locals.push((uid, ty, let_val));
+        self.bank
+            .push_val(ValRaw([((li as u64) << 32) | VT_NEU, 0]), true)
+    }
+
+    #[inline]
+    pub(crate) fn conv_local(&mut self, depth: u32, dom: ValId) -> ValId {
+        let key = pack_u64(depth, dom);
+        let h = mix64(key);
+        if let Some(&v) = self.wm[2].get_with_hash(h, key) {
+            return v;
+        }
+        let uid = self.next_local_uid;
+        self.next_local_uid += 1;
+        let v = self.mk_local_raw(uid, dom, NONE);
+        self.wm[2].insert_with_hash(h, key, v);
+        v
+    }
+
+    #[inline(always)]
+    pub(crate) fn const_lslice(
+        &mut self,
+        exprs: &ExprArena,
+        levels: &mut LevelArena,
+        sub: SubId,
+        cur: ExprId,
+        ce: ExprEntry,
+    ) -> LSliceId {
+        if ce.w3 == 0 {
+            return EMPTY_LSLICE;
+        }
+        let eff = if (ce.w0 & ((FLAG_HAS_LEVEL_PARAM as u32) << 4)) != 0 {
+            sub
+        } else {
+            SUB_ID
+        };
+        if ce.w3 == 1 {
+            let u = exprs.level_at(ce.w2);
+            let l = if eff == SUB_ID {
+                u
+            } else {
+                self.subs.subst_level(levels, eff, u)
+            };
+            return self.subs.intern_1(l);
+        }
+        let h = hash_u32x2(cur, eff);
+        if let Some(ls) = self.subs.probe_const_ls(h, cur, eff) {
+            return ls;
+        }
+        self.const_lslice_many(exprs, levels, h, eff, cur, ce.w2, ce.w3)
+    }
+
+    #[inline(never)]
+    fn const_lslice_many(
+        &mut self,
+        exprs: &ExprArena,
+        levels: &mut LevelArena,
+        h: u64,
+        eff: SubId,
+        cur: ExprId,
+        w2: u32,
+        w3: u32,
+    ) -> LSliceId {
+        let raw = exprs.level_slice(BankSlice::from_raw(w2, w3));
+        self.subs.subst_slice(h, levels, eff, cur, raw)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_neu(
+        b: &mut ValueBank,
+        head: Head,
+        tw0: u64,
+        st1: u32,
+        len1: u32,
+        sp2: &[ValId],
+    ) -> u32 {
+        let n = len1 as usize + sp2.len();
+        let st = if n == 0 {
+            0
+        } else {
+            let s = b.spines.len() as u32;
+            if len1 != 0 {
+                b.spines
+                    .extend_from_within(st1 as usize..(st1 + len1) as usize);
+            }
+            b.spines.extend_from_slice(sp2);
+            s
+        };
+        let enc = match head {
+            Head::Local(_) => ValRaw([tw0, st as u64]),
+            Head::Const(_, ls) => ValRaw([tw0, pack_u64(ls, st)]),
+            Head::Proj(s, i, x) => {
+                let pid = b.projs.len() as u64;
+                b.projs.push((s, i, x));
+                ValRaw([(pid << 32) | tw0, st as u64])
+            }
+        };
+        b.push_raw(enc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_neu_insert(
+        &mut self,
+        head: Head,
+        tw0: u64,
+        h: u64,
+        st1: u32,
+        len1: u32,
+        sp2: &[ValId],
+    ) -> u32 {
+        let id = Self::alloc_neu(&mut self.bank, head, tw0, st1, len1, sp2);
+        self.it[1].insert_unique(h, id);
+        id
+    }
+
+    pub(crate) fn mk_neu_core(
+        &mut self,
+        head: Head,
+        open_base: bool,
+        st1: u32,
+        len1: u32,
+        sp2: &[ValId],
+    ) -> ValId {
+        let (m, n) = (len1 as usize, len1 as usize + sp2.len());
+        let lbits = (n as u64) << 5;
+        let (tw0, seed) = match head {
+            Head::Local(li) => {
+                let w = ((li as u64) << 32) | lbits | VT_NEU;
+                (w, w)
+            }
+            Head::Const(c, ls) => {
+                let w = ((c as u64) << 32) | lbits | 8 | VT_NEU;
+                (w, w ^ ((ls as u64) << 19))
+            }
+            Head::Proj(s, i, x) => (
+                lbits | 16 | VT_NEU,
+                pack_u64(s, i) ^ ((x as u64) << 17) ^ lbits,
+            ),
+        };
+        let (open, h) = match (len1, sp2) {
+            (0, []) => (open_base, mix64(seed)),
+            (0, &[a0]) => (
+                open_base || (a0 & OPEN_BIT) != 0,
+                hash_u64_pair(seed, a0 as u64),
+            ),
+            (0, &[a0, a1]) => (
+                open_base || ((a0 | a1) & OPEN_BIT) != 0,
+                hash_u64_pair(seed, pack_u64(a0, a1)),
+            ),
+            (0, &[a0, a1, a2]) => (
+                open_base || ((a0 | a1 | a2) & OPEN_BIT) != 0,
+                hash_u64_pair(hash_u64_pair(seed, pack_u64(a0, a1)), a2 as u64),
+            ),
+            (0, &[a0, a1, a2, a3]) => (
+                open_base || ((a0 | a1 | a2 | a3) & OPEN_BIT) != 0,
+                hash_u64_pair(hash_u64_pair(seed, pack_u64(a0, a1)), pack_u64(a2, a3)),
+            ),
+            _ => (
+                open_base || (sp2.iter().fold(0u32, |o, &a| o | a) & OPEN_BIT) != 0,
+                hash_u32_pair_slices(seed, self.bank.spine(st1, len1), sp2),
+            ),
+        };
+        let bank = &self.bank;
+        if let Some(hit) = self.it[1].find_id(h, |sid| {
+            let [w0, w1] = bank.raws[sid as usize].0;
+            let h_ok = match head {
+                Head::Local(_) => w0 == tw0,
+                Head::Const(_, ls) => w0 == tw0 && (w1 >> 32) as u32 == ls,
+                Head::Proj(s, i, x) => {
+                    (w0 as u32) == (tw0 as u32) && bank.projs[(w0 >> 32) as usize] == (s, i, x)
+                }
+            };
+            h_ok && if n == 0 {
+                true
+            } else if m == 0 {
+                crate::level::eq_u32(bank.spine(w1 as u32, n as u32), sp2)
+            } else {
+                let sl = bank.spine(w1 as u32, n as u32);
+                crate::level::eq_u32(&sl[..m], bank.spine(st1, len1))
+                    && crate::level::eq_u32(&sl[m..], sp2)
+            }
+        }) {
+            return hit | if open { OPEN_BIT } else { 0 };
+        }
+        let raw = self.alloc_neu_insert(head, tw0, h, st1, len1, sp2);
+        raw | if open { OPEN_BIT } else { 0 }
+    }
+
+    #[inline]
+    pub(crate) fn mk_neu(&mut self, head: Head, args: &[ValId]) -> ValId {
+        let ob = match head {
+            Head::Local(_) => true,
+            Head::Const(_, _) => false,
+            Head::Proj(_, _, x) => (x & OPEN_BIT) != 0,
+        };
+        self.mk_neu_core(head, ob, 0, 0, args)
+    }
+
+    #[inline]
+    pub(crate) fn mk_const_head(&mut self, cname: NameId, ls: LSliceId) -> ValId {
+        let key = pack_u64(cname, ls);
+        let h = mix64(key);
+        if let Some(&w) = self.wm64[0].get_with_hash(h, key)
+            && (w >> 32) as u32 != NONE
+        {
+            return (w >> 32) as u32;
+        }
+        let v = self.mk_neu(Head::Const(cname, ls), &[]);
+        let e = self.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
+        *e = pack_u64(v, *e as u32);
+        v
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_env(&mut self, env: VEnvId, v: ValId) -> VEnvId {
+        let open = ((env | v) & OPEN_BIT) != 0;
+        let slot = if open { 2 } else { 0 };
+        let (key, h) = ([env, v], hash_u32x2(env, v));
+        if let Some(id) = self.ec2[slot].get_with_hash(h, key) {
+            return id;
+        }
+        self.push_env_miss(env, v, open, slot, h)
+    }
+
+    #[inline(never)]
+    fn push_env_miss(&mut self, env: VEnvId, v: ValId, open: bool, slot: usize, h: u64) -> VEnvId {
+        let VEnvNode(_, _, nbase, meta) = self.bank.venvs[(env & IDX_MASK) as usize];
+        let (base, depth) = if (meta & VENV_FRAME) == 0 && (meta & 0xFFFF) != 0 {
+            (nbase, (meta & 0xFFFF) as u16)
+        } else {
+            (env, 0)
+        };
+        let id = if depth >= 64 {
+            let mut vals = Vec::with_capacity(self.bank.env_size(env) + 1);
+            vals.push(v);
+            let mut cur = env;
+            while cur != EMPTY_VENV {
+                let VEnvNode(a, b, _, cm) = self.bank.venvs[(cur & IDX_MASK) as usize];
+                if (cm & VENV_FRAME) != 0 {
+                    vals.extend_from_slice(&self.bank.frames_buf[a as usize..(a + b) as usize]);
+                    break;
+                }
+                vals.push(a);
+                cur = b;
+            }
+            self.mk_frame_in(&vals, open)
+        } else {
+            let raw = self.bank.venvs.len() as u32;
+            self.bank
+                .venvs
+                .push(VEnvNode(v, env, base, (depth + 1) as u32));
+            raw | if open { OPEN_BIT } else { 0 }
+        };
+        self.ec2[slot].insert_with_hash(h, [env, v], id);
+        id
+    }
+
+    pub(crate) fn mk_frame_in(&mut self, vals: &[ValId], open: bool) -> VEnvId {
+        if vals.is_empty() {
+            return EMPTY_VENV;
+        }
+        let raw = self.it[2].intern_in(
+            &mut self.bank,
+            hash_u32_pair_slices(30, vals, &[]),
+            |b, id| {
+                let VEnvNode(a, len, _, m) = b.venvs[id as usize];
+                (m & VENV_FRAME) != 0 && &b.frames_buf[a as usize..(a + len) as usize] == vals
+            },
+            |b| {
+                let st = b.frames_buf.len() as u32;
+                b.frames_buf.extend_from_slice(vals);
+                let id = b.venvs.len() as u32;
+                b.venvs.push(VEnvNode(st, vals.len() as u32, 0, VENV_FRAME));
+                id
+            },
+        );
+        raw | if open { OPEN_BIT } else { 0 }
+    }
+
+    pub(crate) fn trim_env(&mut self, env: VEnvId, w0: u32, mask: u64) -> Option<VEnvId> {
+        if (w0 >> 8) == 0 || mask == 0 {
+            return Some(EMPTY_VENV);
+        }
+        if mask == u64::MAX {
+            return Some(env);
+        }
+        if mask == 1 {
+            let v0 = self.bank.venv_get(env, 0)?;
+            return Some(self.push_env(EMPTY_VENV, v0));
+        }
+        let n = (64 - mask.leading_zeros()) as usize;
+        if mask.count_ones() as usize == n
+            && self.bank.env_size(env) == n
+            && (self.bank.venvs[(env & IDX_MASK) as usize].3 & 0xFFFF) <= 8
+        {
+            return Some(env);
+        }
+        let h = hash_u64_pair(env as u64, mask);
+        if let Some(id) = self.prunes.get_with_hash(h, (env, mask)) {
+            return Some(id);
+        }
+        let (mut buf, mut open, mut rem, mut cur, mut at) = ([DUMMY_VAL; 64], false, mask, env, 0);
+        while rem != 0 {
+            let bit = rem.trailing_zeros();
+            rem &= rem - 1;
+            let v = self.bank.adv_venv(&mut cur, &mut at, bit)?;
+            buf[bit as usize] = v;
+            open |= (v & OPEN_BIT) != 0;
+        }
+        let framed = self.mk_frame_in(&buf[..n], open);
+        self.prunes.insert_with_hash(h, (env, mask), framed);
+        Some(framed)
+    }
+
+    pub(crate) fn env_projects(&self, a: VEnvId, b: VEnvId, mask: u64) -> Option<bool> {
+        if a == b || mask == 0 {
+            return Some(true);
+        }
+        if mask == u64::MAX {
+            return None;
+        }
+        if (mask & 1) == 0 {
+            let (na, nb) = (
+                self.bank.venvs[(a & IDX_MASK) as usize],
+                self.bank.venvs[(b & IDX_MASK) as usize],
+            );
+            if ((na.3 | nb.3) & VENV_FRAME) == 0
+                && (na.3 & 0xFFFF) != 0
+                && (nb.3 & 0xFFFF) != 0
+                && na.1 == nb.1
+            {
+                return Some(true);
+            }
+        }
+        if (mask & (mask - 1)) == 0 {
+            let i = mask.trailing_zeros();
+            return Some(self.bank.venv_get(a, i) == self.bank.venv_get(b, i));
+        }
+        let (mut rem, mut ca, mut aa, mut cb, mut ab) = (mask, a, 0u32, b, 0u32);
+        while rem != 0 {
+            if ca == cb && aa == ab {
+                return Some(true);
+            }
+            let bit = rem.trailing_zeros();
+            rem &= rem - 1;
+            if self.bank.adv_venv(&mut ca, &mut aa, bit)
+                != self.bank.adv_venv(&mut cb, &mut ab, bit)
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_verdict(&self, t: ValId, s: ValId, typed: bool) -> Option<bool> {
+        let key = pack_sym(t, s);
+        let b = *self.verdicts.get_with_hash(mix64(key), key)?;
+        let (tb, fb) = if typed { (1 | 2, 4) } else { (2, 4 | 8) };
+        if (b & tb) != 0 {
+            Some(true)
+        } else if (b & fb) != 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_verdict(
+        &mut self,
+        deriving: bool,
+        t: ValId,
+        s: ValId,
+        typed: bool,
+        eq: bool,
+    ) {
+        if !eq
+            && (deriving
+                || (self.bank.raw(t).0[0] & 7) == VT_LAM
+                || (self.bank.raw(s).0[0] & 7) == VT_LAM)
+        {
+            return;
+        }
+        let bits = match (typed, eq) {
+            (true, true) => 1u8,
+            (false, true) => 3u8,
+            (true, false) => 12u8,
+            (false, false) => 8u8,
+        };
+        let key = pack_sym(t, s);
+        *self.verdicts.get_or_insert_with_hash(mix64(key), key, || 0) |= bits;
+    }
+
+    pub(crate) fn push_dleaf(&mut self, r: ValId) -> u32 {
+        let mut cnt = 0usize;
+        let nd = if self.bank.template_size(r, &mut cnt) > 256 {
+            DNode::Fail
+        } else {
+            DNode::Leaf(r)
+        };
+        let id = self.dnodes.len() as u32;
+        self.dnodes.push(nd);
+        id
+    }
+
+    pub(crate) fn flush_fvars(&mut self, env: &Environment) {
+        if !self.fvar_decls.is_empty() {
+            self.fvar_base = self.fvar_base.saturating_add(self.fvar_decls.len() as u32);
+            self.fvar_decls.clear();
+        }
+        let prims = (env.nat_verified, env.bool_verified);
+        if self.tainted || self.last_prims != prims || self.fvar_base >= (1 << 29) {
+            self.reset_all();
+            self.last_prims = prims;
+        }
+    }
+
+    pub(crate) fn sync_session(
+        &mut self,
+        env: &Environment,
+        exprs: &mut ExprArena,
+        levels: &mut LevelArena,
+        order_ceiling: u32,
+    ) -> bool {
+        self.derivations = 0;
+        self.flush_fvars(env);
+        let over_q = (exprs.has_base() && exprs.overlay_bytes() >= WORKER_QUOTA_BYTES)
+            || (self.bank.raws.len() > SENTINEL_VALS + 65_536
+                && self.approx_used_bytes() >= WORKER_QUOTA_BYTES);
+        if over_q || order_ceiling < self.last_ceiling || self.next_local_uid >= (1 << 29) {
+            if exprs.has_base() {
+                exprs.reset_worker_overlay();
+                levels.reset_overlay();
+            }
+            self.reset_all();
+            self.last_prims = (env.nat_verified, env.bool_verified);
+        }
+        self.last_ceiling = order_ceiling;
+        over_q
+    }
+
+    pub(crate) fn relevant_mask64(
+        &mut self,
+        env: &Environment,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        (cname, count, typed): (NameId, usize, bool),
+    ) -> u64 {
+        let capped = count.min(64);
+        if local.is_some() {
+            return env.const_relevant_mask64(local, ceil, exprs, cname, capped, typed);
+        }
+        let key = pack_u64(cname, (capped as u32) | (u32::from(typed) << 16));
+        let h = mix64(key);
+        if let Some(&m) = self.wm64[2].get_with_hash(h, key) {
+            return m;
+        }
+        let m = env.const_relevant_mask64(None, ceil, exprs, cname, capped, typed);
+        self.wm64[2].insert_with_hash(h, key, m);
+        m
+    }
+
+    pub(crate) fn mk_proj_val(
+        &mut self,
+        env: &Environment,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        (sname, idx, sv): (NameId, u32, ValId),
+        proj_steps: &mut u64,
+    ) -> ValId {
+        let m = self.bank.memo(sv);
+        let t = if m.whnf != NONE {
+            m.whnf
+        } else if m.whnf_core != NONE {
+            m.whnf_core
+        } else {
+            sv
+        };
+        if let Val::Neu(Head::Const(c, _), st, len) = self.bank.decode(t)
+            && let Some(DeclKind::Constructor { num_params, .. }) =
+                env.lookup_visible(local, ceil, c).map(|i| &i.kind)
+        {
+            let pos = num_params.saturating_add(idx);
+            if pos < len {
+                *proj_steps += 1;
+                return self.bank.spines[(st + pos) as usize];
+            }
+        }
+        self.mk_neu(Head::Proj(sname, idx, sv), &[])
+    }
+
+    pub(crate) fn nat_pred_val(&mut self, env: &Environment, v: ValId) -> Option<ValId> {
+        match self.bank.decode(v) {
+            Val::NatSmall(n) if n > 0 => Some(self.mk_nat_u64(n - 1)),
+            Val::NatBig(ni) => {
+                let p = self.bank.nats[ni as usize].pred_checked()?;
+                Some(self.mk_nat(p))
+            }
+            Val::Neu(Head::Const(c, EMPTY_LSLICE), st, 1)
+                if env.nat_verified && c == env.wk.nat_succ =>
+            {
+                Some(self.bank.spines[st as usize])
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn nat_to_ctor(&mut self, env: &Environment, v: ValId) -> ValId {
+        match self.nat_pred_val(env, v) {
+            Some(p) => self.mk_neu(Head::Const(env.wk.nat_succ, EMPTY_LSLICE), &[p]),
+            None => self.mk_const_head(env.wk.nat_zero, EMPTY_LSLICE),
+        }
+    }
+
+    pub(crate) fn str_to_ctor(
+        &mut self,
+        env: &Environment,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        exprs: &ExprArena,
+        sid: u32,
+    ) -> Option<ValId> {
+        let wk = &env.wk;
+        if !env.nat_verified
+            || [wk.list_cons, wk.list_nil, wk.char_ty]
+                .iter()
+                .any(|&c| env.lookup_visible(local, ceil, c).is_none())
+        {
+            return None;
+        }
+        let s = exprs.string(sid);
+        if !s.is_empty() && env.lookup_visible(local, ceil, wk.char_of_nat).is_none() {
+            return None;
+        }
+        let wrap_c = if env.lookup_visible(local, ceil, wk.string_of_list).is_some() {
+            wk.string_of_list
+        } else if matches!(
+            env.lookup_visible(local, ceil, wk.string_mk)
+                .map(|i| &i.kind),
+            Some(DeclKind::Constructor { num_fields: 1, .. })
+        ) {
+            wk.string_mk
+        } else {
+            return None;
+        };
+        let l0 = self.subs.intern_1(LevelArena::ZERO);
+        let ch_ty = self.mk_const_head(wk.char_ty, EMPTY_LSLICE);
+        let mut out = self.mk_neu(Head::Const(wk.list_nil, l0), &[ch_ty]);
+        for ch in s.chars().rev() {
+            let code = self.mk_nat_u64(ch as u64);
+            let cv = self.mk_neu(Head::Const(wk.char_of_nat, EMPTY_LSLICE), &[code]);
+            out = self.mk_neu(Head::Const(wk.list_cons, l0), &[ch_ty, cv, out]);
+        }
+        Some(self.mk_neu(Head::Const(wrap_c, EMPTY_LSLICE), &[out]))
+    }
+
+    pub(crate) fn check_nat_bin(
+        &self,
+        env: &Environment,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        cname: NameId,
+        st: u32,
+    ) -> Option<(crate::nat::NatOp, ValId, ValId)> {
+        let op = env.nat_binop(cname)?;
+        if (matches!(op, crate::nat::NatOp::Beq | crate::nat::NatOp::Ble) && !env.bool_verified)
+            || !env.valid_nat_def(local, ceil, cname)
+        {
+            return None;
+        }
+        let [a0, a1] = [
+            self.bank.spines[st as usize],
+            self.bank.spines[st as usize + 1],
+        ];
+        for x in [a0, a1] {
+            if matches!(self.bank.decode(x), Val::Neu(Head::Local(li), _, _) if self.bank.locals[li as usize].2 == NONE)
+            {
+                return None;
+            }
+        }
+        Some((op, a0, a1))
+    }
+
+    #[inline(always)]
+    pub(crate) fn store_eval(
+        &mut self,
+        (e, sub, env): (ExprId, SubId, VEnvId),
+        (h_key, ko): (u64, u64),
+        (closed, open_app, no_local): (bool, bool, bool),
+        v: ValId,
+    ) {
+        if closed {
+            if no_local {
+                self.wm[1].insert_with_hash(h_key, pack_u64(e, sub), v);
+            }
+        } else {
+            if ko != u64::MAX {
+                self.ec_open[1].insert_with_hash(h_key, ko, v);
+            }
+            if open_app {
+                self.ecp[1].insert_with_hash(hash_u32x2(e, sub), [e, sub], [env, v]);
+            }
+        }
+    }
+
+    pub(crate) fn probe_open_infer(
+        &mut self,
+        (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
+        h_raw: u64,
+        (open_app, only_ok): (bool, bool),
+        mask: u64,
+    ) -> Option<ValId> {
+        let (ko_raw, ko_env) = (pack_open(e, sub, raw_env), pack_open(e, sub, env));
+        let h_env = if env == raw_env { h_raw } else { mix64(ko_env) };
+        if env != raw_env
+            && ko_env != u64::MAX
+            && let Some(cached) = self.ec_open[0].get_with_hash(h_env, ko_env)
+            && ((cached & CHECKED_BIT) != 0 || only_ok)
+        {
+            if ko_raw != u64::MAX {
+                self.ec_open[0].insert_with_hash(h_raw, ko_raw, cached);
+            }
+            return Some(cached & !CHECKED_BIT);
+        }
+        if open_app {
+            let (kp, hp) = ([e, sub], hash_u32x2(e, sub));
+            if let Some([pe, p_enc]) = self.ecp[0].get_with_hash(hp, kp)
+                && ((p_enc & CHECKED_BIT) != 0 || only_ok)
+                && self.env_projects(pe, env, mask) == Some(true)
+            {
+                if ko_env != u64::MAX {
+                    self.ec_open[0].insert_with_hash(h_env, ko_env, p_enc);
+                }
+                return Some(p_enc & !CHECKED_BIT);
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn store_infer(
+        &mut self,
+        (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
+        h_raw: u64,
+        (closed, open_app, no_local): (bool, bool, bool),
+        enc: u32,
+    ) {
+        if closed {
+            if no_local {
+                let kc = pack_u64(e, sub);
+                let prev = self.wm[0].get_with_hash(h_raw, kc).copied().unwrap_or(0) & CHECKED_BIT;
+                self.wm[0].insert_with_hash(h_raw, kc, enc | prev);
+            }
+            return;
+        }
+        let (ko_raw, ko_env) = (pack_open(e, sub, raw_env), pack_open(e, sub, env));
+        let h_env = if env == raw_env { h_raw } else { mix64(ko_env) };
+        let prev_o = if ko_env != u64::MAX {
+            self.ec_open[0].get_with_hash(h_env, ko_env).unwrap_or(0) & CHECKED_BIT
+        } else {
+            0
+        };
+        let full = enc | prev_o;
+        if ko_env != u64::MAX {
+            self.ec_open[0].insert_with_hash(h_env, ko_env, full);
+        }
+        if env != raw_env && ko_raw != u64::MAX {
+            self.ec_open[0].insert_with_hash(h_raw, ko_raw, full);
+        }
+        if open_app {
+            let (kp, hp) = ([e, sub], hash_u32x2(e, sub));
+            let next = match self.ecp[0].get_with_hash(hp, kp) {
+                Some([pe, ps]) if pe == env => full | (ps & CHECKED_BIT),
+                _ => full,
+            };
+            self.ecp[0].insert_with_hash(hp, kp, [env, next]);
+        }
+    }
+
+    pub(crate) fn prep_derive_ctors(
+        &mut self,
+        env: &Environment,
+        local: Option<&FlatMap<NameId, ConstantInfo>>,
+        ceil: u32,
+        (ind_name, rec_ls, slots_len): (NameId, LSliceId, usize),
+        out: &mut [(NameId, usize); 8],
+    ) -> Option<(LSliceId, usize)> {
+        let ind_info = env.lookup_visible(local, ceil, ind_name)?;
+        let DeclKind::Inductive { ref ctors, .. } = ind_info.kind else {
+            return None;
+        };
+        if ctors.len() > 8 {
+            return None;
+        }
+        let cls = self
+            .subs
+            .strip_motive_level(rec_ls, ind_info.level_params.len())?;
+        for (dst, &c) in out.iter_mut().zip(ctors) {
+            let DeclKind::Constructor {
+                num_params,
+                num_fields,
+                ..
+            } = &env.lookup_visible(local, ceil, c)?.kind
+            else {
+                return None;
+            };
+            let n = (*num_params + *num_fields) as usize;
+            if slots_len + n > 64 {
+                return None;
+            }
+            *dst = (c, n);
+        }
+        Some((cls, ctors.len()))
+    }
+
+    pub(crate) fn step_dbranch(
+        &mut self,
+        env: &Environment,
+        (start, blen): (u32, u16),
+        w: ValId,
+        slot_vals: &mut [ValId; 64],
+    ) -> Option<u32> {
+        let (wc, wls, wlen, pred_or_st) = match self.bank.decode(w) {
+            Val::NatSmall(_) | Val::NatBig(_) if env.nat_verified => {
+                match self.nat_pred_val(env, w) {
+                    Some(pv) => (env.wk.nat_succ, EMPTY_LSLICE, 1u32, Ok(pv)),
+                    None => (env.wk.nat_zero, EMPTY_LSLICE, 0, Ok(NONE)),
+                }
+            }
+            Val::Neu(Head::Const(c, ls), bst, bl) => (c, ls, bl, Err(bst)),
+            _ => return None,
+        };
+        let &(_, bls, nargs, slot0, next) = self.dbranches
+            [start as usize..start as usize + blen as usize]
+            .iter()
+            .find(|b| b.0 == wc)?;
+        if bls != wls || wlen != nargs as u32 {
+            return None;
+        }
+        match pred_or_st {
+            Ok(pv) if pv != NONE => slot_vals[slot0 as usize] = pv,
+            Ok(_) => {}
+            Err(bst) => slot_vals[slot0 as usize..slot0 as usize + wlen as usize]
+                .copy_from_slice(self.bank.spine(bst, wlen)),
+        }
+        Some(next)
+    }
+
+    pub(crate) fn quote_atom(
+        &self,
+        exprs: &mut ExprArena,
+        levels: &LevelArena,
+        v: ValId,
+        depth: u32,
+        binds: &[(u32, u32)],
+    ) -> Option<ExprId> {
+        Some(match self.bank.decode(v) {
+            Val::Sort(l) => exprs.mk_sort(levels, l),
+            Val::NatSmall(n) => exprs.intern_nat(NatLit::Small(n)),
+            Val::NatBig(ni) => exprs.intern_nat(self.bank.nats[ni as usize].clone()),
+            Val::Str(sid) => {
+                let s = String::from(exprs.string(sid));
+                exprs.intern_str(&s)
+            }
+            Val::Neu(Head::Const(cname, ls), _, 0) => {
+                exprs.mk_const(levels, cname, self.subs.slice(ls))
+            }
+            Val::Neu(Head::Local(lidx), _, 0) => {
+                let (uid, _, _) = self.bank.locals[lidx as usize];
+                if (uid & FVAR_UID_BIT) != 0 {
+                    exprs.mk_fvar(uid & !FVAR_UID_BIT)
+                } else if let Some((_, lvl)) = binds.iter().rev().find(|p| p.0 == uid) {
+                    exprs.mk_bvar(depth - 1 - *lvl)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        })
     }
 }

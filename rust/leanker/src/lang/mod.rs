@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Zero-dependency Python 3.12+ `lk` static parser, `dct8::Heap`-backed compilation
+//! Zero-dependency Python 3.12+ `lk` static parser, compilation
 //! scope, and domain-agnostic CIC kernel lowerer.
 
 mod expr_lower;
@@ -12,8 +12,6 @@ mod synth;
 
 use std::collections::HashMap;
 use std::fmt;
-
-use dct8::Heap;
 
 use crate::env::Environment;
 use crate::expr::ExprId;
@@ -98,33 +96,17 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
-/// Parses, lowers, and kernel-typechecks a Python 3.12+ `lk` module inside a single-owner
-/// `dct8::Heap` tracing GC session.
+/// Parses, lowers, and kernel-typechecks a Python 3.12+ `lk` module.
 pub fn compile_module_in_session(
     env: &mut Environment,
-    heap: &mut Heap,
     const_axiom_masks: &mut HashMap<NameId, u32>,
     axiom_names: &mut Vec<String>,
     source: &str,
     mode: CompileMode,
 ) -> Result<CompileReport, CompileError> {
-    let ast_root = heap.scope(|scope| {
-        let tokens = lexer::tokenize(source)?;
-        let parsed = parser::parse_module(&tokens)?;
-        let gc_mod = scope.alloc(parsed);
-        Ok::<_, CompileError>(scope.pin(gc_mod))
-    })?;
-    let module_snapshot = heap.scope(|scope| (*scope.load_root(&ast_root)).clone());
-    let res = lower::lower_module(
-        env,
-        heap,
-        const_axiom_masks,
-        axiom_names,
-        &module_snapshot,
-        mode,
-    );
-    heap.unpin(ast_root);
-    res
+    let tokens = lexer::tokenize(source)?;
+    let parsed = parser::parse_module(&tokens)?;
+    lower::lower_module(env, const_axiom_masks, axiom_names, &parsed, mode)
 }
 
 /// Parses, lowers, and kernel-typechecks a Python 3.12+ `lk` module in `Verify` mode,
@@ -134,11 +116,9 @@ pub fn compile_module_with_masks(
     const_axiom_masks: &mut HashMap<NameId, u32>,
     source: &str,
 ) -> Result<CompileReport, CompileError> {
-    let mut heap = Heap::new();
     let mut axiom_names = env.axiom_names();
     compile_module_in_session(
         env,
-        &mut heap,
         const_axiom_masks,
         &mut axiom_names,
         source,

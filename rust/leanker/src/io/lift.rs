@@ -1561,12 +1561,6 @@ pub fn expr_axiom_mask(env: &Environment, root: ExprId, const_masks: &HashMap<Na
                 stack.push(v);
                 stack.push(b);
             }
-            ExprKind::Subst(inner, eid) => {
-                stack.push(inner);
-                for &sub in env.exprs.env_slice(eid) {
-                    stack.push(sub);
-                }
-            }
         }
     }
     mask

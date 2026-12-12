@@ -8,17 +8,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use flexser::{
     OleanArchive, OleanConstEntry, OleanConstKind, OleanExprStep, OleanHints, OleanLevelStep,
     OleanNameStep, OleanNat, OleanQuotKind, OleanSafety,
 };
+use rayon::ThreadPool;
+use rayon::prelude::*;
 use stria::FlatMap;
-use unipar::UnifiedRuntime;
-use unipar::prelude::*;
 
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, NameArena, RecRule, Reducibility, Safety,
@@ -152,17 +152,7 @@ fn decode_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
 fn olean_nat_to_lit(n: OleanNat) -> NatLit {
     match n {
         OleanNat::Small(v) => NatLit::Small(v),
-        OleanNat::Big(mut limbs) => {
-            while limbs.last() == Some(&0) {
-                limbs.pop();
-            }
-            match limbs.as_slice() {
-                [] => NatLit::Small(0),
-                [lo] => NatLit::Small(u64::from(*lo)),
-                [lo, hi] => NatLit::Small(u64::from(*lo) | (u64::from(*hi) << 32)),
-                _ => NatLit::Big(Arc::from(limbs)),
-            }
-        }
+        OleanNat::Big(limbs) => NatLit::from_u32_limbs(&limbs),
     }
 }
 
@@ -1370,7 +1360,7 @@ fn ingest_olean_module(
                     ));
                 }
                 let mut sorted_inds = inds.clone();
-                sorted_inds.sort_by_key(|(n, _)| {
+                tessera_order::sort_by_key(&mut sorted_inds, |(n, _)| {
                     expected_all
                         .iter()
                         .position(|&x| x == *n)
@@ -1779,9 +1769,9 @@ fn verify_one_olean_deferred<'env>(
 
 fn decl_ns(env: &Environment, mut id: NameId) -> NameId {
     if let crate::env::NameData::Str(p, _) | crate::env::NameData::Num(p, _) = env.names.get(id)
-        && *p != 0
+        && p != 0
     {
-        id = *p;
+        id = p;
     }
     id
 }
@@ -1853,61 +1843,64 @@ fn verify_loaded_modules_with_env(
         w_max = ms;
         agg_counters = tc.counters;
     } else {
-        let rt = UnifiedRuntime::new(workers);
-        let mut order: Vec<usize> = (0..deferred.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            deferred[a]
-                .mod_idx
-                .cmp(&deferred[b].mod_idx)
-                .then_with(|| decl_ns(&env, deferred[a].name).cmp(&decl_ns(&env, deferred[b].name)))
-                .then_with(|| deferred[b].tc_ceiling.cmp(&deferred[a].tc_ceiling))
+        let rt = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers.max(1))
+            .stack_size(16 * 1024 * 1024)
+            .build()
+            .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
+        let order = tessera_order::argsort_by_key(&deferred, |d| {
+            (
+                d.mod_idx,
+                decl_ns(&env, d.name),
+                core::cmp::Reverse(d.tc_ceiling),
+            )
         });
         let batches: Vec<&[usize]> = order.chunks(6).collect();
         let next_b = AtomicUsize::new(0);
         let earliest_err = AtomicUsize::new(usize::MAX);
         let first_err: Mutex<Option<(usize, KernelError)>> = Mutex::new(None);
         let per_w: Mutex<Vec<(f64, TcCounters)>> = Mutex::new(Vec::with_capacity(workers));
-        let slots: Vec<usize> = (0..workers).collect();
-
-        let _ = slots.par_iter().with_min_len(1).try_for_each_on(&rt, |_| {
-            let tw = Instant::now();
-            let mut tc = TypeChecker::new(&env);
-            let mut scratch = WorkerDecodeScratch::default();
-            loop {
-                let bi = next_b.fetch_add(1, Ordering::Relaxed);
-                if bi >= batches.len() {
-                    break;
-                }
-                for &di in batches[bi] {
-                    let d = &deferred[di];
-                    if d.decl_index >= earliest_err.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    if let Err(ke) = verify_one_olean_deferred(
-                        &mut tc,
-                        &mut scratch,
-                        &env,
-                        modules,
-                        &archives,
-                        d,
-                    ) {
-                        let mut guard = first_err.lock().expect("err");
-                        match &*guard {
-                            Some((prev, _)) if *prev <= d.decl_index => {}
-                            _ => {
-                                *guard = Some((d.decl_index, ke));
-                                earliest_err.store(d.decl_index, Ordering::Relaxed);
-                            }
-                        }
+        let _ = rt.install(|| {
+            (0..workers).into_par_iter().try_for_each(|_| {
+                let tw = Instant::now();
+                let mut tc = TypeChecker::new(&env);
+                let mut scratch = WorkerDecodeScratch::default();
+                loop {
+                    let bi = next_b.fetch_add(1, Ordering::Relaxed);
+                    if bi >= batches.len() {
                         break;
                     }
+                    for &di in batches[bi] {
+                        let d = &deferred[di];
+                        if d.decl_index >= earliest_err.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if let Err(ke) = verify_one_olean_deferred(
+                            &mut tc,
+                            &mut scratch,
+                            &env,
+                            modules,
+                            &archives,
+                            d,
+                        ) {
+                            let mut guard = first_err.lock().expect("err");
+                            match &*guard {
+                                Some((prev, _)) if *prev <= d.decl_index => {}
+                                _ => {
+                                    *guard = Some((d.decl_index, ke));
+                                    earliest_err.store(d.decl_index, Ordering::Relaxed);
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
-            }
-            per_w
-                .lock()
-                .expect("stats")
-                .push((tw.elapsed().as_secs_f64() * 1000.0, tc.counters));
-            Ok::<(), ()>(())
+                per_w
+                    .lock()
+                    .expect("stats")
+                    .push((tw.elapsed().as_secs_f64() * 1000.0, tc.counters));
+                Ok::<(), ()>(())
+            })
         });
         if let Some((_, ke)) = first_err.into_inner().expect("err") {
             return Err(ke);
@@ -2441,7 +2434,7 @@ impl ConeBuilder {
         &mut self,
         seeds: Vec<usize>,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         let mut wave: Vec<usize> = Vec::new();
         for mid in seeds {
@@ -2466,10 +2459,8 @@ impl ConeBuilder {
                 let err_mu: Mutex<Option<KernelError>> = Mutex::new(None);
                 let chunk_sz = (tasks.len() / (workers * 4)).clamp(1, 32);
                 let chunks: Vec<&[(usize, String, PathBuf)]> = tasks.chunks(chunk_sz).collect();
-                let _ = chunks
-                    .par_iter()
-                    .with_min_len(1)
-                    .try_for_each_on(rt, |chunk| {
+                let _ = rt.install(|| {
+                    chunks.par_iter().try_for_each(|chunk| {
                         let mut local = Vec::with_capacity(chunk.len());
                         for (m, lbl, can) in *chunk {
                             match extract_public_summary(lbl, can) {
@@ -2484,13 +2475,14 @@ impl ConeBuilder {
                             }
                         }
                         out_mu.lock().expect("out").extend(local);
-                        Ok(())
-                    });
+                        Ok::<(), ()>(())
+                    })
+                });
                 if let Some(ke) = err_mu.into_inner().expect("err") {
                     return Err(ke);
                 }
                 results = out_mu.into_inner().expect("out");
-                results.sort_unstable_by_key(|(m, _)| *m);
+                tessera_order::sort_by_key(&mut results, |(m, _)| *m);
             }
 
             let mut next_wave = Vec::new();
@@ -2557,7 +2549,7 @@ impl ConeBuilder {
         mid: usize,
         is_root: bool,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         if let Some(ref mut act) = self.slots[mid].active {
             if is_root {
@@ -2872,7 +2864,7 @@ impl ConeBuilder {
         from_mid: usize,
         worklist: &mut VecDeque<(usize, u32)>,
         workers: usize,
-        rt: &UnifiedRuntime,
+        rt: &ThreadPool,
     ) -> Result<(), KernelError> {
         let Some(target_mid) = self.resolve_provider(cname, from_mid) else {
             return Ok(());
@@ -2929,7 +2921,11 @@ fn verify_olean_cone(
     } else {
         std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
     };
-    let rt = UnifiedRuntime::new(workers);
+    let rt = rayon::ThreadPoolBuilder::new()
+        .num_threads(workers.max(1))
+        .stack_size(16 * 1024 * 1024)
+        .build()
+        .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
     let mut cb = ConeBuilder {
         env: Environment::new(),
         roots: roots.to_vec(),
@@ -3184,6 +3180,18 @@ pub fn check_path_auto(
     if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
         return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
     }
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && meta.len() <= 8 * 1024 * 1024
+    {
+        let bytes = fs::read(path).map_err(|e| {
+            KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
+        })?;
+        if flexser::is_olean_bytes(&bytes) {
+            return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
+        }
+        return crate::import::check_bytes_auto(&bytes, opts);
+    }
     let mut probe = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
     let mut head_buf = [0u8; 96];
@@ -3215,8 +3223,7 @@ pub fn check_path_auto(
     let file = fs::File::open(path)
         .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
     let file_len = file.metadata().map_or(0, |m| m.len());
-    let reader = std::io::BufReader::with_capacity(4 * 1024 * 1024, file);
-    crate::import::check_ndjson_reader_sized(reader, file_len, opts)
+    crate::import::check_ndjson_file(file, file_len, opts)
 }
 
 /// Decodes top-level `Def`, `Theorem`, `Axiom`, and `Opaque` declarations directly from a binary

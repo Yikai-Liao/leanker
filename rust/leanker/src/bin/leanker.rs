@@ -118,6 +118,9 @@ fn cmd_check(args: &[String]) -> ExitCode {
         eprintln!("error: no input files provided\n{}", usage());
         return ExitCode::from(2);
     }
+    if files.len() == 1 {
+        opts.exit_after_check = true;
+    }
 
     let mut all_ok = true;
     let mut json_entries = Vec::with_capacity(files.len());
@@ -181,6 +184,11 @@ fn cmd_check(args: &[String]) -> ExitCode {
         );
     }
 
+    if opts.exit_after_check {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(if all_ok { 0 } else { 1 });
+    }
     if all_ok {
         ExitCode::SUCCESS
     } else {

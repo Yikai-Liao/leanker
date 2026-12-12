@@ -446,7 +446,6 @@ impl<'a> LowerCtx<'a> {
         let frames = self.binder_frames.clone();
         let using = self.using_dicts.clone();
         let cur_depth = self.depth;
-        let heap = &mut *self.heap;
         self.env.with_scoped_tc(|sess| {
             let mut hyps_bvar: Vec<HypEntry> = Vec::new();
             for (idx, frame) in frames.iter().enumerate() {
@@ -493,8 +492,8 @@ impl<'a> LowerCtx<'a> {
             let res = match solver {
                 "refl" => prove_refl(sess, goal_bvar),
                 "simp" => prove_simp(sess, goal_bvar, &hyps_bvar, &[]),
-                "ring" => prove_ring(sess, heap, goal_bvar, &hyps_bvar),
-                "linarith" => prove_linarith(sess, heap, goal_bvar, &hyps_bvar),
+                "ring" => prove_ring(sess, goal_bvar, &hyps_bvar),
+                "linarith" => prove_linarith(sess, goal_bvar, &hyps_bvar),
                 _ => unreachable!(),
             };
             res.map_err(|se| CompileError::new(Some(sp), se.to_string()))

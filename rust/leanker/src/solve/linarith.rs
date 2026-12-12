@@ -52,7 +52,6 @@ struct FmRow {
 /// Certifies linear inequality, equality (`le_antisymm`), or contradiction goals.
 pub fn prove_linarith(
     tc: &mut ScopedTcSession<'_>,
-    heap: &mut dct8::Heap,
     goal_bvar: ExprId,
     hyps: &[HypEntry],
 ) -> Result<ExprId, SolveError> {
@@ -61,10 +60,10 @@ pub fn prove_linarith(
 
     // 1. Equality goal `lhs == rhs`: try `prove_ring` directly first, then `le_antisymm(lhs <= rhs, rhs <= lhs)`.
     if let Some((_eq_u, ty, lhs, rhs)) = as_eq_open(tc, goal_open) {
-        if let Ok(pf) = prove_ring(tc, heap, goal_bvar, hyps) {
+        if let Ok(pf) = prove_ring(tc, goal_bvar, hyps) {
             return Ok(pf);
         }
-        let mut eng = LinEngine::new(tc, heap, ty, &hyps_open)?;
+        let mut eng = LinEngine::new(tc, ty, &hyps_open)?;
         if let Ok(false_pf) = eng.try_prove_contradiction() {
             let pf_open = mk_false_elim_goal(eng.tc, goal_open, false_pf)?;
             return Ok(eng.tc.close_to_bvars(pf_open));
@@ -80,7 +79,7 @@ pub fn prove_linarith(
 
     // 2. Inequality goal `lhs <= rhs` or `lhs < rhs`.
     if let Some((kind, ty, lhs, rhs)) = match_ineq_open(tc, goal_open) {
-        let mut eng = LinEngine::new(tc, heap, ty, &hyps_open)?;
+        let mut eng = LinEngine::new(tc, ty, &hyps_open)?;
         if let Ok(false_pf) = eng.try_prove_contradiction() {
             let pf_open = mk_false_elim_goal(eng.tc, goal_open, false_pf)?;
             return Ok(eng.tc.close_to_bvars(pf_open));
@@ -94,7 +93,7 @@ pub fn prove_linarith(
 
     // 3. Arbitrary goal (`False` or any `P`) discharged by refuting contradictory linear hypotheses.
     if let Some(ty) = detect_carrier_from_hyps(tc, &hyps_open) {
-        let mut eng = LinEngine::new(tc, heap, ty, &hyps_open)?;
+        let mut eng = LinEngine::new(tc, ty, &hyps_open)?;
         let false_pf = eng.try_prove_contradiction()?;
         let pf_open = mk_false_elim_goal(eng.tc, goal_open, false_pf)?;
         return Ok(eng.tc.close_to_bvars(pf_open));
@@ -107,7 +106,6 @@ pub fn prove_linarith(
 
 struct LinEngine<'a, 'env> {
     tc: &'a mut ScopedTcSession<'env>,
-    heap: &'a mut dct8::Heap,
     ctx: AlgebraicCtx,
     eq_u: LevelId,
     le_pred: Option<ExprId>,
@@ -119,7 +117,6 @@ struct LinEngine<'a, 'env> {
 impl<'a, 'env> LinEngine<'a, 'env> {
     fn new(
         tc: &'a mut ScopedTcSession<'env>,
-        heap: &'a mut dct8::Heap,
         ty: ExprId,
         hyps_open: &[HypEntry],
     ) -> Result<Self, SolveError> {
@@ -129,7 +126,6 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         let ctx = AlgebraicCtx::discover(tc, ty, hyps_open)?;
         let mut eng = Self {
             tc,
-            heap,
             ctx,
             eq_u,
             le_pred: None,
@@ -961,7 +957,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                 ty: self.tc.close_to_bvars(cr_ty),
             });
         }
-        let pf_bvar = prove_ring(self.tc, self.heap, goal_bvar, &ring_hyps)?;
+        let pf_bvar = prove_ring(self.tc, goal_bvar, &ring_hyps)?;
         Ok(self.tc.open_bvars(pf_bvar))
     }
 
@@ -1196,7 +1192,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
 }
 
 fn prune_dominated_rows(mut rows: Vec<FmRow>) -> Vec<FmRow> {
-    rows.sort_by_key(|r| r.origins.len());
+    tessera_order::sort_by_key(&mut rows, |r| r.origins.len());
     let mut kept: Vec<FmRow> = Vec::with_capacity(rows.len());
     'outer: for r in rows {
         for prev in &kept {

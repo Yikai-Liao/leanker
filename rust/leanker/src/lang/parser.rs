@@ -2,18 +2,12 @@
 
 //! Recursive-descent AST parser for the restricted Python 3.12+ `lk` subset.
 
-use dct8::{Trace, Tracer};
-
 use crate::lang::lexer::{Token, TokenKind};
 use crate::lang::{CompileError, Span};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Module {
     pub(crate) items: Vec<Item>,
-}
-
-impl Trace for Module {
-    fn trace(&self, _tracer: &mut Tracer<'_>) {}
 }
 
 #[derive(Clone, Debug)]

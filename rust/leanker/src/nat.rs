@@ -1,29 +1,44 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Arbitrary-precision natural number literals (`NatLit`) matching Lean 4's
-//! kernel `Nat` semantics with zero external bignum crate dependencies.
+//! Arbitrary-precision natural numbers (`NatLit`) over 64-bit limbs with in-place scratch Karatsuba.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-const MAX_ALLOC_BITS: u64 = 1 << 26; // 1 MiB bit cap prevents shift/pow DoS while keeping semantics sound
+thread_local! {
+    static MUL_SCRATCH: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+}
 
-/// Compact small-optimized natural number (`u64` inline, base-$2^{32}$ limbs on overflow).
+const MAX_ALLOC_BITS: u64 = 1 << 26;
+const KARATSUBA_CUTOFF: usize = 16;
+
+/// An arbitrary-precision natural number.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NatLit {
-    /// Fits in 64 bits (`99.99%` of kernel literals).
+    /// A value stored in one limb.
     Small(u64),
-    /// Canonical little-endian base-$2^{32}$ limbs with `limbs.len() >= 3` and `last != 0`.
-    Big(Arc<[u32]>),
+    /// A value stored in little-endian limbs.
+    Big(Arc<Vec<u64>>),
 }
 
 impl NatLit {
-    /// Constant `0`.
+    /// Zero.
     pub const ZERO: Self = Self::Small(0);
-    /// Constant `1`.
+    /// One.
     pub const ONE: Self = Self::Small(1);
 
-    /// Parses a base-10 ASCII digit string into a [`NatLit`].
+    /// Constructs a value from little-endian 32-bit limbs.
+    pub fn from_u32_limbs(limbs: &[u32]) -> Self {
+        Self::from_limbs(
+            limbs
+                .chunks(2)
+                .map(|c| (c[0] as u64) | ((c.get(1).copied().unwrap_or(0) as u64) << 32))
+                .collect(),
+        )
+    }
+
+    /// Parses an unsigned decimal value.
     pub fn from_decimal_str(s: &str) -> Option<Self> {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -31,54 +46,51 @@ impl NatLit {
         if let Ok(v) = s.parse::<u64>() {
             return Some(Self::Small(v));
         }
-        let mut limbs: Vec<u32> = Vec::new();
-        for b in s.bytes() {
-            let digit = (b - b'0') as u64;
-            let mut carry = digit;
-            for limb in &mut limbs {
-                let prod = (*limb as u64) * 10 + carry;
-                *limb = prod as u32;
-                carry = prod >> 32;
+        let mut limbs = Vec::with_capacity(s.len() / 19 + 2);
+        for chunk in s.as_bytes().chunks(19) {
+            let val = chunk
+                .iter()
+                .fold(0u64, |acc, &b| acc * 10 + (b - b'0') as u64);
+            let (mul, mut c) = (10u128.pow(chunk.len() as u32), val as u128);
+            for w in &mut limbs {
+                let p = (*w as u128) * mul + c;
+                (*w, c) = (p as u64, p >> 64);
             }
-            if carry != 0 {
-                limbs.push(carry as u32);
+            if c != 0 {
+                limbs.push(c as u64);
             }
         }
         Some(Self::from_limbs(limbs))
     }
 
-    fn from_limbs(mut limbs: Vec<u32>) -> Self {
+    fn from_limbs(mut limbs: Vec<u64>) -> Self {
         while limbs.last() == Some(&0) {
             limbs.pop();
         }
         match limbs.len() {
             0 => Self::Small(0),
-            1 => Self::Small(limbs[0] as u64),
-            2 => Self::Small((limbs[0] as u64) | ((limbs[1] as u64) << 32)),
-            _ => Self::Big(limbs.into()),
+            1 => Self::Small(limbs[0]),
+            _ => Self::Big(Arc::new(limbs)),
         }
     }
 
-    fn to_limbs(&self) -> Vec<u32> {
+    fn as_limbs<'a>(&'a self, scratch: &'a mut [u64; 1]) -> &'a [u64] {
         match self {
-            Self::Small(0) => Vec::new(),
+            Self::Small(0) => &[],
             Self::Small(v) => {
-                let lo = *v as u32;
-                let hi = (*v >> 32) as u32;
-                if hi == 0 { vec![lo] } else { vec![lo, hi] }
+                scratch[0] = *v;
+                scratch
             }
-            Self::Big(limbs) => limbs.to_vec(),
+            Self::Big(b) => b,
         }
     }
 
-    /// Returns `true` if equal to `0`.
-    #[inline(always)]
+    /// Returns whether the value is zero.
     pub fn is_zero(&self) -> bool {
         matches!(self, Self::Small(0))
     }
 
-    /// Converts to `u64` if `<= u64::MAX`.
-    #[inline(always)]
+    /// Returns the value when it fits in a `u64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Small(v) => Some(*v),
@@ -90,73 +102,61 @@ impl NatLit {
         match self {
             Self::Small(0) => 0,
             Self::Small(v) => 64 - v.leading_zeros() as u64,
-            Self::Big(limbs) => {
-                let top = *limbs.last().unwrap_or(&0);
-                ((limbs.len() - 1) as u64) * 32 + (32 - top.leading_zeros() as u64)
+            Self::Big(b) => {
+                ((b.len() - 1) as u64) * 64 + 64 - b[b.len() - 1].leading_zeros() as u64
             }
         }
     }
 
-    /// Exact total ordering on $\mathbb{N}$.
+    /// Compares natural numbers.
     pub fn cmp_nat(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a.cmp(b),
             (Self::Small(_), Self::Big(_)) => Ordering::Less,
             (Self::Big(_), Self::Small(_)) => Ordering::Greater,
-            (Self::Big(a), Self::Big(b)) => {
-                if a.len() != b.len() {
-                    return a.len().cmp(&b.len());
-                }
-                for (x, y) in a.iter().rev().zip(b.iter().rev()) {
-                    if x != y {
-                        return x.cmp(y);
-                    }
-                }
-                Ordering::Equal
-            }
+            (Self::Big(a), Self::Big(b)) => a
+                .len()
+                .cmp(&b.len())
+                .then_with(|| a.iter().rev().cmp(b.iter().rev())),
         }
     }
 
-    /// Successor `n + 1`.
+    /// Returns the successor.
     pub fn succ(&self) -> Self {
-        self.add(&Self::ONE)
+        match self {
+            Self::Small(v) if *v < u64::MAX => Self::Small(*v + 1),
+            _ => self.add(&Self::ONE),
+        }
     }
 
-    /// Predecessor `n - 1` when `n > 0`.
+    /// Returns the predecessor, or `None` for zero.
     pub fn pred_checked(&self) -> Option<Self> {
-        if self.is_zero() {
-            None
-        } else {
-            Some(self.sub(&Self::ONE))
+        match self {
+            Self::Small(0) => None,
+            Self::Small(v) => Some(Self::Small(*v - 1)),
+            Self::Big(_) => Some(self.sub(&Self::ONE)),
         }
     }
 
-    /// Addition `a + b`.
+    /// Returns the sum.
     pub fn add(&self, rhs: &Self) -> Self {
-        if let (Self::Small(a), Self::Small(b)) = (self, rhs)
-            && let Some(s) = a.checked_add(*b)
-        {
-            return Self::Small(s);
+        if let (Self::Small(a), Self::Small(b)) = (self, rhs) {
+            let s = (*a as u128) + (*b as u128);
+            return if s <= u64::MAX as u128 {
+                Self::Small(s as u64)
+            } else {
+                Self::Big(Arc::new(vec![s as u64, 1]))
+            };
         }
-        let a = self.to_limbs();
-        let b = rhs.to_limbs();
-        let n = a.len().max(b.len());
-        let mut out = Vec::with_capacity(n + 1);
-        let mut carry = 0u64;
-        for i in 0..n {
-            let sum = a.get(i).copied().unwrap_or(0) as u64
-                + b.get(i).copied().unwrap_or(0) as u64
-                + carry;
-            out.push(sum as u32);
-            carry = sum >> 32;
-        }
-        if carry != 0 {
-            out.push(carry as u32);
-        }
+        let (mut sa, mut sb) = ([0], [0]);
+        let (a, b) = (self.as_limbs(&mut sa), rhs.as_limbs(&mut sb));
+        let mut out = vec![0u64; a.len().max(b.len()) + 1];
+        let len = add_into(a, b, &mut out);
+        out.truncate(len);
         Self::from_limbs(out)
     }
 
-    /// Truncating subtraction `a - b` (`0` when `a <= b`, matching `Nat.sub`).
+    /// Returns the difference, saturating at zero.
     pub fn sub(&self, rhs: &Self) -> Self {
         if self.cmp_nat(rhs) != Ordering::Greater {
             return Self::ZERO;
@@ -164,51 +164,69 @@ impl NatLit {
         if let (Self::Small(a), Self::Small(b)) = (self, rhs) {
             return Self::Small(a - b);
         }
-        let a = self.to_limbs();
-        let b = rhs.to_limbs();
-        let mut out = Vec::with_capacity(a.len());
-        let mut borrow = 0i64;
-        for (i, &ai) in a.iter().enumerate() {
-            let diff = (ai as i64) - (b.get(i).copied().unwrap_or(0) as i64) - borrow;
-            if diff < 0 {
-                out.push((diff + (1i64 << 32)) as u32);
-                borrow = 1;
-            } else {
-                out.push(diff as u32);
-                borrow = 0;
-            }
-        }
+        let (mut sa, mut sb) = ([0], [0]);
+        let mut out = self.as_limbs(&mut sa).to_vec();
+        sub_assign(&mut out, rhs.as_limbs(&mut sb));
         Self::from_limbs(out)
     }
 
-    /// Multiplication `a * b`.
+    /// Returns the product.
     pub fn mul(&self, rhs: &Self) -> Self {
         if self.is_zero() || rhs.is_zero() {
             return Self::ZERO;
         }
-        if let (Self::Small(a), Self::Small(b)) = (self, rhs)
-            && let Some(p) = a.checked_mul(*b)
-        {
-            return Self::Small(p);
+        if *self == Self::ONE {
+            return rhs.clone();
         }
-        let a = self.to_limbs();
-        let b = rhs.to_limbs();
-        let mut out = vec![0u32; a.len() + b.len()];
-        for (i, &ai) in a.iter().enumerate() {
-            let mut carry = 0u64;
-            for (j, &bj) in b.iter().enumerate() {
-                let prod = (ai as u64) * (bj as u64) + (out[i + j] as u64) + carry;
-                out[i + j] = prod as u32;
-                carry = prod >> 32;
+        if *rhs == Self::ONE {
+            return self.clone();
+        }
+        if let (Self::Small(a), Self::Small(b)) = (self, rhs) {
+            let p = (*a as u128) * (*b as u128);
+            return if p <= u64::MAX as u128 {
+                Self::Small(p as u64)
+            } else {
+                Self::Big(Arc::new(vec![p as u64, (p >> 64) as u64]))
+            };
+        }
+        let (mut sa, mut sb) = ([0], [0]);
+        let (a, b) = (self.as_limbs(&mut sa), rhs.as_limbs(&mut sb));
+        if a.len() == 1 || b.len() == 1 {
+            let (big, k) = if a.len() == 1 {
+                (b, a[0] as u128)
+            } else {
+                (a, b[0] as u128)
+            };
+            let (mut out, mut c) = (Vec::with_capacity(big.len() + 1), 0u128);
+            for &w in big {
+                let p = (w as u128) * k + c;
+                out.push(p as u64);
+                c = p >> 64;
             }
-            out[i + b.len()] = carry as u32;
+            if c != 0 {
+                out.push(c as u64);
+            }
+            return Self::from_limbs(out);
+        }
+        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+        let mut out = vec![0u64; long.len() + short.len()];
+        if short.len() < KARATSUBA_CUTOFF {
+            mul_base(long, short, &mut out);
+        } else {
+            let need = 6 * long.len() + 256;
+            let mut scratch = MUL_SCRATCH.with(|c| c.take());
+            if scratch.len() < need {
+                scratch.resize(need, 0);
+            }
+            mul_into(long, short, &mut out, &mut scratch[..need]);
+            if scratch.capacity() <= 262_144 {
+                MUL_SCRATCH.with(|c| c.set(scratch));
+            }
         }
         Self::from_limbs(out)
     }
 
-    /// Division and remainder `(q, r)` with `a / 0 = 0` and `a % 0 = a` per Lean `Nat`.
-    /// Uses single-pass `u128` division for 64-bit divisors and in-place base-$2^{32}$
-    /// Knuth Algorithm D for multi-limb divisors (zero per-bit heap allocations).
+    /// Returns the quotient and remainder, with zero division returning zero and the dividend.
     pub fn div_rem(&self, rhs: &Self) -> (Self, Self) {
         if rhs.is_zero() {
             return (Self::ZERO, self.clone());
@@ -221,139 +239,84 @@ impl NatLit {
             Ordering::Equal => return (Self::ONE, Self::ZERO),
             Ordering::Greater => {}
         }
-        let u_raw = self.to_limbs();
-        if let Self::Small(d) = *rhs
-            && d <= u32::MAX as u64
-        {
-            let div = d;
-            let mut q = vec![0u32; u_raw.len()];
-            let mut rem = 0u64;
-            for i in (0..u_raw.len()).rev() {
-                let cur = (rem << 32) | (u_raw[i] as u64);
-                q[i] = (cur / div) as u32;
-                rem = cur % div;
+        if let (Self::Big(u), Self::Small(d)) = (self, rhs) {
+            let (d128, mut q, mut rem) = (*d as u128, vec![0u64; u.len()], 0u128);
+            for i in (0..u.len()).rev() {
+                let cur = (rem << 64) | (u[i] as u128);
+                (q[i], rem) = ((cur / d128) as u64, cur % d128);
             }
-            return (Self::from_limbs(q), Self::Small(rem));
+            return (Self::from_limbs(q), Self::Small(rem as u64));
         }
-
-        // Knuth Algorithm D in base B = 2^32 (n >= 2)
-        let v_raw = rhs.to_limbs();
-        let n = v_raw.len();
-        debug_assert!(n >= 2 && u_raw.len() >= n);
-        let m = u_raw.len() - n;
-        let shift = v_raw[n - 1].leading_zeros();
-
-        let mut v = vec![0u32; n];
-        if shift == 0 {
-            v.copy_from_slice(&v_raw);
-        } else {
-            let mut carry = 0u32;
-            for i in 0..n {
-                v[i] = (v_raw[i] << shift) | carry;
-                carry = v_raw[i] >> (32 - shift);
+        let (mut sa, mut sb) = ([0], [0]);
+        let (ur, vr) = (
+            to_u32(self.as_limbs(&mut sa)),
+            to_u32(rhs.as_limbs(&mut sb)),
+        );
+        let (n, m, shift) = (
+            vr.len(),
+            ur.len() - vr.len(),
+            vr.last().unwrap().leading_zeros(),
+        );
+        let norm = |src: &[u32], extra: bool| {
+            let mut dst = vec![0u32; src.len() + usize::from(extra)];
+            if shift == 0 {
+                dst[..src.len()].copy_from_slice(src);
+            } else {
+                let mut c = 0u32;
+                for (i, &w) in src.iter().enumerate() {
+                    (dst[i], c) = ((w << shift) | c, w >> (32 - shift));
+                }
+                if extra {
+                    dst[src.len()] = c;
+                }
             }
-        }
-
-        let mut u = vec![0u32; u_raw.len() + 1];
-        if shift == 0 {
-            u[..u_raw.len()].copy_from_slice(&u_raw);
-        } else {
-            let mut carry = 0u32;
-            for i in 0..u_raw.len() {
-                u[i] = (u_raw[i] << shift) | carry;
-                carry = u_raw[i] >> (32 - shift);
-            }
-            u[u_raw.len()] = carry;
-        }
-
-        let mut q = vec![0u32; m + 1];
-        let vn1 = v[n - 1] as u64;
-        let vn2 = v[n - 2] as u64;
-        const BASE: u64 = 1u64 << 32;
-
+            dst
+        };
+        let (v, mut u, mut q) = (norm(&vr, false), norm(&ur, true), vec![0u32; m + 1]);
+        let (vn1, vn2) = (v[n - 1] as u64, v[n - 2] as u64);
+        const B: u64 = 1u64 << 32;
         for j in (0..=m).rev() {
-            let dividend = ((u[j + n] as u64) << 32) | (u[j + n - 1] as u64);
-            let mut qhat = dividend / vn1;
-            let mut rhat = dividend % vn1;
-            while qhat >= BASE || (qhat * vn2 > (rhat << 32) + (u[j + n - 2] as u64)) {
-                qhat -= 1;
-                rhat += vn1;
-                if rhat >= BASE {
+            let divd = ((u[j + n] as u64) << 32) | (u[j + n - 1] as u64);
+            let (mut qhat, mut rhat) = (divd / vn1, divd % vn1);
+            while qhat >= B || qhat * vn2 > (rhat << 32) + (u[j + n - 2] as u64) {
+                (qhat, rhat) = (qhat - 1, rhat + vn1);
+                if rhat >= B {
                     break;
                 }
             }
-
-            // Multiply and subtract: u[j..=j+n] -= qhat * v[0..n]
             let mut borrow = 0i64;
             for i in 0..n {
                 let p = qhat * (v[i] as u64);
-                let sub = (u[j + i] as i64) - ((p & 0xFFFF_FFFF) as i64) - borrow;
-                u[j + i] = sub as u32;
-                borrow = ((p >> 32) as i64) - (sub >> 32);
+                let s = (u[j + i] as i64) - ((p & 0xFFFF_FFFF) as i64) - borrow;
+                (u[j + i], borrow) = (s as u32, ((p >> 32) as i64) - (s >> 32));
             }
-            let sub_top = (u[j + n] as i64) - borrow;
-            u[j + n] = sub_top as u32;
-
-            if sub_top < 0 {
+            let top = (u[j + n] as i64) - borrow;
+            u[j + n] = top as u32;
+            if top < 0 {
                 qhat -= 1;
-                let mut carry = 0u64;
+                let mut c = 0u64;
                 for i in 0..n {
-                    let sum = (u[j + i] as u64) + (v[i] as u64) + carry;
-                    u[j + i] = sum as u32;
-                    carry = sum >> 32;
+                    let s = (u[j + i] as u64) + (v[i] as u64) + c;
+                    (u[j + i], c) = (s as u32, s >> 32);
                 }
-                u[j + n] = u[j + n].wrapping_add(carry as u32);
+                u[j + n] = u[j + n].wrapping_add(c as u32);
             }
             q[j] = qhat as u32;
         }
-
-        // Unnormalize remainder u[0..n]
-        let mut r = vec![0u32; n];
-        if shift == 0 {
-            r.copy_from_slice(&u[..n]);
-        } else {
+        if shift != 0 {
             for i in 0..n {
-                let lo = u[i] >> shift;
-                let hi = if i + 1 < n {
-                    u[i + 1] << (32 - shift)
-                } else {
-                    0
-                };
-                r[i] = lo | hi;
+                u[i] = (u[i] >> shift)
+                    | if i + 1 < n {
+                        u[i + 1] << (32 - shift)
+                    } else {
+                        0
+                    };
             }
         }
-        (Self::from_limbs(q), Self::from_limbs(r))
+        (Self::from_u32_limbs(&q), Self::from_u32_limbs(&u[..n]))
     }
 
-    fn shl_small(&self, bits: u32) -> Self {
-        if self.is_zero() || bits == 0 {
-            return self.clone();
-        }
-        if let Self::Small(v) = self
-            && bits < 64
-            && (*v >> (64 - bits)) == 0
-        {
-            return Self::Small(*v << bits);
-        }
-        let a = self.to_limbs();
-        let word_shift = (bits / 32) as usize;
-        let bit_shift = bits % 32;
-        let mut out = vec![0u32; a.len() + word_shift + 1];
-        if bit_shift == 0 {
-            out[word_shift..word_shift + a.len()].copy_from_slice(&a);
-        } else {
-            let mut carry = 0u32;
-            for (i, &w) in a.iter().enumerate() {
-                out[word_shift + i] = (w << bit_shift) | carry;
-                carry = w >> (32 - bit_shift);
-            }
-            out[word_shift + a.len()] = carry;
-        }
-        Self::from_limbs(out)
-    }
-
-    /// Left shift `a <<< b`. Notice `0 <<< huge == 0` unconditionally (`nat-shift-huge`),
-    /// whereas `a > 0` with astronomical `b` returns `None` (stays stuck without OOM).
+    /// Shifts left, subject to the allocation limit.
     pub fn shl(&self, rhs: &Self) -> Option<Self> {
         if self.is_zero() {
             return Some(Self::ZERO);
@@ -362,58 +325,86 @@ impl NatLit {
         if shift > MAX_ALLOC_BITS || self.bit_len().saturating_add(shift) > MAX_ALLOC_BITS {
             return None;
         }
-        Some(self.shl_small(shift as u32))
+        if shift == 0 {
+            return Some(self.clone());
+        }
+        if let Self::Small(v) = self
+            && shift < 64
+            && (*v >> (64 - shift)) == 0
+        {
+            return Some(Self::Small(*v << shift));
+        }
+        let mut sa = [0];
+        let a = self.as_limbs(&mut sa);
+        let (ws, bs) = ((shift / 64) as usize, (shift % 64) as u32);
+        let mut out = vec![0u64; a.len() + ws + 1];
+        if bs == 0 {
+            out[ws..ws + a.len()].copy_from_slice(a);
+        } else {
+            let mut c = 0u64;
+            for (i, &w) in a.iter().enumerate() {
+                (out[ws + i], c) = ((w << bs) | c, w >> (64 - bs));
+            }
+            out[ws + a.len()] = c;
+        }
+        Some(Self::from_limbs(out))
     }
 
-    /// Right shift `a >>> b` (`0` whenever `b >= bit_len(a)`).
-    pub fn shr(&self, rhs: &Self) -> Self {
-        if self.is_zero() {
-            return Self::ZERO;
+    pub(crate) fn shr_u64(&self, shift: u64) -> u64 {
+        if self.is_zero() || shift >= self.bit_len() {
+            return 0;
         }
+        if let Self::Small(v) = self {
+            return *v >> shift;
+        }
+        let mut sa = [0];
+        let a = self.as_limbs(&mut sa);
+        let (ws, bs) = ((shift / 64) as usize, (shift % 64) as u32);
+        if bs == 0 {
+            a[ws]
+        } else {
+            (a[ws] >> bs) | a.get(ws + 1).map_or(0, |&w| w << (64 - bs))
+        }
+    }
+
+    /// Shifts right.
+    pub fn shr(&self, rhs: &Self) -> Self {
         let Some(shift) = rhs.as_u64() else {
             return Self::ZERO;
         };
-        if shift >= self.bit_len() {
+        if self.is_zero() || shift >= self.bit_len() {
             return Self::ZERO;
         }
         if let Self::Small(v) = self {
             return Self::Small(*v >> shift);
         }
-        let a = self.to_limbs();
-        let word_shift = (shift / 32) as usize;
-        let bit_shift = (shift % 32) as u32;
-        let mut out = vec![0u32; a.len() - word_shift];
-        if bit_shift == 0 {
-            out.copy_from_slice(&a[word_shift..]);
+        let mut sa = [0];
+        let a = self.as_limbs(&mut sa);
+        let (ws, bs) = ((shift / 64) as usize, (shift % 64) as u32);
+        let mut out = vec![0u64; a.len() - ws];
+        if bs == 0 {
+            out.copy_from_slice(&a[ws..]);
         } else {
             for i in 0..out.len() {
-                let lo = a[word_shift + i] >> bit_shift;
-                let hi = a
-                    .get(word_shift + i + 1)
-                    .map_or(0, |&w| w << (32 - bit_shift));
-                out[i] = lo | hi;
+                out[i] = (a[ws + i] >> bs) | a.get(ws + i + 1).map_or(0, |&w| w << (64 - bs));
             }
         }
         Self::from_limbs(out)
     }
 
-    /// Exponentiation `a ^ b` (`_ ^ 0 = 1`; guarded against >1 MiB bit explosion).
+    /// Raises the value to a power, subject to the allocation limit.
     pub fn pow(&self, exp: &Self) -> Option<Self> {
         if exp.is_zero() {
             return Some(Self::ONE);
         }
-        if self.is_zero() {
-            return Some(Self::ZERO);
-        }
-        if *self == Self::ONE {
-            return Some(Self::ONE);
+        if self.is_zero() || *self == Self::ONE {
+            return Some(self.clone());
         }
         let mut e = exp.as_u64()?;
-        if (self.bit_len().saturating_sub(1)).saturating_mul(e) > MAX_ALLOC_BITS {
+        if self.bit_len().saturating_sub(1).saturating_mul(e) > MAX_ALLOC_BITS {
             return None;
         }
-        let mut base = self.clone();
-        let mut acc = Self::ONE;
+        let (mut base, mut acc) = (self.clone(), Self::ONE);
         while e > 0 {
             if (e & 1) != 0 {
                 acc = acc.mul(&base);
@@ -426,35 +417,287 @@ impl NatLit {
         Some(acc)
     }
 
-    /// Euclidean GCD `Nat.gcd a b`.
+    /// Returns the greatest common divisor.
     pub fn gcd(&self, rhs: &Self) -> Self {
-        let mut a = self.clone();
-        let mut b = rhs.clone();
+        let (mut a, mut b) = (self.clone(), rhs.clone());
         while !b.is_zero() {
-            let (_, r) = a.div_rem(&b);
-            a = b;
-            b = r;
+            let r = a.div_rem(&b).1;
+            (a, b) = (b, r);
         }
         a
     }
 
-    /// Bitwise operation over `u32` limbs (`land`, `lor`, `xor`).
-    pub fn bitwise(&self, rhs: &Self, op: fn(u32, u32) -> u32) -> Self {
+    /// Applies a limb-wise bitwise operation.
+    #[inline]
+    pub fn bitwise(&self, rhs: &Self, op: impl Fn(u64, u64) -> u64) -> Self {
         if let (Self::Small(a), Self::Small(b)) = (self, rhs) {
-            let lo = op(*a as u32, *b as u32) as u64;
-            let hi = op((*a >> 32) as u32, (*b >> 32) as u32) as u64;
-            return Self::Small(lo | (hi << 32));
+            return Self::Small(op(*a, *b));
         }
-        let a = self.to_limbs();
-        let b = rhs.to_limbs();
-        let n = a.len().max(b.len());
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(op(
-                a.get(i).copied().unwrap_or(0),
-                b.get(i).copied().unwrap_or(0),
-            ));
+        let (mut sa, mut sb) = ([0], [0]);
+        let (a, b) = (self.as_limbs(&mut sa), rhs.as_limbs(&mut sb));
+        if op(1, 0) == 0 && op(0, 1) == 0 {
+            let mut top = a.len().min(b.len());
+            while top > 0 && op(a[top - 1], b[top - 1]) == 0 {
+                top -= 1;
+            }
+            return match top {
+                0 => Self::ZERO,
+                1 => Self::Small(op(a[0], b[0])),
+                _ => Self::Big(Arc::new(
+                    a[..top]
+                        .iter()
+                        .zip(&b[..top])
+                        .map(|(&x, &y)| op(x, y))
+                        .collect(),
+                )),
+            };
+        }
+        let (long, short, flip) = if a.len() >= b.len() {
+            (a, b, false)
+        } else {
+            (b, a, true)
+        };
+        let mut out = long.to_vec();
+        let tz = if op(1, 0) == 1 && op(0, 1) == 1 && op(0, 0) == 0 {
+            short.iter().position(|&w| w != 0).unwrap_or(short.len())
+        } else {
+            0
+        };
+        for (dst, &sw) in out[tz..short.len()].iter_mut().zip(&short[tz..]) {
+            *dst = if flip { op(sw, *dst) } else { op(*dst, sw) };
         }
         Self::from_limbs(out)
+    }
+}
+
+fn trim(mut s: &[u64]) -> &[u64] {
+    while s.last() == Some(&0) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn add_into(a: &[u64], b: &[u64], out: &mut [u64]) -> usize {
+    let (a, b) = (trim(a), trim(b));
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if b.is_empty() {
+        out[..a.len()].copy_from_slice(a);
+        return a.len();
+    }
+    let tz = b.iter().position(|&w| w != 0).unwrap_or(b.len());
+    out[..tz].copy_from_slice(&a[..tz]);
+    let mut c = 0u128;
+    for i in tz..b.len() {
+        let s = (a[i] as u128) + (b[i] as u128) + c;
+        (out[i], c) = (s as u64, s >> 64);
+    }
+    let mut i = b.len();
+    while i < a.len() && c != 0 {
+        let s = (a[i] as u128) + c;
+        (out[i], c, i) = (s as u64, s >> 64, i + 1);
+    }
+    if i < a.len() {
+        out[i..a.len()].copy_from_slice(&a[i..]);
+        a.len()
+    } else if c != 0 {
+        out[i] = c as u64;
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn sub_assign(a: &mut [u64], b: &[u64]) {
+    let (bt, mut borrow) = (trim(b), false);
+    for (ai, &bi) in a.iter_mut().zip(bt) {
+        let (d1, o1) = ai.overflowing_sub(bi);
+        let (d2, o2) = d1.overflowing_sub(u64::from(borrow));
+        (*ai, borrow) = (d2, o1 || o2);
+    }
+    for ai in a.iter_mut().skip(bt.len()) {
+        if !borrow {
+            break;
+        }
+        (*ai, borrow) = ai.overflowing_sub(1);
+    }
+}
+
+fn mul_base(a: &[u64], b: &[u64], out: &mut [u64]) {
+    out.fill(0);
+    for (i, &ai) in a.iter().enumerate() {
+        if ai == 0 {
+            continue;
+        }
+        let (mut c, ai128) = (0u128, ai as u128);
+        for (j, &bj) in b.iter().enumerate() {
+            let p = ai128 * (bj as u128) + (out[i + j] as u128) + c;
+            (out[i + j], c) = (p as u64, p >> 64);
+        }
+        out[i + b.len()] = c as u64;
+    }
+}
+
+fn mul_into(a_in: &[u64], b_in: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    out.fill(0);
+    let (a, b) = (trim(a_in), trim(b_in));
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    let (a, b) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if b.len() < KARATSUBA_CUTOFF {
+        mul_base(a, b, &mut out[..a.len() + b.len()]);
+        return;
+    }
+    let m = a.len() / 2;
+    let ((a0, a1), (b0, b1)) = (a.split_at(m), b.split_at(m.min(b.len())));
+    let z0_end = m + b0.len();
+    mul_into(a0, b0, &mut out[..z0_end], scratch);
+    let z2_len = if b1.is_empty() {
+        0
+    } else {
+        a1.len() + b1.len()
+    };
+    if z2_len > 0 {
+        mul_into(a1, b1, &mut out[2 * m..2 * m + z2_len], scratch);
+    }
+    let (sa_cap, sb_cap) = (m.max(a1.len()) + 1, b0.len().max(b1.len()) + 1);
+    let (sa_buf, rest1) = scratch.split_at_mut(sa_cap);
+    let (sb_buf, rest2) = rest1.split_at_mut(sb_cap);
+    let (sa_len, sb_len) = (add_into(a0, a1, sa_buf), add_into(b0, b1, sb_buf));
+    let (z1_buf, next_scratch) = rest2.split_at_mut(sa_len + sb_len);
+    mul_into(&sa_buf[..sa_len], &sb_buf[..sb_len], z1_buf, next_scratch);
+    sub_assign(z1_buf, &out[..z0_end]);
+    if z2_len > 0 {
+        sub_assign(z1_buf, &out[2 * m..2 * m + z2_len]);
+    }
+    let (mut c, z1_t) = (0u128, trim(z1_buf));
+    for (i, &w) in z1_t.iter().enumerate() {
+        let s = (out[m + i] as u128) + (w as u128) + c;
+        (out[m + i], c) = (s as u64, s >> 64);
+    }
+    let mut k = m + z1_t.len();
+    while c != 0 {
+        let s = (out[k] as u128) + c;
+        (out[k], c, k) = (s as u64, s >> 64, k + 1);
+    }
+}
+
+fn to_u32(s: &[u64]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(s.len() * 2);
+    for &w in s {
+        out.extend([w as u32, (w >> 32) as u32]);
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatOp {
+    Add,
+    Sub,
+    Mul,
+    Pow,
+    Div,
+    Mod,
+    Gcd,
+    Land,
+    Lor,
+    Xor,
+    Shl,
+    Shr,
+    Beq,
+    Ble,
+}
+
+impl NatLit {
+    pub(crate) fn eval_binop(&self, op: NatOp, rhs: &Self) -> Option<Result<Self, bool>> {
+        if let (&Self::Small(a), &Self::Small(b)) = (self, rhs) {
+            match op {
+                NatOp::Beq => return Some(Err(a == b)),
+                NatOp::Ble => return Some(Err(a <= b)),
+                NatOp::Add => {
+                    if let Some(u) = a.checked_add(b) {
+                        return Some(Ok(Self::Small(u)));
+                    }
+                }
+                NatOp::Sub => return Some(Ok(Self::Small(a.saturating_sub(b)))),
+                NatOp::Mul => {
+                    if let Some(u) = a.checked_mul(b) {
+                        return Some(Ok(Self::Small(u)));
+                    }
+                }
+                NatOp::Div => return Some(Ok(Self::Small(a.checked_div(b).unwrap_or(0)))),
+                NatOp::Mod => return Some(Ok(Self::Small(a.checked_rem(b).unwrap_or(a)))),
+                NatOp::Land => return Some(Ok(Self::Small(a & b))),
+                NatOp::Lor => return Some(Ok(Self::Small(a | b))),
+                NatOp::Xor => return Some(Ok(Self::Small(a ^ b))),
+                NatOp::Shr => return Some(Ok(Self::Small(if b >= 64 { 0 } else { a >> b }))),
+                _ => {}
+            }
+        }
+        Some(match op {
+            NatOp::Beq => Err(self == rhs),
+            NatOp::Ble => Err(self.cmp_nat(rhs) != Ordering::Greater),
+            NatOp::Add => Ok(self.add(rhs)),
+            NatOp::Sub => Ok(self.sub(rhs)),
+            NatOp::Mul => Ok(self.mul(rhs)),
+            NatOp::Pow => Ok(self.pow(rhs)?),
+            NatOp::Div => Ok(self.div_rem(rhs).0),
+            NatOp::Mod => Ok(self.div_rem(rhs).1),
+            NatOp::Gcd => Ok(self.gcd(rhs)),
+            NatOp::Land => Ok(self.bitwise(rhs, |a, b| a & b)),
+            NatOp::Lor => Ok(self.bitwise(rhs, |a, b| a | b)),
+            NatOp::Xor => Ok(self.bitwise(rhs, |a, b| a ^ b)),
+            NatOp::Shl => Ok(self.shl(rhs)?),
+            NatOp::Shr => Ok(self.shr(rhs)),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn eval_pool_succ(x: Result<u64, u32>, pool: &[Self]) -> Result<u64, Self> {
+        match x {
+            Ok(n) => n.checked_add(1).ok_or_else(|| Self::Small(n).succ()),
+            Err(ni) => Err(pool[ni as usize].succ()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eval_pool_shr_land(
+        x: Result<u64, u32>,
+        sh: u64,
+        mask: u64,
+        pool: &[Self],
+    ) -> Option<u64> {
+        match x {
+            Err(bni) => Some(pool[bni as usize].shr_u64(sh) & mask),
+            Ok(_) => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn eval_pool_bin(
+        op: NatOp,
+        lhs: Result<u64, u32>,
+        rhs: Result<u64, u32>,
+        pool: &[Self],
+    ) -> Option<Result<Self, bool>> {
+        let (sl, sr);
+        let ll = match lhs {
+            Ok(n) => {
+                sl = Self::Small(n);
+                &sl
+            }
+            Err(ni) => &pool[ni as usize],
+        };
+        let rl = match rhs {
+            Ok(n) => {
+                sr = Self::Small(n);
+                &sr
+            }
+            Err(ni) => &pool[ni as usize],
+        };
+        ll.eval_binop(op, rl)
     }
 }

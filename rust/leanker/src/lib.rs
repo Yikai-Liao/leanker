@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 //! `leanker`: Invisible-bedrock Lean 4 formal verification kernel built on
-//! `dct8` (Layer 0 arenas), `stria` (64B SIMD `InternTable`/`FlatMap`),
+//! `stria` (64B SIMD `InternTable`/`FlatMap`),
 //! `flexser` (zero-staging SIMD NDJSON + 8B-aligned columnar `.leanker` frames),
-//! and `unipar` (work-stealing parallel runtime).
+//! `rayon` (work-stealing parallel runtime), and `tessera-order` (stable radix ordering).
 
 pub mod driver;
 pub mod env;
@@ -24,7 +24,7 @@ pub use env::{
     ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, NameArena, NameData,
     ParamMeta, QuotKind, RecRule, Reducibility, Safety,
 };
-pub use expr::{BinderInfo, EnvId, ExprArena, ExprId, ExprKind, FVarId};
+pub use expr::{BankSlice, BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,

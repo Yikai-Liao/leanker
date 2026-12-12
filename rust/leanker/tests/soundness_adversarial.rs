@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #![forbid(unsafe_code)]
 
-//! 5-category Must-Reject adversarial soundness suite and `dct8::Heap` certifying
+//! 5-category Must-Reject adversarial soundness suite and certifying
 //! solver (`ring`, `linarith`, `simp`), `lk.Struct` / `match`, and `EnvMark` tests.
 
 use std::collections::HashMap;
 
-use dct8::{Heap, HeapOptions};
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
 use leanker::lang::{CompileMode, TODO_HOLE_BIT, compile_module, compile_module_in_session};
 use leanker::{
@@ -641,12 +640,10 @@ def todo_bogus(a: lk.Nat, b: lk.Nat) -> lk.Prop:
 "#;
 
     // 1. Strict `Verify` mode MUST reject `lk.todo()` and roll back cleanly.
-    let mut heap = Heap::new();
     let mut masks = HashMap::new();
     let mut ax_names = Vec::new();
     let err = compile_module_in_session(
         &mut env,
-        &mut heap,
         &mut masks,
         &mut ax_names,
         src,
@@ -676,7 +673,6 @@ def todo_downstream(a: lk.Nat, b: lk.Nat) -> lk.Prop:
 "#;
     let compiled = compile_module_in_session(
         &mut env,
-        &mut heap,
         &mut masks,
         &mut ax_names,
         src_chain,
@@ -704,7 +700,6 @@ def todo_downstream(a: lk.Nat, b: lk.Nat) -> lk.Prop:
 #[test]
 fn cat1_unauthorized_axiom_and_missing_constant_detected() {
     let mut env = build_algebraic_test_env();
-    let mut heap = Heap::new();
     let mut masks = HashMap::new();
     let mut ax_names = Vec::new();
     let smuggle_src = r#"
@@ -721,7 +716,6 @@ def fake_false() -> lk.Prop:
 "#;
     compile_module_in_session(
         &mut env,
-        &mut heap,
         &mut masks,
         &mut ax_names,
         smuggle_src,
@@ -1041,15 +1035,13 @@ class TempPair(lk.Struct):
 }
 
 // ============================================================================
-// Positive Certifying Suite: `dct8::Heap` GC-backed `ring`, `linarith`, `simp`,
+// Positive Certifying Suite: certifying `ring`, `linarith`, `simp`,
 // `lk.Struct` projections, and `type ... match/case`
 // ============================================================================
 
 #[test]
 fn positive_solvers_struct_and_match_under_dct8_gc_pressure() {
     let mut env = build_comm_ring_test_env();
-    let _ = core::mem::size_of::<HeapOptions>();
-    let mut heap = Heap::new();
     let mut masks = HashMap::new();
     let mut ax_names = Vec::new();
 
@@ -1135,14 +1127,12 @@ def linarith_contradiction(a: lk.Nat, b: lk.Nat) -> lk.Prop:
 
     let compiled = compile_module_in_session(
         &mut env,
-        &mut heap,
         &mut masks,
         &mut ax_names,
         verified_src,
         CompileMode::Verify,
     )
     .expect("all positive certifying theorems must compile and type-check in kernel");
-    heap.collect_minor();
     assert!(
         compiled.compiled_constants.len() >= 9,
         "compiled count: {}",

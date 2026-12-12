@@ -5,8 +5,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use dct8::Heap;
-
 use crate::env::{
     ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Reducibility, Safety,
 };
@@ -64,7 +62,6 @@ pub(super) struct ModuleState {
 
 pub(super) struct LowerCtx<'a> {
     pub(super) env: &'a mut Environment,
-    pub(super) heap: &'a mut Heap,
     pub(super) const_masks: &'a mut HashMap<NameId, u32>,
     pub(super) axiom_names: &'a mut Vec<String>,
     pub(super) mstate: &'a mut ModuleState,
@@ -79,7 +76,6 @@ pub(super) struct LowerCtx<'a> {
 
 pub(crate) fn lower_module(
     env: &mut Environment,
-    heap: &mut Heap,
     const_masks: &mut HashMap<NameId, u32>,
     axiom_names: &mut Vec<String>,
     module: &Module,
@@ -111,7 +107,7 @@ pub(crate) fn lower_module(
                     sdef,
                     |env_in, masks_in, self_id, tparams, prev_fields, ty_ast| {
                         lower_ind_field_ty(
-                            (env_in, heap, masks_in, axiom_names, &mut mstate, mode),
+                            (env_in, masks_in, axiom_names, &mut mstate, mode),
                             (self_id, tparams, prev_fields),
                             ty_ast,
                         )
@@ -132,7 +128,7 @@ pub(crate) fn lower_module(
                     udef,
                     |env_in, masks_in, self_id, tparams, prev_fields, ty_ast| {
                         lower_ind_field_ty(
-                            (env_in, heap, masks_in, axiom_names, &mut mstate, mode),
+                            (env_in, masks_in, axiom_names, &mut mstate, mode),
                             (self_id, tparams, prev_fields),
                             ty_ast,
                         )
@@ -145,8 +141,7 @@ pub(crate) fn lower_module(
                 }
             }
             Item::FnDef(fdef) => {
-                let rec =
-                    lower_fn_def(env, heap, const_masks, axiom_names, &mut mstate, mode, fdef)?;
+                let rec = lower_fn_def(env, const_masks, axiom_names, &mut mstate, mode, fdef)?;
                 compiled.push(rec.export_name.clone());
                 decls.push(rec);
             }
@@ -194,9 +189,8 @@ fn register_from_import(
 }
 
 fn lower_ind_field_ty(
-    (env, heap, const_masks, axiom_names, mstate, mode): (
+    (env, const_masks, axiom_names, mstate, mode): (
         &mut Environment,
-        &mut Heap,
         &mut HashMap<NameId, u32>,
         &mut Vec<String>,
         &mut ModuleState,
@@ -208,7 +202,6 @@ fn lower_ind_field_ty(
     let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
     let mut ctx = LowerCtx {
         env,
-        heap,
         const_masks,
         axiom_names,
         mstate,
@@ -242,7 +235,6 @@ struct BodyAcc {
 
 fn lower_fn_def(
     env: &mut Environment,
-    heap: &mut Heap,
     const_masks: &mut HashMap<NameId, u32>,
     axiom_names: &mut Vec<String>,
     mstate: &mut ModuleState,
@@ -333,7 +325,6 @@ fn lower_fn_def(
 
     let mut ctx = LowerCtx {
         env,
-        heap,
         const_masks,
         axiom_names,
         mstate,

@@ -12,26 +12,33 @@
   ],
   "cases": [
     {
-      "id": "check_ndjson/1-8@serial",
-      "operation": "check_ndjson",
+      "id": "kernel_ndjson_verify/scale=decls_32@serial",
+      "operation": "kernel_ndjson_verify",
       "axes": {
-        "declarations": "1-8"
+        "scale": "decls_32"
       }
     },
     {
-      "id": "check_ndjson/257-512@serial",
-      "operation": "check_ndjson",
+      "id": "kernel_def_eq_whnf/scale=depth_32@serial",
+      "operation": "kernel_def_eq_whnf",
       "axes": {
-        "declarations": "257-512"
+        "scale": "depth_32"
       }
     },
     {
-      "id": "check_ndjson/cone-257-512@serial",
-      "operation": "check_ndjson",
+      "id": "lk_python_compile/scale=mod_8@serial",
+      "operation": "lk_python_compile",
       "axes": {
-        "declarations": "cone-257-512"
+        "scale": "mod_8"
+      }
+    },
+    {
+      "id": "lk_resugar_lift/scale=decls_16@serial",
+      "operation": "lk_resugar_lift",
+      "axes": {
+        "scale": "decls_16"
       }
     }
   ],
-  "updated_at": "2026-12-12T09:57:50.019Z"
+  "updated_at": "2026-12-12T14:12:30.340Z"
 }

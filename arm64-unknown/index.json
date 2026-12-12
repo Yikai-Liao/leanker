@@ -1,0 +1,30 @@
+{
+  "schema": "benchkit.index.v1",
+  "project": {
+    "id": "leanker",
+    "title": "leanker",
+    "repo": "Yikai-Liao/leanker",
+    "primary": "leanker"
+  },
+  "uarch": "arm64-unknown",
+  "months": [
+    "2026-12"
+  ],
+  "cases": [
+    {
+      "id": "check_ndjson/1-8@serial",
+      "operation": "check_ndjson",
+      "axes": {
+        "declarations": "1-8"
+      }
+    },
+    {
+      "id": "check_ndjson/257-512@serial",
+      "operation": "check_ndjson",
+      "axes": {
+        "declarations": "257-512"
+      }
+    }
+  ],
+  "updated_at": "2026-12-12T08:56:42.175Z"
+}

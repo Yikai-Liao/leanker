@@ -1,0 +1,144 @@
+{
+  "schema": "benchkit.summary.v1",
+  "mode": "peer-blocks",
+  "project": {
+    "id": "leanker",
+    "title": "leanker",
+    "repo": "Yikai-Liao/leanker",
+    "primary": "leanker"
+  },
+  "uarch": "arm64-unknown",
+  "verdict": "pass",
+  "measured": 2,
+  "faster": 1,
+  "slower": 1,
+  "withinNoise": 0,
+  "inconclusive": 0,
+  "geomeanTimeRatio": 1.0046,
+  "geomeanSpeedup": 0.9954,
+  "warnings": [],
+  "focus": [
+    {
+      "id": "check_ndjson/1-8@serial",
+      "timeRatio": 1.0666,
+      "speedup": 0.9376,
+      "timeRatioRange": [
+        1.0641,
+        1.075
+      ],
+      "verdict": "slower",
+      "metric": "11.97 µs"
+    },
+    {
+      "id": "check_ndjson/257-512@serial",
+      "timeRatio": 0.9463,
+      "speedup": 1.0568,
+      "timeRatioRange": [
+        0.9445,
+        0.9478
+      ],
+      "verdict": "faster",
+      "metric": "176.5 µs"
+    }
+  ],
+  "omittedChanges": 0,
+  "codeDelta": {
+    "baseline_loc": 14680,
+    "current_loc": 14680,
+    "added": 0,
+    "removed": 0,
+    "net": 0,
+    "subsystems": {},
+    "languages": {
+      "rust": {
+        "baseline_loc": 14680,
+        "current_loc": 14680,
+        "added": 0,
+        "removed": 0,
+        "net": 0,
+        "subsystems": {
+          "nat": 399,
+          "level": 445,
+          "expr": 2391,
+          "env": 795,
+          "olean": 3009,
+          "tc": 3880,
+          "induct": 2038,
+          "import": 1700
+        }
+      }
+    },
+    "files": []
+  },
+  "trustedChanges": [],
+  "peerColumns": [
+    {
+      "case_id": "check_ndjson/1-8@serial",
+      "column": "reader/serial",
+      "implementation": "reader",
+      "ns_per_call": 11226.011576135352,
+      "ns_low": 11193.99732858415,
+      "ns_high": 11285.26001780944,
+      "rate": "11.23 µs",
+      "ratio_vs_primary": 0.9354909197105272,
+      "speedup_vs_ref": 1,
+      "speedup_low": 1,
+      "speedup_high": 1,
+      "aa_low": 0.9955813394380189,
+      "aa_high": 1.004418660561981,
+      "verdict_vs_primary": "faster",
+      "aux": {}
+    },
+    {
+      "case_id": "check_ndjson/1-8@serial",
+      "column": "leanker/serial",
+      "implementation": "leanker",
+      "ns_per_call": 11973.735294117647,
+      "ns_low": 11963.14578005115,
+      "ns_high": 12074.755754475704,
+      "rate": "11.97 µs",
+      "ratio_vs_primary": 0.9980206147037674,
+      "speedup_vs_ref": 0.9375795889782864,
+      "speedup_low": 0.9302501399516437,
+      "speedup_high": 0.9397961960204217,
+      "aa_low": 0.9955813394380189,
+      "aa_high": 1.004418660561981,
+      "verdict_vs_primary": "within noise",
+      "aux": {}
+    },
+    {
+      "case_id": "check_ndjson/257-512@serial",
+      "column": "reader/serial",
+      "implementation": "reader",
+      "ns_per_call": 186636.70247933886,
+      "ns_low": 186133.85950413224,
+      "ns_high": 186909.62809917354,
+      "rate": "186.6 µs",
+      "ratio_vs_primary": 1.0574961281407098,
+      "speedup_vs_ref": 1,
+      "speedup_low": 1,
+      "speedup_high": 1,
+      "aa_low": 0.9987825000630639,
+      "aa_high": 1.0012174999369363,
+      "verdict_vs_primary": "slower",
+      "aux": {}
+    },
+    {
+      "case_id": "check_ndjson/257-512@serial",
+      "column": "leanker/serial",
+      "implementation": "leanker",
+      "ns_per_call": 176477.02985074627,
+      "ns_low": 176342.8208955224,
+      "ns_high": 176830.9328358209,
+      "rate": "176.5 µs",
+      "ratio_vs_primary": 1.0001562112195703,
+      "speedup_vs_ref": 1.0567803145695087,
+      "speedup_low": 1.0550682627143393,
+      "speedup_high": 1.0587603168020323,
+      "aa_low": 0.9987825000630639,
+      "aa_high": 1.0012174999369363,
+      "verdict_vs_primary": "within noise",
+      "aux": {}
+    }
+  ]
+}

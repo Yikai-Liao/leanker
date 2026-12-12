@@ -77,31 +77,90 @@ pub fn prove_ring(
             norm_dag: HashMap::new(),
             const_expr_cache: HashMap::new(),
         };
-        let nl = eng.eval_dag(lhs)?;
-        let nr = eng.eval_dag(rhs)?;
-        if !eng.poly_eq(nl.poly, nr.poly) {
-            return Err(SolveError::new(
-                "`lk.ring()` failed: normalized polynomials are not algebraically equal",
-            ));
-        }
-        let pf_open = if nl.expr == nr.expr {
-            let sym_r = mk_eq_symm(eng.tc, eq_u, ty, rhs, nr.expr, nr.proof)?;
-            mk_eq_trans(eng.tc, eq_u, ty, (lhs, nl.expr, rhs), nl.proof, sym_r)?
-        } else if eng.tc.is_def_eq_open(nl.expr, nr.expr).unwrap_or(false) {
-            let bridge = mk_eq_refl(eng.tc, eq_u, ty, nl.expr)?;
-            let sym_r = mk_eq_symm(eng.tc, eq_u, ty, rhs, nr.expr, nr.proof)?;
-            let mid = mk_eq_trans(eng.tc, eq_u, ty, (nl.expr, nr.expr, rhs), bridge, sym_r)?;
-            mk_eq_trans(eng.tc, eq_u, ty, (lhs, nl.expr, rhs), nl.proof, mid)?
-        } else {
-            return Err(SolveError::new(
-                "`lk.ring()` internal canonical mismatch on identical Horner polynomials",
-            ));
-        };
+        let pf_open = eng.prove_eq_cancelled(lhs, rhs, ty)?;
         Ok(eng.tc.close_to_bvars(pf_open))
     }
 }
 
 impl RingEngine<'_, '_> {
+    fn prove_eq_cancelled(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        ty: ExprId,
+    ) -> Result<ExprId, SolveError> {
+        if lhs == rhs || self.tc.is_def_eq_open(lhs, rhs).unwrap_or(false) {
+            return self.refl(lhs);
+        }
+        if let Some(add_fn) = self.ctx.add_fn
+            && let (AlgNode::Add(l1, r1), AlgNode::Add(l2, r2)) = (
+                self.ctx.classify(self.tc, lhs),
+                self.ctx.classify(self.tc, rhs),
+            )
+        {
+            let pair = if (r1 == r2 || self.tc.tc.exprs.struct_eq(r1, r2))
+                && (r1 == r2 || self.tc.is_def_eq_open(r1, r2).unwrap_or(false))
+            {
+                self.prove_eq_cancelled(l1, l2, ty)
+                    .ok()
+                    .and_then(|hl| Some((hl, self.refl(r1).ok()?)))
+            } else if (l1 == l2 || self.tc.tc.exprs.struct_eq(l1, l2))
+                && (l1 == l2 || self.tc.is_def_eq_open(l1, l2).unwrap_or(false))
+            {
+                self.prove_eq_cancelled(r1, r2, ty)
+                    .ok()
+                    .and_then(|hr| Some((self.refl(l1).ok()?, hr)))
+            } else {
+                None
+            };
+            if let Some((hl, hr)) = pair
+                && let (Ok(can_l), Ok(can_r)) = (
+                    self.ctx.mk_add(self.tc, l1, r1),
+                    self.ctx.mk_add(self.tc, l2, r2),
+                )
+                && (lhs == can_l || self.tc.is_def_eq_open(lhs, can_l).unwrap_or(false))
+                && (rhs == can_r || self.tc.is_def_eq_open(can_r, rhs).unwrap_or(false))
+                && let Ok(mut pf) = self.congr_bin(add_fn, (l1, l2, hl), (r1, r2, hr))
+            {
+                if lhs != can_l {
+                    let rl = self.refl(lhs)?;
+                    pf = self.trans(lhs, can_l, can_r, rl, pf)?;
+                }
+                if can_r != rhs {
+                    let rr = self.refl(can_r)?;
+                    pf = self.trans(lhs, can_r, rhs, pf, rr)?;
+                }
+                return Ok(pf);
+            }
+        }
+        let nl = self.eval_dag(lhs)?;
+        let nr = self.eval_dag(rhs)?;
+        if !self.poly_eq(nl.poly, nr.poly) {
+            return Err(SolveError::new(
+                "`lk.ring()` failed: normalized polynomials are not algebraically equal",
+            ));
+        }
+        if nl.expr == nr.expr {
+            let sym_r = mk_eq_symm(self.tc, self.eq_u, ty, rhs, nr.expr, nr.proof)?;
+            mk_eq_trans(self.tc, self.eq_u, ty, (lhs, nl.expr, rhs), nl.proof, sym_r)
+        } else if self.tc.is_def_eq_open(nl.expr, nr.expr).unwrap_or(false) {
+            let bridge = mk_eq_refl(self.tc, self.eq_u, ty, nl.expr)?;
+            let sym_r = mk_eq_symm(self.tc, self.eq_u, ty, rhs, nr.expr, nr.proof)?;
+            let mid = mk_eq_trans(
+                self.tc,
+                self.eq_u,
+                ty,
+                (nl.expr, nr.expr, rhs),
+                bridge,
+                sym_r,
+            )?;
+            mk_eq_trans(self.tc, self.eq_u, ty, (lhs, nl.expr, rhs), nl.proof, mid)
+        } else {
+            Err(SolveError::new(
+                "`lk.ring()` internal canonical mismatch on identical Horner polynomials",
+            ))
+        }
+    }
     #[inline]
     fn alloc_poly(&mut self, p: HPoly) -> PolyId {
         let id = self.polys.len() as PolyId;

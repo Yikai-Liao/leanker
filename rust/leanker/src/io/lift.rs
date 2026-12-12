@@ -16,11 +16,12 @@ use crate::env::{
 };
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::check_and_add_quot;
+use crate::io::cone_scan::{
+    CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE, Pass1IeTables, TAG_HI_MASK, get_bit,
+    scan_pass1_canonical_ie, unmarked_ie_line,
+};
 use crate::level::{LevelArena, LevelId, NameId};
 use crate::nat::NatLit;
-
-const LET_EXTRA_TAG: u32 = 0x8000_0000;
-const NONE_IE: u32 = u32::MAX;
 /// Bit 30 marks >= 30th distinct axiom (always unpermitted under standard 3-axiom gates).
 pub const AXIOM_OVERFLOW_BIT: u32 = 1u32 << 30;
 /// Bit 31 marks transitive reachability of any `unsafe` or `partial` declaration.
@@ -149,9 +150,15 @@ fn set_bit(bits: &mut Vec<u64>, idx: u32) {
 }
 
 #[inline]
-fn get_bit(bits: &[u64], idx: u32) -> bool {
-    let word = (idx as usize) >> 6;
-    word < bits.len() && ((bits[word] >> (idx & 63)) & 1) != 0
+fn set_ax_mask(ax_masks: &mut Vec<u32>, nid: NameId, mask: u32) {
+    if mask == 0 {
+        return;
+    }
+    let idx = nid as usize;
+    if idx >= ax_masks.len() {
+        ax_masks.resize(idx + 1, 0);
+    }
+    ax_masks[idx] = mask;
 }
 
 fn read_u32_pair(c: &mut JsonCursor<'_, '_>) -> flexser::Result<(u32, u32)> {
@@ -179,17 +186,38 @@ pub fn load_ndjson_foundation_and_extract(
     path: &Path,
     withhold_names: &[String],
 ) -> Result<FoundationBundle, KernelError> {
+    load_ndjson_cone(path, withhold_names, None, true)
+}
+
+/// Streams a `lean4export` NDJSON file, optionally slicing declarations and expressions
+/// down to the exact computational/type causal cone of `target_roots` + `withhold_names`.
+pub fn load_ndjson_cone(
+    path: &Path,
+    withhold_names: &[String],
+    target_roots: Option<&[String]>,
+    build_sigs: bool,
+) -> Result<FoundationBundle, KernelError> {
     let withhold_set: HashSet<&str> = withhold_names.iter().map(String::as_str).collect();
-    let mut env = Environment::with_expr_capacity(1_048_576);
+    let init_cap = if target_roots.is_some() {
+        16_384
+    } else {
+        1_048_576
+    };
+    let mut env = Environment::with_expr_capacity(init_cap);
     let mut name_map: Vec<NameId> = vec![0];
     let mut level_map: Vec<LevelId> = vec![LevelArena::ZERO];
 
+    let track_ax = !(target_roots.is_some() && withhold_names.is_empty());
     let mut ie_edges: Vec<[u32; 2]> = Vec::with_capacity(1_048_576);
     let mut let_extra: Vec<[u32; 2]> = Vec::new();
-    let mut ie_ax_mask: Vec<u32> = Vec::with_capacity(1_048_576);
+    let mut ie_ax_mask: Vec<u32> = if track_ax {
+        Vec::with_capacity(1_048_576)
+    } else {
+        Vec::new()
+    };
 
     let mut axiom_names: Vec<String> = Vec::new();
-    let mut const_axiom_masks: HashMap<NameId, u32> = HashMap::new();
+    let mut ax_masks: Vec<u32> = Vec::new();
     let mut raw_decls: Vec<RawDeclRec> = Vec::with_capacity(65_536);
 
     // Pass 1: stream names, levels, expression dependency edges, and axiom bitmasks.
@@ -209,6 +237,16 @@ pub fn load_ndjson_foundation_and_extract(
             if n == 0 {
                 break;
             }
+            let mut ie_tbl = Pass1IeTables {
+                name_map: &name_map,
+                ie_edges: &mut ie_edges,
+                ie_ax_mask: &mut ie_ax_mask,
+                ax_masks: &ax_masks,
+                track_ax,
+            };
+            if scan_pass1_canonical_ie(&line, &mut ie_tbl) {
+                continue;
+            }
             let mut kerr: Option<KernelError> = None;
             let mut p1 = Pass1State {
                 names: &mut env.names,
@@ -219,7 +257,7 @@ pub fn load_ndjson_foundation_and_extract(
                 let_extra: &mut let_extra,
                 ie_ax_mask: &mut ie_ax_mask,
                 axiom_names: &mut axiom_names,
-                const_axiom_masks: &mut const_axiom_masks,
+                ax_masks: &mut ax_masks,
                 raw_decls: &mut raw_decls,
             };
             let pres = for_each_ndjson_line(&line, &mut scratch, |_ln, cur| {
@@ -238,6 +276,15 @@ pub fn load_ndjson_foundation_and_extract(
         }
     }
     drop(ie_ax_mask);
+    let mut const_axiom_masks: HashMap<NameId, u32> = HashMap::new();
+    if track_ax {
+        for (nid, &m) in ax_masks.iter().enumerate() {
+            if m != 0 {
+                const_axiom_masks.insert(nid as NameId, m);
+            }
+        }
+    }
+    drop(ax_masks);
 
     // Seed reachable `ie` bitset: all foundation types + def/opaque bodies + inductives,
     // PLUS `.ty` and `.value` of withheld targets (skipping opaque upstream `thm.value`s!).
@@ -250,52 +297,182 @@ pub fn load_ndjson_foundation_and_extract(
         }
     }
 
-    for decl in &raw_decls {
-        match decl {
-            RawDeclRec::Axiom { ty_ie, .. } | RawDeclRec::Quot { ty_ie, .. } => {
-                set_bit(&mut keep_ie, *ty_ie);
-            }
-            RawDeclRec::Def { ty_ie, val_ie, .. } | RawDeclRec::Opaque { ty_ie, val_ie, .. } => {
-                set_bit(&mut keep_ie, *ty_ie);
-                set_bit(&mut keep_ie, *val_ie);
-            }
-            RawDeclRec::Thm {
-                name,
-                ty_ie,
-                val_ie,
-                ..
-            } => {
-                set_bit(&mut keep_ie, *ty_ie);
-                if withhold_ids.contains(name) {
-                    set_bit(&mut keep_ie, *val_ie);
+    let mut active_decl: Vec<bool> = Vec::new();
+    if let Some(roots) = target_roots {
+        let n_names = env.names.len();
+        let mut decl_of_name = vec![u32::MAX; n_names];
+        for (di, decl) in raw_decls.iter().enumerate() {
+            let idx = di as u32;
+            match decl {
+                RawDeclRec::Axiom { name, .. }
+                | RawDeclRec::Def { name, .. }
+                | RawDeclRec::Thm { name, .. }
+                | RawDeclRec::Opaque { name, .. }
+                | RawDeclRec::Quot { name, .. } => {
+                    if (*name as usize) < n_names {
+                        decl_of_name[*name as usize] = idx;
+                    }
                 }
-            }
-            RawDeclRec::Inductive { types, ctors, recs } => {
-                for t in types {
-                    set_bit(&mut keep_ie, t.ty_ie);
-                }
-                for c in ctors {
-                    set_bit(&mut keep_ie, c.ty_ie);
-                }
-                for r in recs {
-                    set_bit(&mut keep_ie, r.ty_ie);
-                    for rule in &r.rules {
-                        set_bit(&mut keep_ie, rule.rhs_ie);
+                RawDeclRec::Inductive { types, ctors, recs } => {
+                    for nm in types
+                        .iter()
+                        .map(|t| t.name)
+                        .chain(ctors.iter().map(|c| c.name))
+                        .chain(recs.iter().map(|r| r.name))
+                    {
+                        if (nm as usize) < n_names {
+                            decl_of_name[nm as usize] = idx;
+                        }
                     }
                 }
             }
         }
-    }
-
-    // Reverse topological sweep marks all transitive `ie` children in O(max_ie).
-    let mut worklist: Vec<u32> = Vec::new();
-    for raw_ie in (0..ie_edges.len() as u32).rev() {
-        if !get_bit(&keep_ie, raw_ie) {
-            continue;
+        active_decl.resize(raw_decls.len(), false);
+        let mut cstack: Vec<NameId> = withhold_ids.iter().copied().collect();
+        for r in roots {
+            if let Some(id) = env.names.lookup_dotted(r) {
+                cstack.push(id);
+            }
         }
-        mark_children(raw_ie, &ie_edges, &let_extra, &mut keep_ie, &mut worklist);
-        while let Some(extra) = worklist.pop() {
-            mark_children(extra, &ie_edges, &let_extra, &mut keep_ie, &mut worklist);
+        for prim in [
+            "Nat",
+            "String",
+            "String.mk",
+            "String.ofList",
+            "Char",
+            "Char.ofNat",
+            "List",
+            "List.nil",
+            "List.cons",
+            "Quot",
+            "Quot.mk",
+            "Quot.lift",
+            "Quot.ind",
+            "Eq",
+        ] {
+            if let Some(id) = env.names.lookup_dotted(prim) {
+                cstack.push(id);
+            }
+        }
+        let mut istack: Vec<u32> = Vec::new();
+        let push_ie = |x: u32, kie: &mut Vec<u64>, st: &mut Vec<u32>| {
+            if x != NONE_IE && (x & TAG_HI_MASK) == 0 && !get_bit(kie, x) {
+                set_bit(kie, x);
+                st.push(x);
+            }
+        };
+        while !cstack.is_empty() || !istack.is_empty() {
+            while let Some(nid) = cstack.pop() {
+                let Some(&di) = decl_of_name.get(nid as usize) else {
+                    continue;
+                };
+                if di == u32::MAX || active_decl[di as usize] {
+                    continue;
+                }
+                active_decl[di as usize] = true;
+                match &raw_decls[di as usize] {
+                    RawDeclRec::Axiom { ty_ie, .. } | RawDeclRec::Quot { ty_ie, .. } => {
+                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
+                    }
+                    RawDeclRec::Def { ty_ie, val_ie, .. }
+                    | RawDeclRec::Opaque { ty_ie, val_ie, .. } => {
+                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
+                        push_ie(*val_ie, &mut keep_ie, &mut istack);
+                    }
+                    RawDeclRec::Thm {
+                        name,
+                        ty_ie,
+                        val_ie,
+                        ..
+                    } => {
+                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
+                        if withhold_ids.contains(name) {
+                            push_ie(*val_ie, &mut keep_ie, &mut istack);
+                        }
+                    }
+                    RawDeclRec::Inductive { types, ctors, recs } => {
+                        for t in types {
+                            push_ie(t.ty_ie, &mut keep_ie, &mut istack);
+                        }
+                        for c in ctors {
+                            push_ie(c.ty_ie, &mut keep_ie, &mut istack);
+                        }
+                        for r in recs {
+                            push_ie(r.ty_ie, &mut keep_ie, &mut istack);
+                            for rule in &r.rules {
+                                push_ie(rule.rhs_ie, &mut keep_ie, &mut istack);
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some(ie) = istack.pop() {
+                let Some(&[c0, c1]) = ie_edges.get(ie as usize) else {
+                    continue;
+                };
+                for c in [c0, c1] {
+                    if c == NONE_IE {
+                        continue;
+                    }
+                    match c & TAG_HI_MASK {
+                        CONST_REF_TAG => cstack.push(c & !TAG_HI_MASK),
+                        LET_EXTRA_TAG => {
+                            let [v, b] = let_extra[(c & !TAG_HI_MASK) as usize];
+                            push_ie(v, &mut keep_ie, &mut istack);
+                            push_ie(b, &mut keep_ie, &mut istack);
+                        }
+                        _ => push_ie(c, &mut keep_ie, &mut istack),
+                    }
+                }
+            }
+        }
+    } else {
+        for decl in &raw_decls {
+            match decl {
+                RawDeclRec::Axiom { ty_ie, .. } | RawDeclRec::Quot { ty_ie, .. } => {
+                    set_bit(&mut keep_ie, *ty_ie);
+                }
+                RawDeclRec::Def { ty_ie, val_ie, .. }
+                | RawDeclRec::Opaque { ty_ie, val_ie, .. } => {
+                    set_bit(&mut keep_ie, *ty_ie);
+                    set_bit(&mut keep_ie, *val_ie);
+                }
+                RawDeclRec::Thm {
+                    name,
+                    ty_ie,
+                    val_ie,
+                    ..
+                } => {
+                    set_bit(&mut keep_ie, *ty_ie);
+                    if withhold_ids.contains(name) {
+                        set_bit(&mut keep_ie, *val_ie);
+                    }
+                }
+                RawDeclRec::Inductive { types, ctors, recs } => {
+                    for t in types {
+                        set_bit(&mut keep_ie, t.ty_ie);
+                    }
+                    for c in ctors {
+                        set_bit(&mut keep_ie, c.ty_ie);
+                    }
+                    for r in recs {
+                        set_bit(&mut keep_ie, r.ty_ie);
+                        for rule in &r.rules {
+                            set_bit(&mut keep_ie, rule.rhs_ie);
+                        }
+                    }
+                }
+            }
+        }
+        let mut worklist: Vec<u32> = Vec::new();
+        for raw_ie in (0..ie_edges.len() as u32).rev() {
+            if !get_bit(&keep_ie, raw_ie) {
+                continue;
+            }
+            mark_children(raw_ie, &ie_edges, &let_extra, &mut keep_ie, &mut worklist);
+            while let Some(extra) = worklist.pop() {
+                mark_children(extra, &ie_edges, &let_extra, &mut keep_ie, &mut worklist);
+            }
         }
     }
     let total_raw_ie = ie_edges.len();
@@ -305,6 +482,7 @@ pub fn load_ndjson_foundation_and_extract(
     // Pass 2: stream NDJSON a second time, building `ExprId`s ONLY for marked `keep_ie` bits.
     let mut expr_map: Vec<ExprId> = vec![u32::MAX; total_raw_ie];
     let mut binder_chain: HashMap<u32, (u8, NameId, BinderInfo, u32)> = HashMap::new();
+    env.exprs.set_bulk_import(true);
     {
         let file = File::open(path).map_err(|e| {
             KernelError::new(None, format!("failed reopening `{}`: {e}", path.display()))
@@ -321,8 +499,7 @@ pub fn load_ndjson_foundation_and_extract(
             if n == 0 {
                 break;
             }
-            // Quick prefix skip: only lines containing `"ie"` build expressions in Pass 2.
-            if !memchr_ie(&line) {
+            if unmarked_ie_line(&line, &keep_ie) {
                 continue;
             }
             let mut kerr: Option<KernelError> = None;
@@ -334,7 +511,7 @@ pub fn load_ndjson_foundation_and_extract(
                     &level_map,
                     &keep_ie,
                     &mut expr_map,
-                    &mut binder_chain,
+                    build_sigs.then_some(&mut binder_chain),
                 ) {
                     kerr = Some(e);
                     return Err(SerError::new(ErrorCode::InvalidSyntax, cur.position()));
@@ -349,11 +526,15 @@ pub fn load_ndjson_foundation_and_extract(
             }
         }
     }
+    env.exprs.set_bulk_import(false);
     drop(keep_ie);
 
     // Admit non-withheld foundation declarations into `env`; collect withheld targets.
     let mut extracted = Vec::new();
-    for decl in raw_decls {
+    for (di, decl) in raw_decls.into_iter().enumerate() {
+        if !active_decl.is_empty() && !active_decl[di] {
+            continue;
+        }
         match decl {
             RawDeclRec::Axiom {
                 name,
@@ -572,11 +753,6 @@ pub fn load_ndjson_foundation_and_extract(
 }
 
 #[inline]
-fn memchr_ie(line: &[u8]) -> bool {
-    line.windows(4).any(|w| w == b"\"ie\"")
-}
-
-#[inline]
 fn map_ie(expr_map: &[ExprId], raw: u32) -> Result<ExprId, KernelError> {
     let e = expr_map.get(raw as usize).copied().unwrap_or(u32::MAX);
     if e == u32::MAX {
@@ -598,17 +774,17 @@ fn mark_children(
     worklist: &mut Vec<u32>,
 ) {
     let [c0, c1] = ie_edges[parent as usize];
-    if c0 != NONE_IE && !get_bit(keep_ie, c0) {
+    if c0 != NONE_IE && (c0 & TAG_HI_MASK) == 0 && !get_bit(keep_ie, c0) {
         set_bit(keep_ie, c0);
         if c0 >= parent {
             worklist.push(c0);
         }
     }
-    if c1 != NONE_IE {
-        if (c1 & LET_EXTRA_TAG) != 0 {
-            let [v, b] = let_extra[(c1 & !LET_EXTRA_TAG) as usize];
+    if c1 != NONE_IE && (c1 & TAG_HI_MASK) != CONST_REF_TAG {
+        if (c1 & TAG_HI_MASK) == LET_EXTRA_TAG {
+            let [v, b] = let_extra[(c1 & !TAG_HI_MASK) as usize];
             for ch in [v, b] {
-                if ch != NONE_IE && !get_bit(keep_ie, ch) {
+                if ch != NONE_IE && (ch & TAG_HI_MASK) == 0 && !get_bit(keep_ie, ch) {
                     set_bit(keep_ie, ch);
                     if ch >= parent {
                         worklist.push(ch);
@@ -654,7 +830,7 @@ struct Pass1State<'a> {
     let_extra: &'a mut Vec<[u32; 2]>,
     ie_ax_mask: &'a mut Vec<u32>,
     axiom_names: &'a mut Vec<String>,
-    const_axiom_masks: &'a mut HashMap<NameId, u32>,
+    ax_masks: &'a mut Vec<u32>,
     raw_decls: &'a mut Vec<RawDeclRec>,
 }
 
@@ -668,7 +844,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
         let_extra,
         ie_ax_mask,
         axiom_names,
-        const_axiom_masks,
+        ax_masks,
         raw_decls,
     } = st;
     let mut rec_in: Option<usize> = None;
@@ -751,7 +927,8 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
             "name" => {
                 let raw_n = c2.read_u64()?;
                 if let Ok(nid) = res_name(name_map, raw_n) {
-                    mask |= const_axiom_masks.get(&nid).copied().unwrap_or(0);
+                    edge[0] = CONST_REF_TAG | nid;
+                    mask |= ax_masks.get(nid as usize).copied().unwrap_or(0);
                 }
                 Ok(())
             }
@@ -816,7 +993,8 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
             "typeName" => {
                 let raw_n = c2.read_u64()?;
                 if let Ok(nid) = res_name(name_map, raw_n) {
-                    mask |= const_axiom_masks.get(&nid).copied().unwrap_or(0);
+                    edge[1] = CONST_REF_TAG | nid;
+                    mask |= ax_masks.get(nid as usize).copied().unwrap_or(0);
                 }
                 Ok(())
             }
@@ -861,7 +1039,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                                 } else {
                                     0
                                 };
-                            const_axiom_masks.insert(*name, m);
+                            set_ax_mask(ax_masks, *name, m);
                             m
                         }
                         RawDeclRec::Def {
@@ -878,7 +1056,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                                 } else {
                                     0
                                 };
-                            const_axiom_masks.insert(*name, m);
+                            set_ax_mask(ax_masks, *name, m);
                             m
                         }
                         RawDeclRec::Thm {
@@ -889,7 +1067,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                         } => {
                             let m =
                                 get_ie_mask(ie_ax_mask, *ty_ie) | get_ie_mask(ie_ax_mask, *val_ie);
-                            const_axiom_masks.insert(*name, m);
+                            set_ax_mask(ax_masks, *name, m);
                             m
                         }
                         RawDeclRec::Opaque {
@@ -906,12 +1084,12 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                                 } else {
                                     0
                                 };
-                            const_axiom_masks.insert(*name, m);
+                            set_ax_mask(ax_masks, *name, m);
                             m
                         }
                         RawDeclRec::Quot { name, ty_ie, .. } => {
                             let m = get_ie_mask(ie_ax_mask, *ty_ie);
-                            const_axiom_masks.insert(*name, m);
+                            set_ax_mask(ax_masks, *name, m);
                             m
                         }
                         RawDeclRec::Inductive { .. } => 0,
@@ -951,13 +1129,13 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
                     }
                 }
                 for t in &types {
-                    const_axiom_masks.insert(t.name, gmask);
+                    set_ax_mask(ax_masks, t.name, gmask);
                 }
                 for ct in &ctors {
-                    const_axiom_masks.insert(ct.name, gmask);
+                    set_ax_mask(ax_masks, ct.name, gmask);
                 }
                 for rc in &recs {
-                    const_axiom_masks.insert(rc.name, gmask);
+                    set_ax_mask(ax_masks, rc.name, gmask);
                 }
                 raw_decls.push(RawDeclRec::Inductive { types, ctors, recs });
                 Ok(())
@@ -1301,6 +1479,8 @@ enum Pass2ExprOp {
     MData(u32),
 }
 
+type BinderChainMap = HashMap<u32, (u8, NameId, BinderInfo, u32)>;
+
 fn pass2_ie_record(
     cur: &mut JsonCursor<'_, '_>,
     env: &mut Environment,
@@ -1308,7 +1488,7 @@ fn pass2_ie_record(
     level_map: &[LevelId],
     keep_ie: &[u64],
     expr_map: &mut [ExprId],
-    binder_chain: &mut HashMap<u32, (u8, NameId, BinderInfo, u32)>,
+    binder_chain: Option<&mut BinderChainMap>,
 ) -> Result<(), KernelError> {
     // Fast check if `"ie"` is NOT marked when `"ie"` comes first; because JSON object keys in
     // `lean4export` can put `"ie"` either first or second, parse lightly into `Pass2ExprOp`.
@@ -1457,7 +1637,9 @@ fn pass2_ie_record(
         }
         Pass2ExprOp::Binder(is_pi, n, bi, t, b) => {
             let nid = res_name(name_map, n)?;
-            binder_chain.insert(raw_ie, (if is_pi { 1 } else { 2 }, nid, bi, b));
+            if let Some(bc) = binder_chain {
+                bc.insert(raw_ie, (if is_pi { 1 } else { 2 }, nid, bi, b));
+            }
             let et = map_ie(expr_map, t)?;
             let eb = map_ie(expr_map, b)?;
             if is_pi {
@@ -1468,7 +1650,9 @@ fn pass2_ie_record(
         }
         Pass2ExprOp::Let(n, t, v, b) => {
             let nid = res_name(name_map, n)?;
-            binder_chain.insert(raw_ie, (3, nid, BinderInfo::Default, b));
+            if let Some(bc) = binder_chain {
+                bc.insert(raw_ie, (3, nid, BinderInfo::Default, b));
+            }
             let et = map_ie(expr_map, t)?;
             let ev = map_ie(expr_map, v)?;
             let eb = map_ie(expr_map, b)?;
@@ -1486,8 +1670,10 @@ fn pass2_ie_record(
         }
         Pass2ExprOp::Str(s) => env.exprs.intern_str(&s),
         Pass2ExprOp::MData(e) => {
-            if let Some(&entry) = binder_chain.get(&e) {
-                binder_chain.insert(raw_ie, entry);
+            if let Some(bc) = binder_chain
+                && let Some(&entry) = bc.get(&e)
+            {
+                bc.insert(raw_ie, entry);
             }
             map_ie(expr_map, e)?
         }
@@ -1501,6 +1687,9 @@ fn build_decl_sig_meta(
     val_ie: Option<u32>,
     binder_chain: &HashMap<u32, (u8, NameId, BinderInfo, u32)>,
 ) -> DeclSigMeta {
+    if binder_chain.is_empty() {
+        return DeclSigMeta::default();
+    }
     let mut params = Vec::new();
     while let Some(&(1, name, bi, next)) = binder_chain.get(&ty_ie) {
         params.push(ParamMeta { name, bi });

@@ -1239,6 +1239,24 @@ impl<'a> LowerCtx<'a> {
         e_bvar: ExprId,
         sp: Span,
     ) -> Result<ExprId, CompileError> {
+        if let ExprKind::Const(cid, sl) = self.env.exprs.kind(e_bvar)
+            && let Some(info) = self.env.get(cid)
+        {
+            if info.level_params.is_empty() {
+                return Ok(info.ty);
+            }
+            let lparams = info.level_params.clone();
+            let raw_ty = info.ty;
+            let us = self.env.exprs.level_slice(sl).to_vec();
+            if lparams.len() == us.len() {
+                return Ok(self.env.exprs.subst_levels(
+                    &mut self.env.levels,
+                    raw_ty,
+                    &lparams,
+                    &us,
+                ));
+            }
+        }
         self.run_in_open_tc(|sess, _, _| {
             let e_open = sess.open_bvars(e_bvar);
             let ty_open = sess.infer_open(e_open).map_err(|ke| {

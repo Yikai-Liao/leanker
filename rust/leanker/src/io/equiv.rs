@@ -9,9 +9,7 @@ use flexser::JsonCursor;
 
 use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, NameArena, NameData, Safety};
 use crate::expr::{ExprId, ExprKind};
-use crate::io::lift::{
-    AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_foundation_and_extract,
-};
+use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
 use crate::lang::CompiledDecl;
 use crate::level::{LevelArena, LevelData, LevelId, NameId};
 use crate::olean::decode_olean_path_decls;
@@ -120,7 +118,10 @@ pub fn audit_against_challenge_ndjson(
     const_axiom_masks: &HashMap<NameId, u32>,
     cfg: &ComparatorConfig,
 ) -> Result<AuditReport, KernelError> {
-    let challenge = load_ndjson_foundation_and_extract(challenge_ndjson, &[])?;
+    let mut roots = Vec::with_capacity(cfg.theorem_names.len() + cfg.definition_names.len());
+    roots.extend(cfg.theorem_names.iter().cloned());
+    roots.extend(cfg.definition_names.iter().cloned());
+    let challenge = load_ndjson_cone(challenge_ndjson, &[], Some(&roots), false)?;
     let permitted: HashSet<_> = cfg.permitted_axioms.iter().collect();
     let mut xfer = Xfer {
         src: &challenge.env,

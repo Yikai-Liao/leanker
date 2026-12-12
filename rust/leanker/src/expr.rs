@@ -1373,8 +1373,8 @@ pub(crate) const fn pack_sym(a: u32, b: u32) -> u64 {
 #[inline(always)]
 pub(crate) const fn pack_open(e: ExprId, sub: SubId, env: VEnvId) -> u64 {
     let ei = env & IDX_MASK;
-    if ((e >> 26) | (sub >> 15) | (ei >> 22)) == 0 {
-        ((e as u64) << 37) | ((sub as u64) << 22) | (ei as u64)
+    if ((e >> 26) | (sub >> 16) | (ei >> 22)) == 0 {
+        ((e as u64) << 38) | ((sub as u64) << 22) | (ei as u64)
     } else {
         u64::MAX
     }

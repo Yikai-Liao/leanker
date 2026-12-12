@@ -2959,11 +2959,13 @@ fn verify_olean_cone(
     let mut worklist: VecDeque<(usize, u32)> = VecDeque::new();
     for &rmid in &root_mids {
         cb.activate_module(rmid, true, workers, &rt)?;
-        let act = cb.slots[rmid].active.as_mut().expect("root active");
-        for gid in 0..act.groups.len() {
-            if !act.group_expanded[gid] {
-                act.group_expanded[gid] = true;
-                worklist.push_back((rmid, gid as u32));
+        if opts.required_constants.is_empty() {
+            let act = cb.slots[rmid].active.as_mut().expect("root active");
+            for gid in 0..act.groups.len() {
+                if !act.group_expanded[gid] {
+                    act.group_expanded[gid] = true;
+                    worklist.push_back((rmid, gid as u32));
+                }
             }
         }
     }

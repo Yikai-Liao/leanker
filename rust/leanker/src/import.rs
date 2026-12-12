@@ -1310,7 +1310,11 @@ impl DepRecorder {
     fn on_one_sum(&mut self, a: ExprId, sa: u32, here: u32) -> u32 {
         let mut acc = 0;
         self.join_child(&mut acc, a, sa, here);
-        if (acc & DEP_MANY) != 0 { DEP_MANY | here } else { acc }
+        if (acc & DEP_MANY) != 0 {
+            DEP_MANY | here
+        } else {
+            acc
+        }
     }
 
     #[inline(always)]
@@ -1318,7 +1322,11 @@ impl DepRecorder {
         let mut acc = 0;
         self.join_child(&mut acc, a, sa, here);
         self.join_child(&mut acc, b, sb, here);
-        if (acc & DEP_MANY) != 0 { DEP_MANY | here } else { acc }
+        if (acc & DEP_MANY) != 0 {
+            DEP_MANY | here
+        } else {
+            acc
+        }
     }
 
     #[inline(always)]
@@ -1333,7 +1341,11 @@ impl DepRecorder {
         self.join_child(&mut acc, a, sa, here);
         self.join_child(&mut acc, b, sb, here);
         self.join_child(&mut acc, c, sc, here);
-        if (acc & DEP_MANY) != 0 { DEP_MANY | here } else { acc }
+        if (acc & DEP_MANY) != 0 {
+            DEP_MANY | here
+        } else {
+            acc
+        }
     }
 
     #[inline(always)]
@@ -1348,7 +1360,12 @@ impl DepRecorder {
 
     #[inline(always)]
     fn on_triple(&mut self, wf: &WfCache, a: ExprId, b: ExprId, c: ExprId, here: u32) -> u32 {
-        self.on_triple_sum((a, wf.dep_sum(a)), (b, wf.dep_sum(b)), (c, wf.dep_sum(c)), here)
+        self.on_triple_sum(
+            (a, wf.dep_sum(a)),
+            (b, wf.dep_sum(b)),
+            (c, wf.dep_sum(c)),
+            here,
+        )
     }
 
     fn on_str(&mut self, env: &Environment, here: u32) -> u32 {
@@ -1570,6 +1587,9 @@ impl ImporterSession {
         if resolve_worker_count(opts.jobs) > 1 && deferred.len() >= 512 {
             reorder_deferred(&mut self.env, deferred, &self.dep_rec);
         }
+        if !opts.required_constants.is_empty() && deferred.len() > opts.required_constants.len() {
+            prune_deferred_cone(&self.env, deferred, &opts.required_constants);
+        }
         if !opts.exit_after_check {
             self.clear_tables();
         }
@@ -1597,14 +1617,6 @@ impl ImporterSession {
         } else {
             0
         };
-        if std::env::var_os("LK_IMPORT_ONLY").is_some() {
-            return Ok(CheckReport {
-                constants: self.env.len(),
-                declarations: self.decl_count,
-                axioms: self.env.axiom_names(),
-                profile: None,
-            });
-        }
         let t_par = Instant::now();
         let par_stats = if workers <= 1 || deferred.len() < 128 {
             run_deferred_serial(&self.env, deferred, opts.profile, top_k)?
@@ -1695,6 +1707,15 @@ impl ImporterSession {
         ndjson: &[u8],
         opts: &CheckOptions,
     ) -> Result<CheckReport, KernelError> {
+        self.ingest_ndjson_mode(ndjson, opts, false)
+    }
+
+    fn ingest_ndjson_mode(
+        &mut self,
+        ndjson: &[u8],
+        opts: &CheckOptions,
+        oneshot: bool,
+    ) -> Result<CheckReport, KernelError> {
         let t_total = Instant::now();
         self.track_profile = opts.profile;
         self.wf_ns = 0;
@@ -1715,7 +1736,9 @@ impl ImporterSession {
         }
 
         let ingest_total_ns = t_total.elapsed().as_nanos() as u64;
-        if resolve_worker_count(opts.jobs) > 1 && deferred.len() >= 512 {
+        if oneshot {
+            self.prepare_and_clear(&mut deferred, opts);
+        } else if resolve_worker_count(opts.jobs) > 1 && deferred.len() >= 512 {
             reorder_deferred(&mut self.env, &mut deferred, &self.dep_rec);
         }
         let sub_ns = self.wf_ns.saturating_add(self.ind_serial_ns);
@@ -1742,7 +1765,11 @@ impl ImporterSession {
                         let (fo, fp, fd) = self.wf_cache.get_raw(func);
                         let (ao, ap, ad) = self.wf_cache.get_raw(arg);
                         let ds = self.dep_rec.on_pair_sum(func, fd, arg, ad, here);
-                        Some((self.env.exprs.bulk_app(func, arg), (fo.max(ao), fp | ap), ds))
+                        Some((
+                            self.env.exprs.bulk_app(func, arg),
+                            (fo.max(ao), fp | ap),
+                            ds,
+                        ))
                     }
                     Lam | Pi if line.a < exp_id && line.c < exp_id => {
                         if self.name_map.has_u32(line.b) {
@@ -2749,7 +2776,7 @@ impl ImporterSession {
         let ent = self.env.exprs.entry(eid);
         match ent.w0 & 0xF {
             3 => self.dep_rec.on_const(&self.env, ent.w1, here),
-            4 | 5 | 6 => self.dep_rec.on_pair(&self.wf_cache, ent.w1, ent.w2, here),
+            4..=6 => self.dep_rec.on_pair(&self.wf_cache, ent.w1, ent.w2, here),
             7 => self
                 .dep_rec
                 .on_triple(&self.wf_cache, ent.w1, ent.w2, ent.w3, here),
@@ -2821,7 +2848,6 @@ impl ImporterSession {
             };
             self.check_wf_profiled(v, &d.params, d.safety, pre_ceiling, allowed_self)
                 .map_err(|e| KernelError::new(Some(self.env.names.display(n)), e.message))?;
-            if !(d.tag == DeclTag::Def && d.safety == Safety::Safe) {}
             DeferredTask::Body {
                 ty: t,
                 value: v,
@@ -3335,6 +3361,200 @@ fn run_deferred_serial(
     })
 }
 
+fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, required: &[String]) {
+    let mut seeds = Vec::with_capacity(required.len());
+    for req in required {
+        let Some(nid) = env.names.lookup_dotted(req) else {
+            return;
+        };
+        if env.get(nid).is_none() {
+            return;
+        }
+        seeds.push(nid);
+    }
+    let n_names = env.names.len();
+    let mut owner_decl = vec![u32::MAX; n_names];
+    let mut keep_decl = vec![false; deferred.len()];
+    let mut ind_names = Vec::new();
+    let mut ind_exprs = Vec::new();
+    for (idx, d) in deferred.iter().enumerate() {
+        match &d.task {
+            DeferredTask::Inductive(ind) => {
+                ind_names.clear();
+                ind_exprs.clear();
+                ind.collect_cone_members(&mut ind_names, &mut ind_exprs);
+                for &nm in &ind_names {
+                    if (nm as usize) < n_names {
+                        owner_decl[nm as usize] = idx as u32;
+                    }
+                }
+            }
+            DeferredTask::Axiom { .. } => {
+                if (d.name as usize) < n_names {
+                    owner_decl[d.name as usize] = idx as u32;
+                }
+                seeds.push(d.name);
+            }
+            DeferredTask::Body { .. } => {
+                if (d.name as usize) < n_names {
+                    owner_decl[d.name as usize] = idx as u32;
+                }
+            }
+            DeferredTask::Done => {}
+        }
+    }
+
+    let mut seen_const = vec![0u64; (n_names + 63) >> 6];
+    let mut seen_expr = vec![0u64; (env.exprs.len() + 63) >> 6];
+    let mut cstack = Vec::with_capacity(1024);
+    let mut estack = Vec::with_capacity(4096);
+    let push_c = |nm: NameId, sc: &mut [u64], cs: &mut Vec<NameId>| {
+        let i = nm as usize;
+        if (i >> 6) < sc.len() {
+            let bit = 1u64 << (i & 63);
+            if (sc[i >> 6] & bit) == 0 {
+                sc[i >> 6] |= bit;
+                cs.push(nm);
+            }
+        }
+    };
+    let push_e = |eid: ExprId, se: &mut [u64], es: &mut Vec<ExprId>| {
+        let i = eid as usize;
+        if (i >> 6) < se.len() {
+            let bit = 1u64 << (i & 63);
+            if (se[i >> 6] & bit) == 0 {
+                se[i >> 6] |= bit;
+                es.push(eid);
+            }
+        }
+    };
+
+    for nm in seeds {
+        push_c(nm, &mut seen_const, &mut cstack);
+    }
+
+    while !cstack.is_empty() || !estack.is_empty() {
+        while let Some(cname) = cstack.pop() {
+            if let Some(&u) = owner_decl.get(cname as usize)
+                && u != u32::MAX
+                && !keep_decl[u as usize]
+            {
+                keep_decl[u as usize] = true;
+                match &deferred[u as usize].task {
+                    DeferredTask::Body { ty, value, .. } => {
+                        push_e(*ty, &mut seen_expr, &mut estack);
+                        push_e(*value, &mut seen_expr, &mut estack);
+                    }
+                    DeferredTask::Axiom { ty } => {
+                        push_e(*ty, &mut seen_expr, &mut estack);
+                    }
+                    DeferredTask::Inductive(ind) => {
+                        ind_names.clear();
+                        ind_exprs.clear();
+                        ind.collect_cone_members(&mut ind_names, &mut ind_exprs);
+                        for &nm in &ind_names {
+                            push_c(nm, &mut seen_const, &mut cstack);
+                        }
+                        for &ex in &ind_exprs {
+                            push_e(ex, &mut seen_expr, &mut estack);
+                        }
+                    }
+                    DeferredTask::Done => {}
+                }
+            }
+            if let Some(info) = env.get(cname) {
+                push_e(info.ty, &mut seen_expr, &mut estack);
+                match &info.kind {
+                    DeclKind::Def { value: Some(v), .. } => {
+                        push_e(*v, &mut seen_expr, &mut estack);
+                    }
+                    DeclKind::Inductive { ctors, all, .. } => {
+                        for &t in all {
+                            push_c(t, &mut seen_const, &mut cstack);
+                            if let Some(rn) = env.names.lookup_str(t, "rec") {
+                                push_c(rn, &mut seen_const, &mut cstack);
+                            }
+                        }
+                        for &c in ctors {
+                            push_c(c, &mut seen_const, &mut cstack);
+                        }
+                    }
+                    DeclKind::Constructor { induct, .. } => {
+                        push_c(*induct, &mut seen_const, &mut cstack);
+                    }
+                    DeclKind::Recursor { all, rules, .. } => {
+                        for &t in all {
+                            push_c(t, &mut seen_const, &mut cstack);
+                        }
+                        for rl in rules {
+                            push_c(rl.ctor, &mut seen_const, &mut cstack);
+                            push_e(rl.rhs, &mut seen_expr, &mut estack);
+                        }
+                    }
+                    DeclKind::Quot(_) => {
+                        for qn in [
+                            env.wk.quot,
+                            env.wk.quot_mk,
+                            env.wk.quot_lift,
+                            env.wk.quot_ind,
+                        ] {
+                            push_c(qn, &mut seen_const, &mut cstack);
+                        }
+                        if let Some(eq_id) = env.names.lookup_str(0, "Eq") {
+                            push_c(eq_id, &mut seen_const, &mut cstack);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(eid) = estack.pop() {
+            let ent = env.exprs.entry(eid);
+            match (ent.w0 & 0xF) as u8 {
+                crate::expr::TAG_CONST => push_c(ent.w1, &mut seen_const, &mut cstack),
+                crate::expr::TAG_APP | crate::expr::TAG_LAM | crate::expr::TAG_PI => {
+                    push_e(ent.w1, &mut seen_expr, &mut estack);
+                    push_e(ent.w2, &mut seen_expr, &mut estack);
+                }
+                crate::expr::TAG_LET => {
+                    push_e(ent.w1, &mut seen_expr, &mut estack);
+                    push_e(ent.w2, &mut seen_expr, &mut estack);
+                    push_e(ent.w3, &mut seen_expr, &mut estack);
+                }
+                crate::expr::TAG_PROJ => {
+                    push_c(ent.w1, &mut seen_const, &mut cstack);
+                    push_e(ent.w3, &mut seen_expr, &mut estack);
+                }
+                crate::expr::TAG_NAT => push_c(env.wk.nat, &mut seen_const, &mut cstack),
+                crate::expr::TAG_STR => {
+                    let w = &env.wk;
+                    for nm in [
+                        w.nat,
+                        w.string_ty,
+                        w.string_mk,
+                        w.string_of_list,
+                        w.char_ty,
+                        w.char_of_nat,
+                        w.list_ty,
+                        w.list_nil,
+                        w.list_cons,
+                    ] {
+                        push_c(nm, &mut seen_const, &mut cstack);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut idx = 0usize;
+    deferred.retain(|_| {
+        let keep = keep_decl[idx];
+        idx += 1;
+        keep
+    });
+}
+
 fn reorder_deferred(env: &mut Environment, deferred: &mut Vec<DeferredBody>, rec: &DepRecorder) {
     let m = deferred.len();
     if rec.broken || m < 2 || rec.unit_spans.len() != m || rec.edge_ends.len() != m + 1 {
@@ -3365,7 +3585,7 @@ fn reorder_deferred(env: &mut Environment, deferred: &mut Vec<DeferredBody>, rec
     }
     let mut indeg = vec![0u32; m];
     let mut ustart = vec![0u32; m + 1];
-    for u in pin..m {
+    for (u, deg) in indeg.iter_mut().enumerate().take(m).skip(pin) {
         let (s, e) = (rec.edge_ends[u] as usize, rec.edge_ends[u + 1] as usize);
         for &d in &rec.edges[s..e] {
             let du = d as usize;
@@ -3373,7 +3593,7 @@ fn reorder_deferred(env: &mut Environment, deferred: &mut Vec<DeferredBody>, rec
                 return;
             }
             if du >= pin {
-                indeg[u] += 1;
+                *deg += 1;
                 ustart[du + 1] += 1;
             }
         }
@@ -3746,7 +3966,7 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
 pub fn check_ndjson(ndjson: &[u8], opts: &CheckOptions) -> Result<CheckReport, KernelError> {
     let est = (ndjson.len() / 56).clamp(64, 64_000_000);
     let mut session = ImporterSession::with_capacities(est, est * 2);
-    session.ingest_ndjson(ndjson, opts)
+    session.ingest_ndjson_mode(ndjson, opts, true)
 }
 
 /// Streams and verifies a `lean4export` NDJSON [`std::io::BufRead`] line by line,
@@ -4181,15 +4401,9 @@ mod tests {
         assert_eq!(serial.decl.as_deref(), Some("Errors.7"));
         for workers in [2, 3] {
             for profile in [false, true] {
-                let parallel = run_deferred_checks_from(
-                    &env,
-                    &deferred,
-                    workers,
-                    profile,
-                    3,
-                )
-                .err()
-                .unwrap();
+                let parallel = run_deferred_checks_from(&env, &deferred, workers, profile, 3)
+                    .err()
+                    .unwrap();
                 assert_eq!(parallel.decl, serial.decl);
                 assert_eq!(parallel.message, serial.message);
             }

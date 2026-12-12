@@ -572,6 +572,27 @@ pub struct DeferredInductive {
     pub fresh_elim_param: NameId,
 }
 
+impl DeferredInductive {
+    pub(crate) fn collect_cone_members(&self, names: &mut Vec<NameId>, exprs: &mut Vec<ExprId>) {
+        for t in &self.types {
+            names.push(t.name);
+            exprs.push(t.ty);
+        }
+        for c in &self.ordered_ctors {
+            names.push(c.name);
+            exprs.push(c.ty);
+        }
+        for r in &self.recs {
+            names.push(r.name);
+            exprs.push(r.ty);
+            for rl in &r.rules {
+                exprs.push(rl.rhs);
+            }
+        }
+        names.extend_from_slice(&self.rec_names_pre);
+    }
+}
+
 /// Validates structural/WF headers and speculatively admits a non-nested inductive block
 /// (when `recs` is provided and neither `Nat` nor `Bool` is being defined) for parallel
 /// worker verification. Falls back to eager checking for `Nat`, `Bool`, or nested inductives.

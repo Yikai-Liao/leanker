@@ -1683,7 +1683,11 @@ impl<'env> TypeChecker<'env> {
                 (env, cur) = (tc.s.push_env(env, x), ce.w2);
             }
             let mut l = tc.ensure_sort_at(env, SUB_ID, cur)?;
-            for &s1 in s_rest.iter().rev().chain(s_inline[..n.min(32)].iter().rev()) {
+            for &s1 in s_rest
+                .iter()
+                .rev()
+                .chain(s_inline[..n.min(32)].iter().rev())
+            {
                 l = tc.levels.mk_imax(s1, l);
             }
             if tc.local_consts.is_none() {
@@ -2159,9 +2163,7 @@ impl<'env> TypeChecker<'env> {
                     if !clo.uses_b0 {
                         self.s.bank.memo_mut(p_val).whnf_core = bt;
                     } else {
-                        self.s
-                            .ec2[1]
-                            .insert_with_hash(hash_u32x2(p_val, x), [p_val, x], bt);
+                        self.s.ec2[1].insert_with_hash(hash_u32x2(p_val, x), [p_val, x], bt);
                     }
                 }
                 p_val

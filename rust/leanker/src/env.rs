@@ -800,7 +800,9 @@ impl Environment {
         }
         self.bool_verified = mark.bool_verified;
         self.quot_initialized = mark.quot_initialized;
-        self.tc_saved.0 = None;
+        if let Some(ref mut s) = self.tc_saved.0 {
+            s.reset_all();
+        }
     }
 
     /// Attaches surface binder signature metadata for constant `name`.
@@ -825,8 +827,10 @@ impl Environment {
         }
         let scope = self.exprs.begin_transient_scope();
         let res = self.with_tc(f);
-        if self.exprs.end_transient_scope(scope) {
-            self.tc_saved.0 = None;
+        if self.exprs.end_transient_scope(scope)
+            && let Some(ref mut s) = self.tc_saved.0
+        {
+            s.reset_all();
         }
         res
     }
@@ -2064,7 +2068,9 @@ impl SavedTcState {
         self.verdicts.clear_shrinking(65_536);
         self.rec_rules.clear();
         self.ec2.iter_mut().for_each(|c| c.clear_shrinking(32_768));
-        self.ec_open.iter_mut().for_each(|c| c.clear_shrinking(16_384));
+        self.ec_open
+            .iter_mut()
+            .for_each(|c| c.clear_shrinking(16_384));
         self.ecp.iter_mut().for_each(|c| c.clear_shrinking(16_384));
         self.prunes.clear_shrinking(4_096);
         self.checked_lam.clear_shrinking(16_384);
@@ -2213,7 +2219,7 @@ impl SavedTcState {
         if let Some(ls) = self.subs.probe_const_ls(h, cur, eff) {
             return ls;
         }
-        self.const_lslice_many(exprs, levels, h, eff, cur, ce.w2, ce.w3)
+        self.const_lslice_many(exprs, levels, (h, eff, cur), ce.w2, ce.w3)
     }
 
     #[inline(never)]
@@ -2221,9 +2227,7 @@ impl SavedTcState {
         &mut self,
         exprs: &ExprArena,
         levels: &mut LevelArena,
-        h: u64,
-        eff: SubId,
-        cur: ExprId,
+        (h, eff, cur): (u64, SubId, ExprId),
         w2: u32,
         w3: u32,
     ) -> LSliceId {

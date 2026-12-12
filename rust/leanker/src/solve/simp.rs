@@ -751,7 +751,7 @@ fn match_bvar_pattern(
                 return false;
             };
             if let Some(prev) = bindings[s] {
-                prev == cand
+                prev == cand || tc.tc.exprs.struct_eq(prev, cand)
             } else {
                 bindings[s] = Some(cand);
                 true
@@ -764,6 +764,9 @@ fn match_bvar_pattern(
             match_bvar_pattern(tc, pf, cf, num_binders, bindings)
                 && match_bvar_pattern(tc, pa, ca, num_binders, bindings)
         }
-        _ => tc.tc.exprs.loose_bvar_range(pat) == 0 && pat == cand,
+        _ => {
+            tc.tc.exprs.loose_bvar_range(pat) == 0
+                && (pat == cand || tc.tc.exprs.struct_eq(pat, cand))
+        }
     }
 }

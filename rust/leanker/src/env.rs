@@ -1831,7 +1831,7 @@ impl<'env> ScopedTcSession<'env> {
     }
 }
 
-pub(crate) const WORKER_QUOTA_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const WORKER_QUOTA_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const EXTENDED_STACK_BUDGET: usize = 10 * 1024 * 1024;
 const GLOBAL_HARD_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024;
 static ACTIVE_OVERLAY_BYTES: std::sync::atomic::AtomicUsize =
@@ -2016,16 +2016,16 @@ impl SavedTcState {
         let mut s = Self {
             bank: ValueBank::new(),
             subs: SubBank::new(),
-            it: [8_192, 32_768, 2_048].map(IdTable::with_capacity),
-            wm: [16_384, 16_384, 512].map(WordMap::with_capacity),
-            wm64: [8_192, 2_048, 512].map(WordMap::with_capacity),
-            verdicts: WordMap::with_capacity(4_096),
-            rec_rules: FlatMap::with_capacity(256),
-            ec2: core::array::from_fn(|_| EpochCache::with_capacity(32_768)),
-            ec_open: core::array::from_fn(|_| EpochCache::with_capacity(16_384)),
-            ecp: core::array::from_fn(|_| EpochCache::with_capacity(16_384)),
-            prunes: EpochCache::with_capacity(4_096),
-            checked_lam: EpochCache::with_capacity(16_384),
+            it: [512, 1_024, 128].map(IdTable::with_capacity),
+            wm: [1_024, 1_024, 128].map(WordMap::with_capacity),
+            wm64: [512, 256, 128].map(WordMap::with_capacity),
+            verdicts: WordMap::with_capacity(512),
+            rec_rules: FlatMap::with_capacity(128),
+            ec2: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
+            ec_open: core::array::from_fn(|_| EpochCache::with_capacity(4_096)),
+            ecp: core::array::from_fn(|_| EpochCache::with_capacity(2_048)),
+            prunes: EpochCache::with_capacity(1_024),
+            checked_lam: EpochCache::with_capacity(2_048),
             drules: Vec::new(),
             dnodes: Vec::new(),
             dbranches: Vec::new(),
@@ -2056,24 +2056,24 @@ impl SavedTcState {
         self.fvar_decls.clear();
         self.bank.reset();
         self.subs.reset();
-        for (t, k) in self.it.iter_mut().zip([65_536, 262_144, 16_384]) {
+        for (t, k) in self.it.iter_mut().zip([32_768, 131_072, 8_192]) {
             t.clear_shrinking(k);
         }
-        for (m, k) in self.wm.iter_mut().zip([131_072, 131_072, 4_096]) {
+        for (m, k) in self.wm.iter_mut().zip([65_536, 65_536, 2_048]) {
             m.clear_shrinking(k);
         }
-        for (m, k) in self.wm64.iter_mut().zip([16_384, 8_192, 2_048]) {
+        for (m, k) in self.wm64.iter_mut().zip([8_192, 4_096, 1_024]) {
             m.clear_shrinking(k);
         }
-        self.verdicts.clear_shrinking(65_536);
+        self.verdicts.clear_shrinking(32_768);
         self.rec_rules.clear();
-        self.ec2.iter_mut().for_each(|c| c.clear_shrinking(32_768));
+        self.ec2.iter_mut().for_each(|c| c.clear_shrinking(4_096));
         self.ec_open
             .iter_mut()
-            .for_each(|c| c.clear_shrinking(16_384));
-        self.ecp.iter_mut().for_each(|c| c.clear_shrinking(16_384));
-        self.prunes.clear_shrinking(4_096);
-        self.checked_lam.clear_shrinking(16_384);
+            .for_each(|c| c.clear_shrinking(4_096));
+        self.ecp.iter_mut().for_each(|c| c.clear_shrinking(2_048));
+        self.prunes.clear_shrinking(1_024);
+        self.checked_lam.clear_shrinking(2_048);
         self.drules.clear();
         self.dnodes.clear();
         self.dbranches.clear();

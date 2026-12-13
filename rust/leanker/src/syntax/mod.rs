@@ -10,10 +10,19 @@
 //! - Deterministic TCB purity: zero `unsafe`, `thread_local!`, interior mutability, `Arc`/`Rc`,
 //!   or randomized hash seeds.
 
+pub mod expr;
 pub mod level;
 pub mod name;
 pub mod nat;
 
+pub use crate::syntax::expr::{
+    BankSlice, BinderInfo, ExprBank, ExprId, ExprMark, ExprView, WfExpr, bvar_mask63,
+    ensure_expr_intern, expr_has_level_param, expr_level_slice, expr_nat, expr_str, expr_struct_eq,
+    expr_view, instantiate_rev, intern_nat_expr, intern_str_expr, lift_loose_bvars,
+    loose_bvar_range, mk_app, mk_app_many, mk_bvar, mk_const, mk_const_known, mk_lam, mk_let,
+    mk_pi, mk_proj, mk_sort, mk_sort_known, rewind_exprs, set_bulk_import, subst_expr_levels,
+    unfold_apps,
+};
 pub use crate::syntax::level::{
     LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelId, LevelMark, LevelMut, LevelRead, LevelScratch,
     LevelView, allowed_level_param_mask, check_level_params, intern_level_imax, intern_level_max,

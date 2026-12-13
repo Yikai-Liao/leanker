@@ -2,12 +2,13 @@
 
 //! Roundtrip tests for bijective name mangling, Python lifting, and CIC lowering.
 
+use leanker::BinderInfo;
 use leanker::env::{ConstantInfo, DeclKind, Environment, Safety};
-use leanker::expr::BinderInfo;
 use leanker::io::lift::{ExtractedDecl, lift_decls_to_python};
 use leanker::io::mangle::{decode_name, encode_name};
 use leanker::lang::compile_module;
 use leanker::syntax::LEVEL_ZERO;
+use leanker::syntax::{mk_bvar, mk_lam, mk_pi, mk_sort};
 use leanker::{CheckOptions, ImporterSession};
 
 #[test]
@@ -60,15 +61,13 @@ fn lift_and_compile_roundtrip_with_dag_sharing_and_open_aliases() {
     // Build a deep diamond DAG proof of `(Q : Prop) -> Q -> Q` and lift it to Python `lk`.
     let q_id = leanker::syntax::intern_name_str(&mut env.names, 0, "Q");
     let h_id = leanker::syntax::intern_name_str(&mut env.names, 0, "h");
-    let prop_e = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let inner_pi = env.exprs.mk_pi(h_id, BinderInfo::Default, b0, b1);
-    let full_ty = env.exprs.mk_pi(q_id, BinderInfo::Default, prop_e, inner_pi);
-    let inner_lam = env.exprs.mk_lam(h_id, BinderInfo::Default, b0, b0);
-    let full_val = env
-        .exprs
-        .mk_lam(q_id, BinderInfo::Default, prop_e, inner_lam);
+    let prop_e = mk_sort(&mut env.exprs, &env.levels, LEVEL_ZERO);
+    let b0 = mk_bvar(&mut env.exprs, 0);
+    let b1 = mk_bvar(&mut env.exprs, 1);
+    let inner_pi = mk_pi(&mut env.exprs, h_id, BinderInfo::Default, b0, b1);
+    let full_ty = mk_pi(&mut env.exprs, q_id, BinderInfo::Default, prop_e, inner_pi);
+    let inner_lam = mk_lam(&mut env.exprs, h_id, BinderInfo::Default, b0, b0);
+    let full_val = mk_lam(&mut env.exprs, q_id, BinderInfo::Default, prop_e, inner_lam);
 
     let thm_name = leanker::syntax::intern_dotted_name(&mut env.names, "Demo.prop_id");
     let extracted = vec![ExtractedDecl {

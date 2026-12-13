@@ -11,6 +11,11 @@
 
 use stria::{EpochCache, IdTable, WordMap, hash_u32_pair_slices, mix64};
 
+use crate::nbe::val::{
+    CHECKED_BIT, FrameId, NONE, VT_LAM, ValBank, ValId, any_open_id, is_open_id, pack_open,
+    pack_sym, pack_u64, val_raw,
+};
+use crate::syntax::expr::ExprId;
 use crate::syntax::level::{
     LEVEL_ONE, LevelBank, LevelId, LevelMut, LevelRead, LevelScratch, LevelView, intern_level_succ,
     level_eq, level_has_param, level_view, subst_level,
@@ -122,7 +127,7 @@ fn intern_raw_slice(tbl: &mut LevelSubTable, items: &[u32]) -> LevelSliceId {
 }
 
 /// Interns a single-element `[l]` universe argument slice with `O(1)` small-ID lookup.
-#[inline]
+#[inline(always)]
 pub fn intern_level_1(tbl: &mut LevelSubTable, l: LevelId) -> LevelSliceId {
     if (l as usize) < 256 {
         let id = tbl.unit_slices[l as usize];
@@ -318,5 +323,208 @@ pub fn strip_motive_level(
         Some(intern_level_slice(tbl, &tail))
     } else {
         None
+    }
+}
+
+pub(crate) const APP_MEMO_CAP: usize = 4_096;
+pub(crate) const APP_MEMO_MASK: usize = APP_MEMO_CAP - 1;
+pub(crate) const MONO_CONST_CAP: usize = 2_048;
+pub(crate) const MONO_CONST_MASK: usize = MONO_CONST_CAP - 1;
+pub(crate) const SEEN_PI_WORDS: usize = 512;
+const SEEN_PI_MASK: usize = SEEN_PI_WORDS - 1;
+
+#[derive(Clone, Copy)]
+pub(crate) struct MonoConstSlot {
+    pub(crate) cname: u32,
+    pub(crate) head_val: u32,
+    pub(crate) ty_val: u32,
+}
+
+impl MonoConstSlot {
+    pub(crate) const EMPTY: Self = Self {
+        cname: u32::MAX,
+        head_val: NONE,
+        ty_val: NONE,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpenAppSlot {
+    pub(crate) expr_id: u32,
+    pub(crate) sub: u32,
+    pub(crate) val_env: u32,
+    pub(crate) val: u32,
+    pub(crate) ty_env: u32,
+    pub(crate) ty_enc: u32,
+}
+
+impl OpenAppSlot {
+    pub(crate) const EMPTY: Self = Self {
+        expr_id: u32::MAX,
+        sub: 0,
+        val_env: 0,
+        val: NONE,
+        ty_env: 0,
+        ty_enc: NONE,
+    };
+}
+
+#[inline(always)]
+pub(crate) fn should_fuse_pi_in(
+    seen_pi: &mut [u64; SEEN_PI_WORDS],
+    p_val: ValId,
+    x: ValId,
+    h: u64,
+) -> bool {
+    if any_open_id(p_val, x) {
+        return true;
+    }
+    let (idx, bit) = ((h as usize) & SEEN_PI_MASK, 1u64 << ((h >> 9) & 63));
+    let prev = seen_pi[idx];
+    if (prev & bit) == 0 {
+        seen_pi[idx] = prev | bit;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn get_inst_pi_in(
+    ec2: &[EpochCache<[u32; 2], u32>; 4],
+    h: u64,
+    p_val: ValId,
+    x: ValId,
+) -> Option<ValId> {
+    ec2[if any_open_id(p_val, x) { 1 } else { 3 }].get_with_hash(h, [p_val, x])
+}
+
+#[inline(always)]
+pub(crate) fn put_inst_pi_in(
+    ec2: &mut [EpochCache<[u32; 2], u32>; 4],
+    h: u64,
+    p_val: ValId,
+    x: ValId,
+    v: ValId,
+) {
+    let open_key = any_open_id(p_val, x);
+    if open_key || !is_open_id(v) {
+        ec2[if open_key { 1 } else { 3 }].insert_with_hash(h, [p_val, x], v);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn lookup_verdict_in(
+    verdicts: &[WordMap<u8>; 2],
+    t: ValId,
+    s: ValId,
+    typed: bool,
+) -> Option<bool> {
+    let key = pack_sym(t, s);
+    let b = *verdicts[usize::from(any_open_id(t, s))].get_with_hash(mix64(key), key)?;
+    let (tb, fb) = if typed { (3, 4) } else { (2, 12) };
+    if (b & tb) != 0 {
+        Some(true)
+    } else if (b & fb) != 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn record_verdict_in(
+    verdicts: &mut [WordMap<u8>; 2],
+    bank: &ValBank,
+    deriving: bool,
+    (t, s): (ValId, ValId),
+    (typed, eq): (bool, bool),
+) {
+    if !eq
+        && (deriving
+            || (val_raw(bank, t).0[0] & 7) == VT_LAM
+            || (val_raw(bank, s).0[0] & 7) == VT_LAM)
+    {
+        return;
+    }
+    let bits = match (typed, eq) {
+        (true, true) => 1u8,
+        (false, true) => 3u8,
+        (true, false) => 12u8,
+        (false, false) => 8u8,
+    };
+    let key = pack_sym(t, s);
+    *verdicts[usize::from(any_open_id(t, s))].get_or_insert_with_hash(mix64(key), key, || 0) |=
+        bits;
+}
+
+#[inline(always)]
+pub(crate) fn store_eval_in(
+    wm1: &mut WordMap<u32>,
+    ec_open1: &mut EpochCache<u64, u32>,
+    (e, sub): (ExprId, LevelSubId),
+    (h_key, ko): (u64, u64),
+    (closed, no_local): (bool, bool),
+    v: ValId,
+) {
+    if closed {
+        if no_local && !is_open_id(v) {
+            wm1.insert_with_hash(h_key, pack_u64(e, sub), v);
+        }
+    } else if ko != u64::MAX {
+        ec_open1.insert_with_hash(h_key, ko, v);
+    }
+}
+
+pub(crate) fn probe_open_infer_in(
+    ec_open0: &mut EpochCache<u64, u32>,
+    (e, sub, raw_env, env): (ExprId, LevelSubId, FrameId, FrameId),
+    h_raw: u64,
+    only_ok: bool,
+) -> Option<ValId> {
+    let (ko_raw, ko_env) = (pack_open(e, sub, raw_env), pack_open(e, sub, env));
+    let h_env = if env == raw_env { h_raw } else { mix64(ko_env) };
+    if env != raw_env
+        && ko_env != u64::MAX
+        && let Some(cached) = ec_open0.get_with_hash(h_env, ko_env)
+        && ((cached & CHECKED_BIT) != 0 || only_ok)
+    {
+        if ko_raw != u64::MAX {
+            ec_open0.insert_with_hash(h_raw, ko_raw, cached);
+        }
+        return Some(cached & !CHECKED_BIT);
+    }
+    None
+}
+
+#[inline(always)]
+pub(crate) fn store_infer_in(
+    wm0: &mut WordMap<u32>,
+    ec_open0: &mut EpochCache<u64, u32>,
+    (e, sub, raw_env, env): (ExprId, LevelSubId, FrameId, FrameId),
+    h_raw: u64,
+    (closed, no_local): (bool, bool),
+    enc: u32,
+) {
+    if closed {
+        if no_local && !is_open_id(enc) {
+            let kc = pack_u64(e, sub);
+            let prev = wm0.get_with_hash(h_raw, kc).copied().unwrap_or(0) & CHECKED_BIT;
+            wm0.insert_with_hash(h_raw, kc, enc | prev);
+        }
+        return;
+    }
+    let (ko_raw, ko_env) = (pack_open(e, sub, raw_env), pack_open(e, sub, env));
+    let h_env = if env == raw_env { h_raw } else { mix64(ko_env) };
+    let prev_o = if ko_env != u64::MAX {
+        ec_open0.get_with_hash(h_env, ko_env).unwrap_or(0) & CHECKED_BIT
+    } else {
+        0
+    };
+    let full = enc | prev_o;
+    if ko_env != u64::MAX {
+        ec_open0.insert_with_hash(h_env, ko_env, full);
+    }
+    if env != raw_env && ko_raw != u64::MAX {
+        ec_open0.insert_with_hash(h_raw, ko_raw, full);
     }
 }

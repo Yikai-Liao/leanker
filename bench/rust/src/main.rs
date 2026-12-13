@@ -5,6 +5,7 @@
 
 mod benchkit_sdk;
 
+use leanker::syntax::{mk_app, mk_app_many, mk_bvar, mk_const, mk_lam, mk_pi, mk_sort};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -121,17 +122,20 @@ impl DefEqWhnfKernel {
         )
         .expect("seed whnf env");
         let mut env = sess.env;
-        let sort1 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
+        let sort1 = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ONE);
         let mut pairs = Vec::with_capacity(depth);
         for i in 0..depth {
             let nm = leanker::syntax::intern_dotted_name(
                 &mut env.names,
                 &format!("d_{}", i % depth.max(4)),
             );
-            let f = env
-                .exprs
-                .mk_const(&env.levels, nm, &[leanker::syntax::LEVEL_ONE]);
-            let lhs = env.exprs.mk_app(f, sort1);
+            let f = mk_const(
+                &mut env.exprs,
+                &env.levels,
+                nm,
+                &[leanker::syntax::LEVEL_ONE],
+            );
+            let lhs = mk_app(&mut env.exprs, f, sort1);
             pairs.push((lhs, sort1));
         }
         env.seal_shared();
@@ -176,9 +180,9 @@ fn seed_eq_and_nat_env() -> Environment {
     let nat_id = env.wk.nat;
     let zero_id = env.wk.nat_zero;
     let succ_id = env.wk.nat_succ;
-    let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
-    let nat_c = env.exprs.mk_const(&env.levels, nat_id, &[]);
-    let succ_ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
+    let type0 = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ONE);
+    let nat_c = mk_const(&mut env.exprs, &env.levels, nat_id, &[]);
+    let succ_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Default, nat_c, nat_c);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -222,19 +226,19 @@ fn seed_eq_and_nat_env() -> Environment {
     // 2. Eq.{u} : {α : Sort u} -> α -> α -> Prop
     let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
     let u_lvl = leanker::syntax::intern_level_param(&mut env.levels, u_nm);
-    let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
-    let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
+    let sort_u = mk_sort(&mut env.exprs, &env.levels, u_lvl);
+    let prop = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ZERO);
     let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
     let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let p_rhs = env.exprs.mk_pi(0, BinderInfo::Default, b1, prop);
-    let p_lhs = env.exprs.mk_pi(0, BinderInfo::Default, b0, p_rhs);
-    let eq_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, p_lhs);
-    let eq_c = env.exprs.mk_const(&env.levels, eq_id, &[u_lvl]);
-    let refl_ret = env.exprs.mk_app_many(eq_c, &[b1, b0, b0]);
-    let refl_inner = env.exprs.mk_pi(0, BinderInfo::Default, b0, refl_ret);
-    let refl_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, refl_inner);
+    let b0 = mk_bvar(&mut env.exprs, 0);
+    let b1 = mk_bvar(&mut env.exprs, 1);
+    let p_rhs = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b1, prop);
+    let p_lhs = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, p_rhs);
+    let eq_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, p_lhs);
+    let eq_c = mk_const(&mut env.exprs, &env.levels, eq_id, &[u_lvl]);
+    let refl_ret = mk_app_many(&mut env.exprs, eq_c, &[b1, b0, b0]);
+    let refl_inner = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, refl_ret);
+    let refl_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, refl_inner);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -355,18 +359,18 @@ struct ResugarLiftKernel {
 impl ResugarLiftKernel {
     fn new(count: usize) -> Self {
         let mut env = seed_eq_and_nat_env();
-        let nat_c = env.exprs.mk_const(&env.levels, env.wk.nat, &[]);
-        let b0 = env.exprs.mk_bvar(0);
-        let ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
+        let nat_c = mk_const(&mut env.exprs, &env.levels, env.wk.nat, &[]);
+        let b0 = mk_bvar(&mut env.exprs, 0);
+        let ty = mk_pi(&mut env.exprs, 0, BinderInfo::Default, nat_c, nat_c);
         let mut decls = Vec::with_capacity(count);
         for i in 0..count {
             let nm = leanker::syntax::intern_dotted_name(&mut env.names, &format!("lift_fn_{i}"));
             let mut body = b0;
             for _ in 0..(i % 4 + 1) {
-                let succ = env.exprs.mk_const(&env.levels, env.wk.nat_succ, &[]);
-                body = env.exprs.mk_app(succ, body);
+                let succ = mk_const(&mut env.exprs, &env.levels, env.wk.nat_succ, &[]);
+                body = mk_app(&mut env.exprs, succ, body);
             }
-            let val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, body);
+            let val = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, body);
             let info = ConstantInfo {
                 name: nm,
                 level_params: Vec::new(),

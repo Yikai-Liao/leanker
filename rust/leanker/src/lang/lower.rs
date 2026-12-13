@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::env::OpenExprView;
 use crate::env::{
     ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Reducibility, Safety,
 };
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::expr_axiom_mask;
 use crate::io::mangle::decode_name;
 use crate::lang::inductive::{
@@ -17,12 +17,15 @@ use crate::lang::inductive::{
 use crate::lang::parser::{CallArg, Decorator, Expr, FnDef, Item, MatchArm, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
 use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_level_slice, expr_view, lift_loose_bvars, mk_app, mk_const,
+    mk_lam, mk_let, mk_pi, mk_sort, subst_expr_levels,
+};
+use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
     lookup_dotted_name,
 };
-use crate::tc::ScopedTcSession;
 
-fn span_err(sp: Span, msg: impl Into<String>) -> CompileError {
+pub(super) fn span_err(sp: Span, msg: impl Into<String>) -> CompileError {
     CompileError::new(Some(sp), msg)
 }
 
@@ -206,7 +209,7 @@ fn lower_ind_field_ty(
     (self_id, tparams, prev_fields): (NameId, &[String], &[(String, ExprId)]),
     ty_ast: &Expr,
 ) -> Result<ExprId, CompileError> {
-    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
+    let type0 = mk_sort(&mut env.exprs, &env.levels, LEVEL_ONE);
     let mut ctx = LowerCtx {
         env,
         const_masks,
@@ -405,7 +408,7 @@ fn lower_fn_def(
         } else if let Some(rt) = formal_ret_ty {
             let extra = ctx.depth - formal_param_count;
             if extra > 0 {
-                ctx.env.exprs.lift_loose_bvars(rt, 0, extra)
+                ctx.lift_bvars(rt, 0, extra)
             } else {
                 rt
             }
@@ -416,10 +419,7 @@ fn lower_fn_def(
             ));
         };
         for frame in ctx.binder_frames[..outer_count].iter().rev() {
-            ax_ty = ctx
-                .env
-                .exprs
-                .mk_pi(frame.name_id, frame.bi, frame.ty, ax_ty);
+            ax_ty = mk_pi(&mut ctx.env.exprs, frame.name_id, frame.bi, frame.ty, ax_ty);
         }
         ctx.env
             .check_expr_wf(ax_ty, &lparam_ids, Safety::Safe)
@@ -476,15 +476,18 @@ fn lower_fn_def(
     let (body_ty, sig_meta, is_theorem) = match decl_kind {
         FnDeclKind::Prop => {
             for (lid, lty, lval) in acc.let_wrappers.into_iter().rev() {
-                body_val = ctx.env.exprs.mk_let(lid, lty, lval, body_val);
+                body_val = ctx.mk_let(lid, lty, lval, body_val);
             }
             for frame in ctx.binder_frames[..outer_count].iter().rev() {
-                body_val = ctx
-                    .env
-                    .exprs
-                    .mk_pi(frame.name_id, frame.bi, frame.ty, body_val);
+                body_val = mk_pi(
+                    &mut ctx.env.exprs,
+                    frame.name_id,
+                    frame.bi,
+                    frame.ty,
+                    body_val,
+                );
             }
-            let prop_sort = ctx.env.exprs.mk_sort(&ctx.env.levels, LEVEL_ZERO);
+            let prop_sort = ctx.mk_sort(LEVEL_ZERO);
             let meta = DeclSigMeta {
                 params: Vec::new(),
                 val_binders: outer_sig,
@@ -495,13 +498,16 @@ fn lower_fn_def(
             let is_thm = decl_kind == FnDeclKind::Theorem;
             if let Some(imp_ty) = implements_closed {
                 for (lid, lty, lval) in acc.let_wrappers.into_iter().rev() {
-                    body_val = ctx.env.exprs.mk_let(lid, lty, lval, body_val);
+                    body_val = ctx.mk_let(lid, lty, lval, body_val);
                 }
                 for frame in ctx.binder_frames[..outer_count].iter().rev() {
-                    body_val = ctx
-                        .env
-                        .exprs
-                        .mk_lam(frame.name_id, frame.bi, frame.ty, body_val);
+                    body_val = mk_lam(
+                        &mut ctx.env.exprs,
+                        frame.name_id,
+                        frame.bi,
+                        frame.ty,
+                        body_val,
+                    );
                 }
                 let meta = DeclSigMeta {
                     params: Vec::new(),
@@ -516,7 +522,7 @@ fn lower_fn_def(
                 } else if let Some(rt) = formal_ret_ty {
                     let extra = ctx.depth - formal_param_count;
                     if extra > 0 {
-                        ctx.env.exprs.lift_loose_bvars(rt, 0, extra)
+                        ctx.lift_bvars(rt, 0, extra)
                     } else {
                         rt
                     }
@@ -532,15 +538,18 @@ fn lower_fn_def(
                     ));
                 };
                 for (lid, lty, lval) in acc.let_wrappers.into_iter().rev() {
-                    body_val = ctx.env.exprs.mk_let(lid, lty, lval, body_val);
-                    bty = ctx.env.exprs.mk_let(lid, lty, lval, bty);
+                    body_val = ctx.mk_let(lid, lty, lval, body_val);
+                    bty = ctx.mk_let(lid, lty, lval, bty);
                 }
                 for frame in ctx.binder_frames[..outer_count].iter().rev() {
-                    body_val = ctx
-                        .env
-                        .exprs
-                        .mk_lam(frame.name_id, frame.bi, frame.ty, body_val);
-                    bty = ctx.env.exprs.mk_pi(frame.name_id, frame.bi, frame.ty, bty);
+                    body_val = mk_lam(
+                        &mut ctx.env.exprs,
+                        frame.name_id,
+                        frame.bi,
+                        frame.ty,
+                        body_val,
+                    );
+                    bty = mk_pi(&mut ctx.env.exprs, frame.name_id, frame.bi, frame.ty, bty);
                 }
                 let meta = DeclSigMeta {
                     params: outer_sig,
@@ -612,8 +621,8 @@ fn compute_regular_height(env: &Environment, root: ExprId) -> Reducibility {
         if !visited.insert(u) {
             continue;
         }
-        match env.exprs.kind(u) {
-            ExprKind::Const(cname, _) => {
+        match expr_view(&env.exprs, u) {
+            ExprView::Const(cname, _) => {
                 if let Some(info) = env.get(cname)
                     && let DeclKind::Def {
                         reducibility: Reducibility::Regular(h),
@@ -623,16 +632,16 @@ fn compute_regular_height(env: &Environment, root: ExprId) -> Reducibility {
                     max_h = max_h.max(h);
                 }
             }
-            ExprKind::App(f, a) | ExprKind::Lam(_, _, f, a) | ExprKind::Pi(_, _, f, a) => {
+            ExprView::App(f, a) | ExprView::Lam(_, _, f, a) | ExprView::Pi(_, _, f, a) => {
                 stack.push(f);
                 stack.push(a);
             }
-            ExprKind::Let(_, t, v, b) => {
+            ExprView::Let(_, t, v, b) => {
                 stack.push(t);
                 stack.push(v);
                 stack.push(b);
             }
-            ExprKind::Proj(_, _, s) => stack.push(s),
+            ExprView::Proj(_, _, s) => stack.push(s),
             _ => {}
         }
     }
@@ -793,7 +802,7 @@ impl<'a> LowerCtx<'a> {
         sp: Span,
     ) -> Option<ExprId> {
         if decl_kind == FnDeclKind::Prop {
-            return Some(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO));
+            return Some(self.mk_sort(LEVEL_ZERO));
         }
         if let Some(g) = in_body_goal_ty {
             return Some(g);
@@ -804,7 +813,7 @@ impl<'a> LowerCtx<'a> {
         formal_ret_ty.map(|rt| {
             let extra = self.depth - formal_param_count;
             if extra > 0 {
-                self.env.exprs.lift_loose_bvars(rt, 0, extra)
+                self.lift_bvars(rt, 0, extra)
             } else {
                 rt
             }
@@ -818,7 +827,7 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<ExprId, CompileError> {
         let frames = self.binder_frames.clone();
         self.env
-            .with_scoped_tc(|sess| -> Result<ExprId, CompileError> {
+            .with_scoped_expr(|sess| -> Result<ExprId, CompileError> {
                 let mut cur_open = closed_ty;
                 for frame in &frames {
                     let dom_open = sess.open_bvars(frame.ty);
@@ -829,7 +838,7 @@ impl<'a> LowerCtx<'a> {
                     cur_open = sess
                         .whnf_open(cur_open)
                         .map_err(|e| span_err(sp, format!("WHNF error: {e}")))?;
-                    let ExprKind::Pi(_, _, _, body) = sess.tc.exprs.kind(cur_open) else {
+                    let OpenExprView::Pi(_, _, _, body) = sess.tc.exprs.view(cur_open) else {
                         return Err(span_err(
                             sp,
                             "too many telescope binders for `implements=...` target type",
@@ -907,7 +916,7 @@ impl<'a> LowerCtx<'a> {
                                 CallArg::Pos(e) => ("_h".to_owned(), e),
                                 CallArg::Kw { name, value } => (name.clone(), value),
                             };
-                            let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                            let prop_sort = self.mk_sort(LEVEL_ZERO);
                             let dom = self.lower_expr_expected(hexpr, Some(prop_sort))?;
                             let h_id = intern_name_str(&mut self.env.names, 0, &hname);
                             self.push_binder(hname, h_id, BinderInfo::Default, dom);
@@ -973,7 +982,7 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 Stmt::Assert { test, proof, span } => {
-                    let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                    let prop_sort = self.mk_sort(LEVEL_ZERO);
                     let p_ty = self.lower_expr_expected(test, Some(prop_sort))?;
                     let Some(pr_ast) = proof else {
                         return Err(span_err(
@@ -1113,17 +1122,14 @@ impl<'a> LowerCtx<'a> {
             ));
         }
 
-        let lifted_target = self.env.exprs.lift_loose_bvars(target_ty, 0, 1);
-        let motive = self
-            .env
-            .exprs
-            .mk_lam(0, BinderInfo::Default, subj_ty, lifted_target);
+        let lifted_target = self.lift_bvars(target_ty, 0, 1);
+        let motive = self.mk_lam(0, BinderInfo::Default, subj_ty, lifted_target);
 
         let mut rec_app = plan.rec_const;
         for &p in &plan.param_args {
-            rec_app = self.env.exprs.mk_app(rec_app, p);
+            rec_app = self.mk_app(rec_app, p);
         }
-        rec_app = self.env.exprs.mk_app(rec_app, motive);
+        rec_app = self.mk_app(rec_app, motive);
 
         for (cidx, &(_cid, nf_u32)) in plan.ctors.iter().enumerate() {
             let arm = ordered_arms[cidx].unwrap();
@@ -1156,7 +1162,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
 
-            let arm_target = self.env.exprs.lift_loose_bvars(target_ty, 0, step as u32);
+            let arm_target = self.lift_bvars(target_ty, 0, step as u32);
             let mut arm_acc = BodyAcc::default();
             self.lower_stmts(
                 &arm.body,
@@ -1179,40 +1185,46 @@ impl<'a> LowerCtx<'a> {
                 ));
             };
             for (lid, lty, lval) in arm_acc.let_wrappers.into_iter().rev() {
-                arm_val = self.env.exprs.mk_let(lid, lty, lval, arm_val);
+                arm_val = self.mk_let(lid, lty, lval, arm_val);
                 self.binder_frames.pop();
                 self.depth -= 1;
             }
             while self.binder_frames.len() > base_frames {
                 let fr = self.binder_frames.pop().unwrap();
                 self.depth -= 1;
-                arm_val = self.env.exprs.mk_lam(fr.name_id, fr.bi, fr.ty, arm_val);
+                arm_val = self.mk_lam(fr.name_id, fr.bi, fr.ty, arm_val);
             }
             self.locals.truncate(saved_locals);
-            rec_app = self.env.exprs.mk_app(rec_app, arm_val);
+            rec_app = self.mk_app(rec_app, arm_val);
         }
 
-        rec_app = self.env.exprs.mk_app(rec_app, subj_e);
+        rec_app = self.mk_app(rec_app, subj_e);
         Ok(rec_app)
     }
 
-    pub(super) fn run_in_open_tc<R>(
-        &mut self,
-        f: impl FnOnce(&mut ScopedTcSession<'_>, &[UsingDict], u32) -> R,
-    ) -> R {
-        let frames = self.binder_frames.clone();
-        let using = self.using_dicts.clone();
-        let cur_depth = self.depth;
-        self.env.with_scoped_tc(|sess| {
-            for frame in &frames {
-                let dom_open = sess.open_bvars(frame.ty);
-                let _ = {
-                    let val_open = frame.let_val.map(|v| sess.open_bvars(v));
-                    sess.push_binder_open(dom_open, val_open)
-                };
-            }
-            f(sess, &using, cur_depth)
-        })
+    pub(super) fn mk_sort(&mut self, u: LevelId) -> ExprId {
+        mk_sort(&mut self.env.exprs, &self.env.levels, u)
+    }
+    pub(super) fn mk_const(&mut self, c: NameId, us: &[LevelId]) -> ExprId {
+        mk_const(&mut self.env.exprs, &self.env.levels, c, us)
+    }
+    pub(super) fn mk_app(&mut self, f: ExprId, a: ExprId) -> ExprId {
+        mk_app(&mut self.env.exprs, f, a)
+    }
+    pub(super) fn mk_app_many(&mut self, f: ExprId, args: &[ExprId]) -> ExprId {
+        crate::syntax::mk_app_many(&mut self.env.exprs, f, args)
+    }
+    pub(super) fn mk_lam(&mut self, n: NameId, bi: BinderInfo, d: ExprId, b: ExprId) -> ExprId {
+        mk_lam(&mut self.env.exprs, n, bi, d, b)
+    }
+    pub(super) fn mk_pi(&mut self, n: NameId, bi: BinderInfo, d: ExprId, b: ExprId) -> ExprId {
+        mk_pi(&mut self.env.exprs, n, bi, d, b)
+    }
+    pub(super) fn mk_let(&mut self, n: NameId, t: ExprId, v: ExprId, b: ExprId) -> ExprId {
+        mk_let(&mut self.env.exprs, n, t, v, b)
+    }
+    pub(super) fn lift_bvars(&mut self, e: ExprId, from: u32, amt: u32) -> ExprId {
+        lift_loose_bvars(&mut self.env.exprs, e, from, amt)
     }
 
     pub(super) fn infer_type_bvar(
@@ -1220,7 +1232,7 @@ impl<'a> LowerCtx<'a> {
         e_bvar: ExprId,
         sp: Span,
     ) -> Result<ExprId, CompileError> {
-        if let ExprKind::Const(cid, sl) = self.env.exprs.kind(e_bvar)
+        if let ExprView::Const(cid, sl) = expr_view(&self.env.exprs, e_bvar)
             && let Some(info) = self.env.get(cid)
         {
             if info.level_params.is_empty() {
@@ -1228,9 +1240,10 @@ impl<'a> LowerCtx<'a> {
             }
             let lparams = info.level_params.clone();
             let raw_ty = info.ty;
-            let us = self.env.exprs.level_slice(sl).to_vec();
+            let us = expr_level_slice(&self.env.exprs, sl).to_vec();
             if lparams.len() == us.len() {
-                return Ok(self.env.exprs.subst_levels(
+                return Ok(subst_expr_levels(
+                    &mut self.env.exprs,
                     &mut self.env.levels,
                     raw_ty,
                     &lparams,
@@ -1238,7 +1251,7 @@ impl<'a> LowerCtx<'a> {
                 ));
             }
         }
-        self.run_in_open_tc(|sess, _, _| {
+        self.run_in_open_tc_expr(|sess, _, _| {
             let e_open = sess.open_bvars(e_bvar);
             let ty_open = sess
                 .infer_open(e_open)
@@ -1247,43 +1260,14 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
-    pub(super) fn infer_sort_bvar(
-        &mut self,
-        ty_bvar: ExprId,
-        sp: Span,
-    ) -> Result<LevelId, CompileError> {
-        self.run_in_open_tc(|sess, _, _| {
-            let ty_open = sess.open_bvars(ty_bvar);
-            sess.ensure_sort_open(ty_open)
-                .map_err(|ke| span_err(sp, format!("expected Sort/Type: {ke}")))
-        })
-    }
-
-    pub(super) fn extract_pi_domain_bvar(
-        &mut self,
-        ty_bvar: ExprId,
-        sp: Span,
-    ) -> Result<ExprId, CompileError> {
-        self.run_in_open_tc(|sess, _, _| {
-            let open = sess.open_bvars(ty_bvar);
-            let w = sess
-                .whnf_open(open)
-                .map_err(|ke| span_err(sp, format!("WHNF failed: {ke}")))?;
-            let ExprKind::Pi(_, _, dom, _) = sess.tc.exprs.kind(w) else {
-                return Err(span_err(sp, "expected function Pi type"));
-            };
-            Ok(sess.close_to_bvars(dom))
-        })
-    }
-
     pub(super) fn try_peel_pi_bvar(&mut self, ty_bvar: ExprId) -> Option<(ExprId, ExprId)> {
-        if let ExprKind::Pi(_, _, dom, body) = self.env.exprs.kind(ty_bvar) {
+        if let ExprView::Pi(_, _, dom, body) = expr_view(&self.env.exprs, ty_bvar) {
             return Some((dom, body));
         }
-        self.run_in_open_tc(|sess, _, _| {
+        self.run_in_open_tc_opt_pair(|sess, _, _| {
             let open = sess.open_bvars(ty_bvar);
             let w = sess.whnf_open(open).ok()?;
-            let ExprKind::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.kind(w) else {
+            let OpenExprView::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.view(w) else {
                 return None;
             };
             let dom_closed = sess.close_to_bvars(dom_open);
@@ -1312,7 +1296,7 @@ impl<'a> LowerCtx<'a> {
                 format!("unknown kernel constant `{dotted}`"),
             ));
         }
-        Ok(self.env.exprs.mk_const(&self.env.levels, nid, us))
+        Ok(self.mk_const(nid, us))
     }
 
     pub(super) fn is_local_name(&self, ident: &str) -> bool {

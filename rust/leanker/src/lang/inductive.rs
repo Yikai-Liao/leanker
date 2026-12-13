@@ -6,10 +6,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::env::{DeclKind, DeclSigMeta, Environment, ParamMeta};
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::{RawCtor, RawIndType, declare_inductive};
 use crate::lang::parser::{Expr, StructDef, TypeUnionDef};
 use crate::lang::{CompileError, CompiledDecl, Span};
+use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_level_slice, expr_view, lift_loose_bvars, mk_app, mk_bvar,
+    mk_const, mk_pi, mk_sort, unfold_apps,
+};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
 };
@@ -105,7 +108,7 @@ where
         ));
     }
     let mk_id = intern_name_str(&mut env.names, s_id, "mk");
-    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
+    let type0 = mk_sort(&mut env.exprs, &env.levels, LEVEL_ONE);
     let num_params = sdef.type_params.len();
 
     // Build `S : (T_0 : Type 0) -> ... -> Type 0`.
@@ -119,7 +122,7 @@ where
         });
     }
     for pm in s_sig_params.iter().rev() {
-        s_ty = env.exprs.mk_pi(pm.name, BinderInfo::Default, type0, s_ty);
+        s_ty = mk_pi(&mut env.exprs, pm.name, BinderInfo::Default, type0, s_ty);
     }
 
     // Build constructor `S.mk : {T_0 : Type 0} -> ... -> (f_0 : FTy_0) -> ... -> S T_0 ...`.
@@ -136,20 +139,20 @@ where
             f_ast,
         )?;
         field_tys_bvar.push((fname.clone(), fty));
-        let bvar_ref = env.exprs.mk_bvar(0);
+        let bvar_ref = mk_bvar(&mut env.exprs, 0);
         // Lift existing `prev_fields` refs by 1 and push current field at depth 0.
         for (_, pe) in &mut prev_fields {
-            *pe = env.exprs.lift_loose_bvars(*pe, 0, 1);
+            *pe = lift_loose_bvars(&mut env.exprs, *pe, 0, 1);
         }
         prev_fields.push((fname.clone(), bvar_ref));
         let _ = idx;
     }
     let num_fields = field_tys_bvar.len();
-    let mut ret_app = env.exprs.mk_const(&env.levels, s_id, &[]);
+    let mut ret_app = mk_const(&mut env.exprs, &env.levels, s_id, &[]);
     for i in 0..num_params {
         let bidx = (num_params + num_fields - 1 - i) as u32;
-        let b = env.exprs.mk_bvar(bidx);
-        ret_app = env.exprs.mk_app(ret_app, b);
+        let b = mk_bvar(&mut env.exprs, bidx);
+        ret_app = mk_app(&mut env.exprs, ret_app, b);
     }
 
     let mut mk_ty = ret_app;
@@ -162,7 +165,7 @@ where
     }
     for (fname, fty) in field_tys_bvar.iter().rev() {
         let fid = intern_name_str(&mut env.names, 0, fname);
-        mk_ty = env.exprs.mk_pi(fid, BinderInfo::Default, *fty, mk_ty);
+        mk_ty = mk_pi(&mut env.exprs, fid, BinderInfo::Default, *fty, mk_ty);
     }
     for (fname, _) in &field_tys_bvar {
         mk_sig_params.push(ParamMeta {
@@ -171,7 +174,7 @@ where
         });
     }
     for pm in mk_sig_params[..num_params].iter().rev() {
-        mk_ty = env.exprs.mk_pi(pm.name, BinderInfo::Implicit, type0, mk_ty);
+        mk_ty = mk_pi(&mut env.exprs, pm.name, BinderInfo::Implicit, type0, mk_ty);
     }
 
     let raw_ind = RawIndType {
@@ -267,7 +270,7 @@ where
         ));
     }
 
-    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
+    let type0 = mk_sort(&mut env.exprs, &env.levels, LEVEL_ONE);
     let num_params = udef.type_params.len();
     let mut u_ty = type0;
     let mut u_sig_params = Vec::with_capacity(num_params);
@@ -278,7 +281,7 @@ where
         });
     }
     for pm in u_sig_params.iter().rev() {
-        u_ty = env.exprs.mk_pi(pm.name, BinderInfo::Default, type0, u_ty);
+        u_ty = mk_pi(&mut env.exprs, pm.name, BinderInfo::Default, type0, u_ty);
     }
 
     let mut seen_variants = HashSet::new();
@@ -310,24 +313,24 @@ where
             let fnm = opt_nm.clone().unwrap_or_else(|| format!("f_{fidx}"));
             f_tys.push((fnm.clone(), fty));
             for (_, pe) in &mut prev_fields {
-                *pe = env.exprs.lift_loose_bvars(*pe, 0, 1);
+                *pe = lift_loose_bvars(&mut env.exprs, *pe, 0, 1);
             }
             if opt_nm.is_some() {
-                prev_fields.push((fnm, env.exprs.mk_bvar(0)));
+                prev_fields.push((fnm, mk_bvar(&mut env.exprs, 0)));
             }
         }
 
         let nf = f_tys.len();
-        let mut ret_app = env.exprs.mk_const(&env.levels, u_id, &[]);
+        let mut ret_app = mk_const(&mut env.exprs, &env.levels, u_id, &[]);
         for i in 0..num_params {
             let bidx = (num_params + nf - 1 - i) as u32;
-            let b = env.exprs.mk_bvar(bidx);
-            ret_app = env.exprs.mk_app(ret_app, b);
+            let b = mk_bvar(&mut env.exprs, bidx);
+            ret_app = mk_app(&mut env.exprs, ret_app, b);
         }
         let mut c_ty = ret_app;
         for (fnm, fty) in f_tys.iter().rev() {
             let fid = intern_name_str(&mut env.names, 0, fnm);
-            c_ty = env.exprs.mk_pi(fid, BinderInfo::Default, *fty, c_ty);
+            c_ty = mk_pi(&mut env.exprs, fid, BinderInfo::Default, *fty, c_ty);
         }
         let mut c_sig = Vec::with_capacity(num_params + nf);
         for tp in &udef.type_params {
@@ -337,7 +340,7 @@ where
             });
         }
         for pm in c_sig[..num_params].iter().rev() {
-            c_ty = env.exprs.mk_pi(pm.name, BinderInfo::Implicit, type0, c_ty);
+            c_ty = mk_pi(&mut env.exprs, pm.name, BinderInfo::Implicit, type0, c_ty);
         }
         for (fnm, _) in &f_tys {
             c_sig.push(ParamMeta {
@@ -425,14 +428,14 @@ pub(crate) fn prepare_rec_match_plan(
     sp: Span,
 ) -> Result<RecMatchPlan, CompileError> {
     let mut args = Vec::new();
-    let head = env.exprs.unfold_apps(subj_ty, &mut args);
-    let ExprKind::Const(ind_id, sl) = env.exprs.kind(head) else {
+    let head = unfold_apps(&env.exprs, subj_ty, &mut args);
+    let ExprView::Const(ind_id, sl) = expr_view(&env.exprs, head) else {
         return Err(CompileError::new(
             Some(sp),
             "match subject type is not an inductive type",
         ));
     };
-    let ind_lvls: Vec<LevelId> = env.exprs.level_slice(sl).to_vec();
+    let ind_lvls: Vec<LevelId> = expr_level_slice(&env.exprs, sl).to_vec();
     let Some(ind_info) = env.get(ind_id).cloned() else {
         return Err(CompileError::new(Some(sp), "unknown inductive type"));
     };
@@ -485,7 +488,7 @@ pub(crate) fn prepare_rec_match_plan(
             "unexpected recursor universe parameter arity",
         ));
     }
-    let rec_const = env.exprs.mk_const(&env.levels, rec_id, &rec_lvls);
+    let rec_const = mk_const(&mut env.exprs, &env.levels, rec_id, &rec_lvls);
     let mut ctor_specs = Vec::with_capacity(ctors.len());
     for cid in ctors {
         let Some(cinfo) = env.get(cid) else {

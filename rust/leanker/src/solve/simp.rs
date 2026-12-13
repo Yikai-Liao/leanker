@@ -8,13 +8,13 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr, mk_const_open, mk_eq_mp,
     mk_eq_mpr, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId, format_name};
 use crate::tc::ScopedTcSession;
+use crate::{BinderInfo, ExprId, OpenExprView as ExprView};
 
 const MAX_ENODES: usize = 2048;
 
@@ -70,7 +70,7 @@ fn solve_goal_open(
     }
 
     // 3. `Pi` implication / universal goal -> introduce binder into `ScopedTcSession` and recurse.
-    if let ExprKind::Pi(nm, bi, dom, body) = tc.tc.exprs.kind(goal) {
+    if let ExprView::Pi(nm, bi, dom, body) = tc.tc.exprs.view(goal) {
         let (fv, fv_e) = tc.push_binder_open(dom, None);
         let body_open = tc.tc.exprs.instantiate1(body, fv_e);
         let mut child_hyps = hyps.to_vec();
@@ -183,7 +183,7 @@ fn harvest_and_splits(
 }
 
 fn is_const_named(tc: &ScopedTcSession<'_>, e: ExprId, name: &str) -> bool {
-    matches!(tc.tc.exprs.kind(e), ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == name)
+    matches!(tc.tc.exprs.view(e), ExprView::Const(c, _) if format_name(&tc.tc.env.names, c) == name)
 }
 
 fn match_bin_const(
@@ -223,18 +223,18 @@ fn dag_ast_cost(tc: &ScopedTcSession<'_>, u: ExprId, memo: &mut HashMap<ExprId, 
     if let Some(&c) = memo.get(&u) {
         return c;
     }
-    let cost = match tc.tc.exprs.kind(u) {
-        ExprKind::App(f, a) => 1u32
+    let cost = match tc.tc.exprs.view(u) {
+        ExprView::App(f, a) => 1u32
             .saturating_add(dag_ast_cost(tc, f, memo))
             .saturating_add(dag_ast_cost(tc, a, memo)),
-        ExprKind::Lam(_, _, d, b) | ExprKind::Pi(_, _, d, b) => 2u32
+        ExprView::Lam(_, _, d, b) | ExprView::Pi(_, _, d, b) => 2u32
             .saturating_add(dag_ast_cost(tc, d, memo))
             .saturating_add(dag_ast_cost(tc, b, memo)),
-        ExprKind::Let(_, t, v, b) => 2u32
+        ExprView::Let(_, t, v, b) => 2u32
             .saturating_add(dag_ast_cost(tc, t, memo))
             .saturating_add(dag_ast_cost(tc, v, memo))
             .saturating_add(dag_ast_cost(tc, b, memo)),
-        ExprKind::Proj(_, _, s) => 1u32.saturating_add(dag_ast_cost(tc, s, memo)),
+        ExprView::Proj(_, _, s) => 1u32.saturating_add(dag_ast_cost(tc, s, memo)),
         _ => 1,
     };
     memo.insert(u, cost);
@@ -292,7 +292,7 @@ impl CongrGraph {
         if self.nodes.len() >= MAX_ENODES {
             return self.intern_leaf(tc, e, cost_memo);
         }
-        if let ExprKind::Let(_, _, val, body) = tc.tc.exprs.kind(e) {
+        if let ExprView::Let(_, _, val, body) = tc.tc.exprs.view(e) {
             let unfolded = tc.tc.exprs.instantiate1(body, val);
             let id_e = self.intern_leaf(tc, e, cost_memo);
             let id_u = self.intern_dag(tc, unfolded, cost_memo);
@@ -314,7 +314,7 @@ impl CongrGraph {
             }
             return id_e;
         }
-        let app_ch = if let ExprKind::App(f, a) = tc.tc.exprs.kind(e) {
+        let app_ch = if let ExprView::App(f, a) = tc.tc.exprs.view(e) {
             let fid = self.intern_dag(tc, f, cost_memo);
             let aid = self.intern_dag(tc, a, cost_memo);
             Some((fid, aid))
@@ -404,7 +404,7 @@ impl CongrGraph {
                         ty: prop_sort,
                     },
                 );
-            } else if matches!(tc.tc.exprs.kind(h.ty), ExprKind::Pi(_, _, _, _)) {
+            } else if matches!(tc.tc.exprs.view(h.ty), ExprView::Pi(_, _, _, _)) {
                 quant_lemmas.push(*h);
             }
         }
@@ -430,7 +430,7 @@ impl CongrGraph {
     ) {
         let mut num_binders = 0usize;
         let mut cur_ty = lem.ty;
-        while let ExprKind::Pi(_, _, _, body) = tc.tc.exprs.kind(cur_ty) {
+        while let ExprView::Pi(_, _, _, body) = tc.tc.exprs.view(cur_ty) {
             num_binders += 1;
             cur_ty = body;
             if num_binders > 8 {
@@ -648,7 +648,7 @@ impl CongrGraph {
                     .infer_open(self.nodes[f1])
                     .and_then(|t| tc.whnf_open(t))
                     .map_err(|e| SolveError::new(format!("congr fn infer: {e}")))?;
-                if let ExprKind::Pi(_, _, _, body) = tc.tc.exprs.kind(f1_ty)
+                if let ExprView::Pi(_, _, _, body) = tc.tc.exprs.view(f1_ty)
                     && tc.tc.exprs.loose_bvar_range(body) > 0
                 {
                     return Err(SolveError::new(
@@ -722,7 +722,7 @@ fn match_eq_pattern(
     if args.len() != 3 {
         return None;
     }
-    let ExprKind::Const(c, sl) = tc.tc.exprs.kind(head) else {
+    let ExprView::Const(c, sl) = tc.tc.exprs.view(head) else {
         return None;
     };
     if lookup_const(tc.tc.env, "Eq") != Some(c) {
@@ -741,8 +741,8 @@ fn match_bvar_pattern(
     num_binders: usize,
     bindings: &mut [Option<ExprId>],
 ) -> bool {
-    match tc.tc.exprs.kind(pat) {
-        ExprKind::BVar(idx) => {
+    match tc.tc.exprs.view(pat) {
+        ExprView::BVar(idx) => {
             let slot = num_binders.checked_sub(1 + (idx as usize));
             let Some(s) = slot else {
                 return false;
@@ -754,8 +754,8 @@ fn match_bvar_pattern(
                 true
             }
         }
-        ExprKind::App(pf, pa) => {
-            let ExprKind::App(cf, ca) = tc.tc.exprs.kind(cand) else {
+        ExprView::App(pf, pa) => {
+            let ExprView::App(cf, ca) = tc.tc.exprs.view(cand) else {
                 return false;
             };
             match_bvar_pattern(tc, pf, cf, num_binders, bindings)

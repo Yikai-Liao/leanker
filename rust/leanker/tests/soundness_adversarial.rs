@@ -4,6 +4,7 @@
 //! 5-category Must-Reject adversarial soundness suite and certifying
 //! solver (`ring`, `linarith`, `simp`), `lk.Struct` / `match`, and `EnvMark` tests.
 
+use leanker::syntax::{mk_app, mk_app_many, mk_bvar, mk_const, mk_lam, mk_pi, mk_sort};
 use std::collections::HashMap;
 
 static DRIVER_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -45,8 +46,8 @@ fn add_axiom_with_sig(
 /// `CommRing` algebraic laws, and `Nat` linear order laws) with zero trusted shortcuts.
 fn build_algebraic_test_env() -> Environment {
     let mut env = Environment::new();
-    let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
-    let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
+    let prop = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ZERO);
+    let type0 = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ONE);
 
     // 1. False, True, Not, Or
     let false_id = leanker::syntax::intern_dotted_name(&mut env.names, "False");
@@ -70,7 +71,7 @@ fn build_algebraic_test_env() -> Environment {
     .expect("False");
     let true_id = leanker::syntax::intern_dotted_name(&mut env.names, "True");
     let true_intro = leanker::syntax::intern_dotted_name(&mut env.names, "True.intro");
-    let true_c = env.exprs.mk_const(&env.levels, true_id, &[]);
+    let true_c = mk_const(&mut env.exprs, &env.levels, true_id, &[]);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -100,14 +101,14 @@ fn build_algebraic_test_env() -> Environment {
     .expect("True");
 
     // Not(P : Prop) := P -> False
-    let false_c = env.exprs.mk_const(&env.levels, false_id, &[]);
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let b2 = env.exprs.mk_bvar(2);
-    let b3 = env.exprs.mk_bvar(3);
-    let not_ty = env.exprs.mk_pi(0, BinderInfo::Default, prop, prop);
-    let not_body = env.exprs.mk_pi(0, BinderInfo::Default, b0, false_c);
-    let not_val = env.exprs.mk_lam(0, BinderInfo::Default, prop, not_body);
+    let false_c = mk_const(&mut env.exprs, &env.levels, false_id, &[]);
+    let b0 = mk_bvar(&mut env.exprs, 0);
+    let b1 = mk_bvar(&mut env.exprs, 1);
+    let b2 = mk_bvar(&mut env.exprs, 2);
+    let b3 = mk_bvar(&mut env.exprs, 3);
+    let not_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Default, prop, prop);
+    let not_body = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, false_c);
+    let not_val = mk_lam(&mut env.exprs, 0, BinderInfo::Default, prop, not_body);
     let not_id = leanker::syntax::intern_dotted_name(&mut env.names, "Not");
     env.insert(ConstantInfo {
         name: not_id,
@@ -126,8 +127,8 @@ fn build_algebraic_test_env() -> Environment {
     let nat_id = env.wk.nat;
     let zero_id = env.wk.nat_zero;
     let succ_id = env.wk.nat_succ;
-    let nat_c = env.exprs.mk_const(&env.levels, nat_id, &[]);
-    let succ_ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
+    let nat_c = mk_const(&mut env.exprs, &env.levels, nat_id, &[]);
+    let succ_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Default, nat_c, nat_c);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -171,16 +172,16 @@ fn build_algebraic_test_env() -> Environment {
     // 3. Eq.{u} : {α : Sort u} -> α -> α -> Prop
     let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
     let u_lvl = leanker::syntax::intern_level_param(&mut env.levels, u_nm);
-    let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
+    let sort_u = mk_sort(&mut env.exprs, &env.levels, u_lvl);
     let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
     let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
-    let p_rhs = env.exprs.mk_pi(0, BinderInfo::Default, b1, prop);
-    let p_lhs = env.exprs.mk_pi(0, BinderInfo::Default, b0, p_rhs);
-    let eq_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, p_lhs);
-    let eq_c = env.exprs.mk_const(&env.levels, eq_id, &[u_lvl]);
-    let refl_ret = env.exprs.mk_app_many(eq_c, &[b1, b0, b0]);
-    let refl_in = env.exprs.mk_pi(0, BinderInfo::Default, b0, refl_ret);
-    let refl_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, refl_in);
+    let p_rhs = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b1, prop);
+    let p_lhs = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, p_rhs);
+    let eq_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, p_lhs);
+    let eq_c = mk_const(&mut env.exprs, &env.levels, eq_id, &[u_lvl]);
+    let refl_ret = mk_app_many(&mut env.exprs, eq_c, &[b1, b0, b0]);
+    let refl_in = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, refl_ret);
+    let refl_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, refl_in);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -212,16 +213,16 @@ fn build_algebraic_test_env() -> Environment {
     // Exists.{u} : {α : Sort u} -> (α -> Prop) -> Prop (Prop-only inductive, 0 universe elim!)
     let ex_id = leanker::syntax::intern_dotted_name(&mut env.names, "Exists");
     let ex_intro = leanker::syntax::intern_dotted_name(&mut env.names, "Exists.intro");
-    let pred_ty = env.exprs.mk_pi(0, BinderInfo::Default, b0, prop);
-    let ex_p1 = env.exprs.mk_pi(0, BinderInfo::Default, pred_ty, prop);
-    let ex_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, ex_p1);
-    let ex_c = env.exprs.mk_const(&env.levels, ex_id, &[u_lvl]);
-    let ex_ret = env.exprs.mk_app_many(ex_c, &[b3, b2]);
-    let px = env.exprs.mk_app(b1, b0);
-    let ex_i3 = env.exprs.mk_pi(0, BinderInfo::Default, px, ex_ret);
-    let ex_i2 = env.exprs.mk_pi(0, BinderInfo::Default, b1, ex_i3);
-    let ex_i1 = env.exprs.mk_pi(0, BinderInfo::Implicit, pred_ty, ex_i2);
-    let ex_ity = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, ex_i1);
+    let pred_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b0, prop);
+    let ex_p1 = mk_pi(&mut env.exprs, 0, BinderInfo::Default, pred_ty, prop);
+    let ex_ty = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, ex_p1);
+    let ex_c = mk_const(&mut env.exprs, &env.levels, ex_id, &[u_lvl]);
+    let ex_ret = mk_app_many(&mut env.exprs, ex_c, &[b3, b2]);
+    let px = mk_app(&mut env.exprs, b1, b0);
+    let ex_i3 = mk_pi(&mut env.exprs, 0, BinderInfo::Default, px, ex_ret);
+    let ex_i2 = mk_pi(&mut env.exprs, 0, BinderInfo::Default, b1, ex_i3);
+    let ex_i1 = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, pred_ty, ex_i2);
+    let ex_ity = mk_pi(&mut env.exprs, 0, BinderInfo::Implicit, sort_u, ex_i1);
     declare_inductive(
         &mut env,
         vec![RawIndType {
@@ -268,32 +269,31 @@ fn has_const(env: &Environment, dotted: &str) -> bool {
 fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
     // Define computable Peano `Nat.add` and `Nat.mul` via `Nat.rec` so literals `0, 1, 2, ...`
     // reduce definitionally in `TypeChecker`!
-    let nat_c = env.exprs.mk_const(&env.levels, env.wk.nat, &[]);
-    let zero_c = env.exprs.mk_const(&env.levels, env.wk.nat_zero, &[]);
-    let succ_c = env.exprs.mk_const(&env.levels, env.wk.nat_succ, &[]);
-    let rec1 = env.exprs.mk_const(
+    let nat_c = mk_const(&mut env.exprs, &env.levels, env.wk.nat, &[]);
+    let zero_c = mk_const(&mut env.exprs, &env.levels, env.wk.nat_zero, &[]);
+    let succ_c = mk_const(&mut env.exprs, &env.levels, env.wk.nat_succ, &[]);
+    let rec1 = mk_const(
+        &mut env.exprs,
         &env.levels,
         leanker::syntax::intern_dotted_name(&mut env.names, "Nat.rec"),
         &[leanker::syntax::LEVEL_ONE],
     );
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let b2 = env.exprs.mk_bvar(2);
+    let b0 = mk_bvar(&mut env.exprs, 0);
+    let b1 = mk_bvar(&mut env.exprs, 1);
+    let b2 = mk_bvar(&mut env.exprs, 2);
     let bin_nat_ty = {
-        let p1 = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
-        env.exprs.mk_pi(0, BinderInfo::Default, nat_c, p1)
+        let p1 = mk_pi(&mut env.exprs, 0, BinderInfo::Default, nat_c, nat_c);
+        mk_pi(&mut env.exprs, 0, BinderInfo::Default, nat_c, p1)
     };
-    let const_nat_motive = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, nat_c);
+    let const_nat_motive = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, nat_c);
 
     // Nat.add(a, b) := @Nat.rec.{1}(fun _ => Nat, a, fun _ ih => Nat.succ ih, b)
-    let succ_ih = env.exprs.mk_app(succ_c, b0);
-    let step_in = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, succ_ih);
-    let step_add = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, step_in);
-    let add_rec = env
-        .exprs
-        .mk_app_many(rec1, &[const_nat_motive, b1, step_add, b0]);
-    let add_l1 = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, add_rec);
-    let add_val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, add_l1);
+    let succ_ih = mk_app(&mut env.exprs, succ_c, b0);
+    let step_in = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, succ_ih);
+    let step_add = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, step_in);
+    let add_rec = mk_app_many(&mut env.exprs, rec1, &[const_nat_motive, b1, step_add, b0]);
+    let add_l1 = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, add_rec);
+    let add_val = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, add_l1);
     env.insert(ConstantInfo {
         name: env.wk.nat_add,
         level_params: Vec::new(),
@@ -308,16 +308,18 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
     .expect("Nat.add");
 
     // Nat.mul(a, b) := @Nat.rec.{1}(fun _ => Nat, Nat.zero, fun _ ih => Nat.add ih a, b)
-    let add_c = env.exprs.mk_const(&env.levels, env.wk.nat_add, &[]);
+    let add_c = mk_const(&mut env.exprs, &env.levels, env.wk.nat_add, &[]);
     let b3 = b3_from(&mut env.exprs);
-    let ih_plus_a = env.exprs.mk_app_many(add_c, &[b0, b3]);
-    let mul_in = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, ih_plus_a);
-    let step_mul = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_in);
-    let mul_rec = env
-        .exprs
-        .mk_app_many(rec1, &[const_nat_motive, zero_c, step_mul, b0]);
-    let mul_l1 = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_rec);
-    let mul_val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_l1);
+    let ih_plus_a = mk_app_many(&mut env.exprs, add_c, &[b0, b3]);
+    let mul_in = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, ih_plus_a);
+    let step_mul = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, mul_in);
+    let mul_rec = mk_app_many(
+        &mut env.exprs,
+        rec1,
+        &[const_nat_motive, zero_c, step_mul, b0],
+    );
+    let mul_l1 = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, mul_rec);
+    let mul_val = mk_lam(&mut env.exprs, 0, BinderInfo::Default, nat_c, mul_l1);
     env.insert(ConstantInfo {
         name: env.wk.nat_mul,
         level_params: Vec::new(),
@@ -461,8 +463,8 @@ def nat_lt_irrefl(a: lk.Nat) -> lk.Prop:
     compile_module(env, nat_laws_py).expect("seed Nat semiring and order laws");
 }
 
-fn b3_from(exprs: &mut leanker::ExprArena) -> u32 {
-    exprs.mk_bvar(3)
+fn b3_from(exprs: &mut leanker::ExprBank) -> u32 {
+    mk_bvar(exprs, 3)
 }
 
 fn seed_abstract_comm_ring_laws(env: &mut Environment) {
@@ -995,7 +997,7 @@ def temp_thm(x: lk.Nat) -> lk.Prop:
     assert!(has_const(&env, "TempOpt"));
     assert!(has_const(&env, "TempThm"));
 
-    // Roll back single-owner `Environment` + `NameBank` + `ExprArena` + `LevelBank`.
+    // Roll back single-owner `Environment` + `NameBank` + `ExprBank` + `LevelBank`.
     env.rollback(&mark);
     assert!(!has_const(&env, "TempPair"));
     assert!(!has_const(&env, "TempPair.mk"));
@@ -1287,4 +1289,135 @@ fn cat6_level_scratch_sync_monotonic_growth_and_unnormalized_imax_zero() {
     let mut sc = LevelScratch::new(&bank);
     assert!(level_eq(&bank, &mut sc, raw_m00, raw_im10));
     assert!(level_eq(&bank, &mut sc, raw_im10, LEVEL_ZERO));
+}
+
+// ============================================================================
+// Category 7: `ExprBank` / `OpenExprScratch` / `WfExpr` / `ValBank` Isolation
+// ============================================================================
+
+#[test]
+fn cat7_wf_expr_rejects_loose_bvar_oob_and_open_scratch_ids() {
+    use leanker::Safety;
+    use leanker::syntax::{ANON_NAME, LEVEL_ZERO, intern_level_param, intern_name_str};
+
+    let mut env = build_algebraic_test_env();
+    let prop = mk_sort(&mut env.exprs, &env.levels, LEVEL_ZERO);
+    let wf = env
+        .mint_wf(prop, &[], Safety::Safe)
+        .expect("closed Prop is well-formed");
+    assert_eq!(wf.id(), prop);
+
+    let loose = mk_bvar(&mut env.exprs, 0);
+    assert!(env.mint_wf(loose, &[], Safety::Safe).is_err());
+    assert!(
+        env.mint_wf(env.exprs.len() as u32, &[], Safety::Safe)
+            .is_err()
+    );
+    assert!(env.mint_wf(0x8000_0000, &[], Safety::Safe).is_err());
+    assert!(env.mint_wf(u32::MAX, &[], Safety::Safe).is_err());
+
+    let p = intern_name_str(&mut env.names, ANON_NAME, "u_ghost");
+    let up = intern_level_param(&mut env.levels, p);
+    let bad_sort = mk_sort(&mut env.exprs, &env.levels, up);
+    assert!(env.mint_wf(bad_sort, &[], Safety::Safe).is_err());
+    assert!(env.mint_wf(bad_sort, &[p], Safety::Safe).is_ok());
+}
+
+#[test]
+fn cat7_expr_bank_rewind_cleans_hashcons_bvar_lut_and_literals() {
+    use leanker::syntax::{
+        ExprBank, ExprView, LEVEL_ONE, LEVEL_ZERO, LevelBank, NatLit, expr_nat, expr_str,
+        expr_view, intern_nat_expr, intern_str_expr, nat_shl, rewind_exprs,
+    };
+
+    let lvls = LevelBank::new();
+    let mut bank = ExprBank::new();
+    let base_sort = mk_sort(&mut bank, &lvls, LEVEL_ZERO);
+    let mark = bank.mark();
+    let ep0 = bank.epoch();
+
+    let b7 = mk_bvar(&mut bank, 7);
+    let big = nat_shl(&NatLit::ONE, &NatLit::from_u64(130)).expect("big nat");
+    let en = intern_nat_expr(&mut bank, big);
+    let es = intern_str_expr(&mut bank, "ephemeral_str");
+    let ea = mk_app(&mut bank, es, b7);
+    assert!(ea > base_sort);
+
+    rewind_exprs(&mut bank, mark);
+    assert_eq!(bank.len(), 1);
+    assert!(bank.epoch() > ep0);
+
+    // Recycled slot at index 1 must hold the newly interned term with zero stale LUT/table hit.
+    let s1 = mk_sort(&mut bank, &lvls, LEVEL_ONE);
+    assert_eq!(s1, b7);
+    assert_eq!(expr_view(&bank, s1), ExprView::Sort(LEVEL_ONE));
+    let b7_fresh = mk_bvar(&mut bank, 7);
+    assert_ne!(b7_fresh, s1);
+    assert_eq!(expr_view(&bank, b7_fresh), ExprView::BVar(7));
+
+    let en2 = intern_nat_expr(&mut bank, NatLit::from_u64(99));
+    let ExprView::NatVal(nid2) = expr_view(&bank, en2) else {
+        panic!("expected NatVal");
+    };
+    assert_eq!(expr_nat(&bank, nid2).as_u64(), Some(99));
+    let es2 = intern_str_expr(&mut bank, "fresh_str");
+    let ExprView::StrVal(sid2) = expr_view(&bank, es2) else {
+        panic!("expected StrVal");
+    };
+    assert_eq!(expr_str(&bank, sid2), "fresh_str");
+    let _ = en;
+}
+
+#[test]
+#[should_panic(expected = "unabstracted TAG_FVAR")]
+fn cat7_unabstracted_fvar_escape_from_scoped_expr_traps() {
+    let mut env = build_algebraic_test_env();
+    let prop = mk_sort(&mut env.exprs, &env.levels, leanker::syntax::LEVEL_ZERO);
+    let _ = env.with_scoped_expr(|sess| {
+        let (_fv, fv_e) = sess.push_binder_open(prop, None);
+        Ok::<_, ()>(fv_e)
+    });
+}
+
+#[test]
+fn cat7_open_scratch_survives_rollback_without_stale_epoch_collision() {
+    use leanker::Safety;
+    use leanker::syntax::LEVEL_ZERO;
+
+    let mut env = build_algebraic_test_env();
+    let mark = env.checkpoint();
+
+    let e1 = env
+        .with_scoped_expr(|sess| {
+            let prop = sess.tc.mk_sort(LEVEL_ZERO);
+            let (_fv, fv_e) = sess.push_binder_open(prop, None);
+            let closed_body = sess.close_to_bvars(fv_e);
+            sess.pop_binder();
+            Ok::<_, ()>(
+                sess.tc
+                    .exprs
+                    .mk_lam(0, BinderInfo::Default, prop, closed_body),
+            )
+        })
+        .expect("commit first scoped expr");
+    assert_eq!(e1 & 0x8000_0000, 0);
+    assert!(env.check_expr_wf(e1, &[], Safety::Safe).is_ok());
+
+    env.rollback(&mark);
+
+    let e2 = env
+        .with_scoped_expr(|sess| {
+            let prop = sess.tc.mk_sort(LEVEL_ZERO);
+            let (_fv, fv_e) = sess.push_binder_open(prop, None);
+            let closed_body = sess.close_to_bvars(fv_e);
+            sess.pop_binder();
+            Ok::<_, ()>(
+                sess.tc
+                    .exprs
+                    .mk_pi(0, BinderInfo::Default, prop, closed_body),
+            )
+        })
+        .expect("commit second scoped expr after rollback");
+    assert_eq!(e2 & 0x8000_0000, 0);
+    assert!(env.check_expr_wf(e2, &[], Safety::Safe).is_ok());
 }

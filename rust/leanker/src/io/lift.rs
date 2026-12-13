@@ -11,7 +11,6 @@ use std::path::Path;
 use flexser::{Error as SerError, ErrorCode, JsonCursor, for_each_ndjson_line};
 
 use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety};
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::check_and_add_quot;
 use crate::io::cone_scan::{
     CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE, Pass1IeTables, TAG_HI_MASK, get_bit,
@@ -20,6 +19,7 @@ use crate::io::cone_scan::{
 use crate::io::lift_parse::{
     build_decl_sig_meta, parse_raw_ind_group, parse_raw_scalar_decl, pass2_ie_record,
 };
+use crate::syntax::{BinderInfo, ExprId, ExprView, expr_view, set_bulk_import};
 use crate::syntax::{
     LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, format_name, intern_level_imax,
     intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
@@ -488,7 +488,7 @@ pub fn load_ndjson_cone(
     // Pass 2: stream NDJSON a second time, building `ExprId`s ONLY for marked `keep_ie` bits.
     let mut expr_map: Vec<ExprId> = vec![u32::MAX; total_raw_ie];
     let mut binder_chain: HashMap<u32, (u8, NameId, BinderInfo, u32)> = HashMap::new();
-    env.exprs.set_bulk_import(true);
+    set_bulk_import(&mut env.exprs, true);
     {
         let file = File::open(path)
             .map_err(|e| lift_err(format!("failed reopening `{}`: {e}", path.display())))?;
@@ -531,7 +531,7 @@ pub fn load_ndjson_cone(
             }
         }
     }
-    env.exprs.set_bulk_import(false);
+    set_bulk_import(&mut env.exprs, false);
     drop(keep_ie);
 
     // Admit non-withheld foundation declarations into `env`; collect withheld targets.
@@ -1218,24 +1218,20 @@ pub fn expr_axiom_mask(env: &Environment, root: ExprId, const_masks: &HashMap<Na
         if !visited.insert(u) {
             continue;
         }
-        match env.exprs.kind(u) {
-            ExprKind::BVar(_)
-            | ExprKind::FVar(_)
-            | ExprKind::Sort(_)
-            | ExprKind::NatVal(_)
-            | ExprKind::StrVal(_) => {}
-            ExprKind::Const(cname, _) => {
+        match expr_view(&env.exprs, u) {
+            ExprView::BVar(_) | ExprView::Sort(_) | ExprView::NatVal(_) | ExprView::StrVal(_) => {}
+            ExprView::Const(cname, _) => {
                 mask |= const_masks.get(&cname).copied().unwrap_or(0);
             }
-            ExprKind::Proj(sname, _, s) => {
+            ExprView::Proj(sname, _, s) => {
                 mask |= const_masks.get(&sname).copied().unwrap_or(0);
                 stack.push(s);
             }
-            ExprKind::App(f, a) | ExprKind::Lam(_, _, f, a) | ExprKind::Pi(_, _, f, a) => {
+            ExprView::App(f, a) | ExprView::Lam(_, _, f, a) | ExprView::Pi(_, _, f, a) => {
                 stack.push(f);
                 stack.push(a);
             }
-            ExprKind::Let(_, t, v, b) => {
+            ExprView::Let(_, t, v, b) => {
                 stack.push(t);
                 stack.push(v);
                 stack.push(b);

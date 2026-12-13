@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::env::Environment;
-use crate::expr::ExprId;
+use crate::syntax::ExprId;
 use crate::syntax::NameId;
 
 /// Bitmask flag stamped into `const_axiom_masks` whenever `lk.todo()` is used in `Check` mode.

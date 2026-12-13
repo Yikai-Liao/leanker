@@ -7,10 +7,13 @@ use std::collections::HashMap;
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 
 use crate::env::{DeclSigMeta, Environment, KernelError, ParamMeta, Reducibility, Safety};
-use crate::expr::{BinderInfo, ExprId};
 use crate::io::cone_scan::{NONE_IE, get_bit};
 use crate::io::lift::{
     RawCtorRec, RawDeclRec, RawIndTypeRec, RawRecRec, RawRecRuleRec, map_ie, res_level, res_name,
+};
+use crate::syntax::{
+    BinderInfo, ExprId, intern_nat_expr, intern_str_expr, mk_app, mk_bvar, mk_const, mk_lam,
+    mk_let, mk_pi, mk_proj, mk_sort,
 };
 use crate::syntax::{LevelId, NameId, parse_decimal_nat};
 
@@ -431,10 +434,10 @@ pub(super) fn pass2_ie_record(
     };
 
     let built = match op {
-        Pass2ExprOp::BVar(i) => env.exprs.mk_bvar(i),
+        Pass2ExprOp::BVar(i) => mk_bvar(&mut env.exprs, i),
         Pass2ExprOp::Sort(u) => {
             let lid = res_level(level_map, u)?;
-            env.exprs.mk_sort(&env.levels, lid)
+            mk_sort(&mut env.exprs, &env.levels, lid)
         }
         Pass2ExprOp::Const(n, us) => {
             let nid = res_name(name_map, n)?;
@@ -442,12 +445,12 @@ pub(super) fn pass2_ie_record(
             for u in us {
                 lvec.push(res_level(level_map, u)?);
             }
-            env.exprs.mk_const(&env.levels, nid, &lvec)
+            mk_const(&mut env.exprs, &env.levels, nid, &lvec)
         }
         Pass2ExprOp::App(f, a) => {
             let ef = map_ie(expr_map, f)?;
             let ea = map_ie(expr_map, a)?;
-            env.exprs.mk_app(ef, ea)
+            mk_app(&mut env.exprs, ef, ea)
         }
         Pass2ExprOp::Binder(is_pi, n, bi, t, b) => {
             let nid = res_name(name_map, n)?;
@@ -457,9 +460,9 @@ pub(super) fn pass2_ie_record(
             let et = map_ie(expr_map, t)?;
             let eb = map_ie(expr_map, b)?;
             if is_pi {
-                env.exprs.mk_pi(nid, bi, et, eb)
+                mk_pi(&mut env.exprs, nid, bi, et, eb)
             } else {
-                env.exprs.mk_lam(nid, bi, et, eb)
+                mk_lam(&mut env.exprs, nid, bi, et, eb)
             }
         }
         Pass2ExprOp::Let(n, t, v, b) => {
@@ -470,19 +473,19 @@ pub(super) fn pass2_ie_record(
             let et = map_ie(expr_map, t)?;
             let ev = map_ie(expr_map, v)?;
             let eb = map_ie(expr_map, b)?;
-            env.exprs.mk_let(nid, et, ev, eb)
+            mk_let(&mut env.exprs, nid, et, ev, eb)
         }
         Pass2ExprOp::Proj(tn, idx, s) => {
             let nid = res_name(name_map, tn)?;
             let es = map_ie(expr_map, s)?;
-            env.exprs.mk_proj(nid, idx, es)
+            mk_proj(&mut env.exprs, nid, idx, es)
         }
         Pass2ExprOp::Nat(s) => {
             let nl =
                 parse_decimal_nat(&s).ok_or_else(|| KernelError::new(None, "invalid natVal"))?;
-            env.exprs.intern_nat(nl)
+            intern_nat_expr(&mut env.exprs, nl)
         }
-        Pass2ExprOp::Str(s) => env.exprs.intern_str(&s),
+        Pass2ExprOp::Str(s) => intern_str_expr(&mut env.exprs, &s),
         Pass2ExprOp::MData(e) => {
             if let Some(bc) = binder_chain
                 && let Some(&entry) = bc.get(&e)

@@ -9,25 +9,31 @@ use std::sync::atomic::Ordering as AtomicOrd;
 use stria::{FlatMap, WordMap, hash_u32x2, hash_u64_pair, mix64};
 
 use crate::env::{
-    ConstantInfo, DNode, DeclKind, EXTENDED_STACK_BUDGET, Environment, HOT_NEVER, HOT_RULE,
-    KernelError, MemQuotaGuard, QuotKind, Reducibility, V_PFAIL, run_on_extended_stack, stack_addr,
-};
-use crate::expr::{
-    BinderInfo, CHECKED_BIT, Clo, DERIVE_UID_BIT, DUMMY_VAL, EMPTY_VENV, ExprArena, ExprEntry,
-    ExprId, FLAG_HAS_FVAR, FVAR_UID_BIT, FVarId, Head, NAT0_VAL, NONE, OPEN_BIT, SORT1_VAL,
-    TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT,
-    TAG_STR, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, VT_SORT, VT_STR, Val, ValId, ValRaw,
-    pack_open, pack_sym, pack_u64,
+    ConstantInfo, DNode, DeclKind, EXTENDED_STACK_BUDGET, Environment, FLAG_HAS_FVAR, FVarId,
+    HOT_NEVER, HOT_RULE, KernelError, MemQuotaGuard, QuotKind, Reducibility, TAG_FVAR, TcExprs,
+    V_PFAIL, run_on_extended_stack, stack_addr,
 };
 use crate::nbe::{
-    EMPTY_LEVELS, ID_LEVEL_SUB, LevelSliceId, LevelSubId, apply_level_sub, level_slice,
-    level_slices_eq, mk_level_sub, strip_motive_level,
+    CHECKED_BIT, Clos, DERIVE_UID_BIT, DUMMY_VAL, EMPTY_FRAME, EMPTY_LEVELS, FRAME_SLICE_BIT,
+    FVAR_UID_BIT, FrameId, FrameNode, Head, ID_LEVEL_SUB, LevelSliceId, LevelSubId, NAT0_VAL, NONE,
+    SORT1_VAL, VT_LAM, VT_PI, VT_SORT, VT_STR, ValId, ValRaw, ValView, any_open_id,
+    apply_level_sub, bare_local_ty, collect_app_slice, collect_apps_wide, decode_val, frame_at,
+    frame_get, frame_node, frame_projects, get_inst_pi_in, is_irred, is_open_id, level_slice,
+    level_slices_eq, lookup_verdict_in, mk_clos, mk_frame_slice, mk_level_sub, pack_open, pack_sym,
+    pack_u64, probe_open_infer_in, put_inst_pi_in, record_verdict_in, rigid_fp, same_val,
+    set_ty_checked, set_ty_if_none, set_unfold, set_whnf, set_whnf_core, should_fuse_pi_in,
+    store_eval_in, store_infer_in, strip_motive_level, trim_frame, val_memo, val_raw, val_spine,
+    val_spine_at,
 };
 use crate::perf::TcCounters;
+use crate::syntax::expr::{
+    ExprEntry, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT,
+    TAG_STR,
+};
 use crate::syntax::{
-    LEVEL_ONE, LevelBank, LevelId, LevelScratch, NameId, NatOp, eval_nat_pool_bin,
-    eval_nat_pool_shr_land, eval_nat_pool_succ, format_name, intern_level_imax, intern_level_succ,
-    level_eq, level_is_always_nonzero, level_is_zero,
+    BinderInfo, ExprId, LEVEL_ONE, LevelBank, LevelId, LevelScratch, NameId, NatLit, NatOp,
+    eval_nat_pool_bin, eval_nat_pool_shr_land, eval_nat_pool_succ, format_name, intern_level_imax,
+    intern_level_succ, level_eq, level_is_always_nonzero, level_is_zero,
 };
 
 macro_rules! flow_inc {
@@ -99,15 +105,15 @@ macro_rules! guard_stack {
 }
 type WorkerLevels<'a> = (&'a LevelBank, &'a mut LevelScratch);
 
-/// Per-worker typechecking session backed by 16-byte [`ValRaw`] NbE values.
+/// Per-worker typechecking session backed by 16-byte `ValRaw` NbE values.
 pub struct TypeChecker<'env> {
     /// Read-only global environment.
     pub env: &'env Environment,
     base_entries: &'env [ExprEntry],
     base_masks: &'env [u64],
     local_consts: Option<&'env FlatMap<NameId, ConstantInfo>>,
-    /// Worker-local expression arena.
-    pub exprs: ExprArena,
+    /// Worker-local expression overlay over `&'env ExprBank`.
+    pub exprs: TcExprs<'env>,
     s: SavedTcState,
     durable_lim: u32,
     order_ceiling: u32,
@@ -130,31 +136,19 @@ pub struct TypeChecker<'env> {
 impl<'env> TypeChecker<'env> {
     /// Creates a new [`TypeChecker`] session over `env`.
     pub fn new(env: &'env Environment) -> Self {
-        Self::from_saved(
-            env,
-            env.exprs.fork(),
-            SavedTcState::new(&env.levels),
-            env.len() as u32,
-        )
+        let s = SavedTcState::new(&env.levels, env.exprs.epoch());
+        Self::from_saved(env, s, env.len() as u32)
     }
 
-    pub(crate) fn from_saved(
-        env: &'env Environment,
-        exprs: ExprArena,
-        mut saved: SavedTcState,
-        _ceil: u32,
-    ) -> Self {
+    pub(crate) fn from_saved(env: &'env Environment, mut saved: SavedTcState, _ceil: u32) -> Self {
         saved.flush_fvars(env);
         let counters = saved.counters;
-        let durable_lim = if exprs.has_base() {
-            exprs.base_len()
-        } else {
-            u32::MAX
-        };
-        let (base_entries, base_masks) = if env.exprs.base_len() == exprs.base_len() {
-            env.exprs.base_slices()
-        } else {
-            (&[][..], &[][..])
+        let durable_lim = env.exprs.len() as u32;
+        let (base_entries, base_masks) = (&env.exprs.entries[..], &env.exprs.masks[..]);
+        let scratch = core::mem::take(&mut saved.expr_scratch);
+        let exprs = TcExprs {
+            base: &env.exprs,
+            scratch,
         };
         Self {
             env,
@@ -183,11 +177,11 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn enter_worker(
         env: &'env Environment,
-        (exprs, saved): (ExprArena, SavedTcState),
+        saved: SavedTcState,
         (stack_top, ext_stack): (usize, bool),
         (ceil, local_consts, allow_reset): (u32, Option<&'env FlatMap<NameId, ConstantInfo>>, bool),
     ) -> Self {
-        let mut tc = Self::from_saved(env, exprs, saved, ceil);
+        let mut tc = Self::from_saved(env, saved, ceil);
         tc.stack_top = stack_top;
         if ext_stack {
             tc.stack_budget = EXTENDED_STACK_BUDGET;
@@ -196,12 +190,13 @@ impl<'env> TypeChecker<'env> {
         if allow_reset && local_consts.is_none() {
             tc.prepare_for_decl(ceil);
         } else {
-            let non_mono_reset = ceil < tc.s.last_ceiling
-                && env
-                    .sealed_plans
-                    .as_deref()
-                    .is_none_or(|p| ceil < p.pin_ceiling || tc.s.last_ceiling < p.pin_ceiling);
-            if non_mono_reset {
+            let pinned = env
+                .sealed_plans
+                .as_deref()
+                .is_some_and(|p| ceil >= p.pin_ceiling && tc.s.last_ceiling >= p.pin_ceiling);
+            if ceil < tc.s.last_ceiling && !pinned {
+                tc.exprs.scratch.clear();
+                tc.exprs.scratch.base_epoch = env.exprs.epoch();
                 tc.s.reset_all(&env.levels);
             }
             (tc.order_ceiling, tc.s.last_ceiling) = (ceil, ceil);
@@ -215,11 +210,12 @@ impl<'env> TypeChecker<'env> {
         tc
     }
 
-    pub(crate) fn into_parts(mut self) -> (ExprArena, SavedTcState) {
+    pub(crate) fn into_saved(mut self) -> SavedTcState {
         #[cfg(feature = "tc-stats")]
         self.counters.sync_bank(&self.s.bank_stats);
         self.s.counters = self.counters;
-        (self.exprs, self.s)
+        self.s.expr_scratch = self.exprs.scratch;
+        self.s
     }
 
     /// Read-only universe store `(base_levels, level_scratch)`.
@@ -231,11 +227,9 @@ impl<'env> TypeChecker<'env> {
         (&self.env.levels, &mut self.s.level_scratch)
     }
     /// Disjoint mutable expression arena and universe store.
-    pub fn arenas_mut(&mut self) -> (&mut ExprArena, WorkerLevels<'_>) {
-        (
-            &mut self.exprs,
-            (&self.env.levels, &mut self.s.level_scratch),
-        )
+    pub fn arenas_mut(&mut self) -> (&mut TcExprs<'env>, WorkerLevels<'_>) {
+        let lv = (&self.env.levels, &mut self.s.level_scratch);
+        (&mut self.exprs, lv)
     }
     /// Constructs `Sort(u)`.
     pub fn mk_sort(&mut self, u: LevelId) -> ExprId {
@@ -289,6 +283,58 @@ impl<'env> TypeChecker<'env> {
     fn ok_val(&self, v: ValId) -> R<ValId> {
         (v != NONE).then_some(v).ok_or(self.last_stop)
     }
+    #[inline(always)]
+    fn decode(&self, v: ValId) -> ValView {
+        decode_val(&self.s.bank, v)
+    }
+    #[inline(always)]
+    fn memo(&self, v: ValId) -> crate::nbe::val::ValMemo {
+        val_memo(&self.s.bank, v)
+    }
+    #[inline(always)]
+    fn raw(&self, v: ValId) -> ValRaw {
+        val_raw(&self.s.bank, v)
+    }
+    fn trim_env(&mut self, env: FrameId, w0: u32, e: ExprId) -> Option<FrameId> {
+        let m = self.mask(e);
+        trim_frame(
+            &mut self.s.bank,
+            &mut self.s.ec2,
+            &mut self.s.it,
+            &mut self.s.prunes,
+            env,
+            w0,
+            m,
+        )
+    }
+    fn save_verdict(&mut self, t: ValId, s: ValId, typed: bool, eq: bool) {
+        record_verdict_in(
+            &mut self.s.verdicts,
+            &self.s.bank,
+            self.deriving,
+            (t, s),
+            (typed, eq),
+        );
+    }
+    fn not_proof(&self, x: ValId) -> bool {
+        let (lc, ceil) = (self.local_consts, self.order_ceiling);
+        self.env.val_not_proof(
+            &self.s.bank,
+            lc,
+            ceil,
+            &self.exprs,
+            &self.s.level_scratch,
+            x,
+        )
+    }
+    #[inline(always)]
+    fn spine(&self, st: u32, len: u32) -> &[ValId] {
+        val_spine(&self.s.bank, st, len)
+    }
+    #[inline(always)]
+    fn spine_at(&self, pos: usize) -> ValId {
+        val_spine_at(&self.s.bank, pos)
+    }
 
     fn export<T>(&mut self, r: R<T>) -> Result<T, KernelError> {
         if r.is_err() {
@@ -299,10 +345,6 @@ impl<'env> TypeChecker<'env> {
                 .take()
                 .unwrap_or_else(|| KernelError::new(None, "kernel limit exceeded"))
         })
-    }
-
-    pub(crate) fn push_local(&mut self, ty: ExprId, let_val: Option<ExprId>) -> ExprId {
-        self.push_local_with_id(ty, let_val).1
     }
 
     pub(crate) fn push_local_with_id(
@@ -339,9 +381,8 @@ impl<'env> TypeChecker<'env> {
         (self.deriving, self.fuel_rem, self.fail_msg, self.mem_rem) = (false, u32::MAX, None, 4096);
         self.rearm_step();
         self.reported_bytes.reset();
-        let over_q = self
-            .s
-            .sync_session(self.env, &mut self.exprs, order_ceiling);
+        let sc = &mut self.exprs.scratch;
+        let over_q = self.s.sync_session(self.env, sc, order_ceiling);
         self.counters.overlay_quota_resets += u64::from(over_q);
     }
 
@@ -416,7 +457,6 @@ impl<'env> TypeChecker<'env> {
         }
     }
 
-    #[inline(always)]
     fn stack_low(&mut self) -> bool {
         self.stack_top.saturating_sub(stack_addr()) >= self.stack_budget
     }
@@ -455,7 +495,6 @@ impl<'env> TypeChecker<'env> {
         .unwrap_or(NONE)
     }
 
-    #[inline(always)]
     fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let saved = self.binder_depth;
         let r = f(self);
@@ -506,9 +545,9 @@ impl<'env> TypeChecker<'env> {
         if cached != NONE {
             return Ok(cached);
         }
-        let ty_v = self.eval(EMPTY_VENV, ID_LEVEL_SUB, ty_e)?;
+        let ty_v = self.eval(EMPTY_FRAME, ID_LEVEL_SUB, ty_e)?;
         let let_v = match let_e {
-            Some(le) => self.eval(EMPTY_VENV, ID_LEVEL_SUB, le)?,
+            Some(le) => self.eval(EMPTY_FRAME, ID_LEVEL_SUB, le)?,
             None => NONE,
         };
         let v = self.s.mk_local_raw(FVAR_UID_BIT | fv, ty_v, let_v);
@@ -517,18 +556,18 @@ impl<'env> TypeChecker<'env> {
     }
 
     #[inline(always)]
-    fn eval(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId) -> R<ValId> {
+    fn eval(&mut self, env: FrameId, sub: LevelSubId, e: ExprId) -> R<ValId> {
         let v = self.eval_raw(env, sub, e);
         self.ok_val(v)
     }
 
     #[inline(always)]
-    fn eval_raw(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId) -> ValId {
+    fn eval_raw(&mut self, env: FrameId, sub: LevelSubId, e: ExprId) -> ValId {
         flow_inc!(self, EVAL_CALLS);
         let ent = self.entry(e);
         if (ent.w0 & 0xF) as u8 == TAG_BVAR {
             flow_inc!(self, EVAL_ATOM);
-            return match self.s.bank.venv_get(env, ent.w1) {
+            return match frame_get(&self.s.bank, env, ent.w1) {
                 Some(v) => v,
                 None => self.fail_val("loose bound variable in eval"),
             };
@@ -545,13 +584,12 @@ impl<'env> TypeChecker<'env> {
         self.eval_cached(env, sub, e, ent)
     }
 
-    #[inline(always)]
-    fn app_env_matches(&mut self, saved: VEnvId, env: VEnvId, e: ExprId) -> bool {
+    fn app_env_matches(&mut self, saved: FrameId, env: FrameId, e: ExprId) -> bool {
         if saved == env {
             return true;
         }
         let mask = self.mask(e);
-        let ok = self.s.env_projects(saved, env, mask) == Some(true);
+        let ok = frame_projects(&self.s.bank, saved, env, mask) == Some(true);
         #[cfg(feature = "tc-stats")]
         {
             use crate::perf::flow_idx::*;
@@ -565,7 +603,13 @@ impl<'env> TypeChecker<'env> {
         ok
     }
 
-    fn eval_cached(&mut self, env: VEnvId, mut sub: LevelSubId, e: ExprId, en: ExprEntry) -> ValId {
+    fn eval_cached(
+        &mut self,
+        env: FrameId,
+        mut sub: LevelSubId,
+        e: ExprId,
+        en: ExprEntry,
+    ) -> ValId {
         let w0 = en.w0;
         if (w0 & 0x20) == 0 {
             sub = ID_LEVEL_SUB;
@@ -578,7 +622,7 @@ impl<'env> TypeChecker<'env> {
                 return v;
             }
             flow_inc!(self, EVAL_CLOSED_MISS);
-            return self.eval_miss(EMPTY_VENV, sub, e, hc, u64::MAX);
+            return self.eval_miss(EMPTY_FRAME, sub, e, hc, u64::MAX);
         }
         let tag = (w0 & 0xF) as u8;
         if en.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
@@ -627,8 +671,7 @@ impl<'env> TypeChecker<'env> {
         self.eval_miss(env, sub, e, ho, ko)
     }
 
-    #[inline(always)]
-    fn save_open_val(&mut self, idx: usize, e: ExprId, sub: LevelSubId, env: VEnvId, v: ValId) {
+    fn save_open_val(&mut self, idx: usize, e: ExprId, sub: LevelSubId, env: FrameId, v: ValId) {
         let slot = &mut self.s.app_memo[idx];
         if slot.expr_id == e && slot.sub == sub {
             (slot.val_env, slot.val) = (env, v);
@@ -638,14 +681,12 @@ impl<'env> TypeChecker<'env> {
                 sub,
                 val_env: env,
                 val: v,
-                ty_env: 0,
-                ty_enc: NONE,
+                ..crate::env::OpenAppSlot::EMPTY
             };
         }
     }
 
-    #[inline(always)]
-    fn eval_app_core(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId, ent: ExprEntry) -> ValId {
+    fn eval_app_core(&mut self, env: FrameId, sub: LevelSubId, e: ExprId, ent: ExprEntry) -> ValId {
         let fe = self.entry(ent.w1);
         if (fe.w0 & 0xF) as u8 != TAG_APP {
             let a0 = vtry!(self.eval_raw(env, sub, ent.w2));
@@ -658,9 +699,8 @@ impl<'env> TypeChecker<'env> {
             return self.eval_app_head_raw(env, sub, fe.w1, ffe, &[a0, a1]);
         }
         let mut raw16 = [0u32; 16];
-        let (cur, n, more) = self
-            .exprs
-            .collect_app_slice(self.base_entries, e, &mut raw16);
+        let (cur, n, more) =
+            collect_app_slice(self.base_entries, e, &mut raw16, |id| self.exprs.entry(id));
         if !more {
             let mut vs = [0u32; 16];
             for (dst, &a) in vs[..n].iter_mut().zip(raw16[..n].iter().rev()) {
@@ -669,7 +709,7 @@ impl<'env> TypeChecker<'env> {
             let ce = self.entry(cur);
             self.eval_app_head_raw(env, sub, cur, ce, &vs[..n])
         } else {
-            let (cw, rev) = self.exprs.collect_apps_wide(self.base_entries, e);
+            let (cw, rev) = collect_apps_wide(self.base_entries, e, |id| self.exprs.entry(id));
             let mut vs = Vec::with_capacity(rev.len());
             for &a in rev.iter().rev() {
                 vs.push(vtry!(self.eval_raw(env, sub, a)));
@@ -679,29 +719,28 @@ impl<'env> TypeChecker<'env> {
         }
     }
 
-    #[inline(always)]
     fn eval_binder_core(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
         has_fv: bool,
     ) -> ValId {
-        let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
+        let Some(env1) = self.trim_env(env, ent.w0, e) else {
             return self.fail_val("loose bvar in closure");
         };
-        let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
+        let clo = mk_clos(env1, sub, ent.w2, ent.w0, false);
         if (ent.w0 & 0xF) as u8 == TAG_LAM {
             self.s.hc_intern(
                 ValRaw::binder(VT_LAM, ent.w1, clo),
-                (env1 & OPEN_BIT) != 0 || has_fv,
+                is_open_id(env1) || has_fv,
             )
         } else {
             let dom = vtry!(self.eval_raw(env1, sub, ent.w1));
             self.s.hc_intern(
                 ValRaw::binder(VT_PI, dom, clo),
-                ((dom | env1) & OPEN_BIT) != 0 || has_fv,
+                any_open_id(dom, env1) || has_fv,
             )
         }
     }
@@ -709,7 +748,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     fn eval_open_app_miss(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -724,7 +763,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     fn eval_open_binder_miss(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -737,10 +776,9 @@ impl<'env> TypeChecker<'env> {
         v
     }
 
-    #[inline(always)]
     fn eval_app_head_raw(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         cur: ExprId,
         ce: ExprEntry,
@@ -762,7 +800,14 @@ impl<'env> TypeChecker<'env> {
     }
 
     #[inline(never)]
-    fn eval_miss(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId, h_key: u64, ko: u64) -> ValId {
+    fn eval_miss(
+        &mut self,
+        env: FrameId,
+        sub: LevelSubId,
+        e: ExprId,
+        h_key: u64,
+        ko: u64,
+    ) -> ValId {
         step_val!(self, |tc| tc.eval_miss(env, sub, e, h_key, ko));
         let ent = self.entry(e);
         let ovl = e >= self.durable_lim;
@@ -789,7 +834,7 @@ impl<'env> TypeChecker<'env> {
             TAG_LET => {
                 self.counters.zeta_steps += 1;
                 let val_v = vtry!(self.eval_raw(env, sub, ent.w2));
-                let env1 = self.s.push_env(env, val_v);
+                let env1 = self.s.push_frame(env, val_v);
                 vtry!(self.eval_raw(env1, sub, ent.w3))
             }
             TAG_PROJ => {
@@ -798,7 +843,9 @@ impl<'env> TypeChecker<'env> {
             }
             _ => unreachable!(),
         };
-        self.s.store_eval(
+        store_eval_in(
+            &mut self.s.wm[1],
+            &mut self.s.ec_open[1],
             (e, sub),
             (h_key, ko),
             (closed, self.local_consts.is_none()),
@@ -807,31 +854,31 @@ impl<'env> TypeChecker<'env> {
         v
     }
 
-    fn build_spine_venv(&mut self, st: u32, len: u32) -> VEnvId {
+    fn build_spine_venv(&mut self, st: u32, len: u32) -> FrameId {
         match len {
-            0 => EMPTY_VENV,
+            0 => EMPTY_FRAME,
             1 => {
-                let a0 = self.s.bank.spine_at(st as usize);
-                self.s.push_env(EMPTY_VENV, a0)
+                let a0 = self.spine_at(st as usize);
+                self.s.push_frame(EMPTY_FRAME, a0)
             }
             2 => {
-                let a0 = self.s.bank.spine_at(st as usize);
-                let a1 = self.s.bank.spine_at(st as usize + 1);
-                let e0 = self.s.push_env(EMPTY_VENV, a0);
-                self.s.push_env(e0, a1)
+                let a0 = self.spine_at(st as usize);
+                let a1 = self.spine_at(st as usize + 1);
+                let e0 = self.s.push_frame(EMPTY_FRAME, a0);
+                self.s.push_frame(e0, a1)
             }
             _ => {
                 let n = len as usize;
                 let mut rev = [DUMMY_VAL; 32];
                 let mut open = false;
                 for (k, dst) in rev[..n].iter_mut().enumerate() {
-                    let ak = self.s.bank.spine_at(st as usize + (n - 1 - k));
+                    let ak = self.spine_at(st as usize + (n - 1 - k));
                     *dst = ak;
-                    if (ak & OPEN_BIT) != 0 {
+                    if is_open_id(ak) {
                         open = true;
                     }
                 }
-                self.s.mk_frame_in(&rev[..n], open)
+                mk_frame_slice(&mut self.s.bank, &mut self.s.it, &rev[..n], open)
             }
         }
     }
@@ -854,7 +901,7 @@ impl<'env> TypeChecker<'env> {
         if (ce.w0 & 0xF) as u8 != TAG_BVAR || ce.w1 >= len {
             return None;
         }
-        let mut v = self.s.bank.spine_at((st + len - 1 - ce.w1) as usize);
+        let mut v = self.spine_at((st + len - 1 - ce.w1) as usize);
         for &(ps, pidx) in stack[..depth].iter().rev() {
             v = self.mk_proj(ps, pidx, v);
         }
@@ -866,7 +913,7 @@ impl<'env> TypeChecker<'env> {
             return None;
         }
         for _ in 0..16 {
-            let m = self.s.bank.memo(sv);
+            let m = self.memo(sv);
             let t = if m.whnf != NONE {
                 m.whnf
             } else if m.whnf_core != NONE {
@@ -874,7 +921,7 @@ impl<'env> TypeChecker<'env> {
             } else {
                 sv
             };
-            let Val::Neu(Head::Const(cname, ls), st, len) = self.s.bank.decode(t) else {
+            let ValView::Neu(Head::Const(cname, ls), st, len) = self.decode(t) else {
                 return None;
             };
             let info = self.lookup_const(cname)?;
@@ -886,7 +933,7 @@ impl<'env> TypeChecker<'env> {
                     let pos = num_params.saturating_add(idx);
                     if pos < len {
                         self.counters.proj_steps += 1;
-                        return Some(self.s.bank.spine_at((st + pos) as usize));
+                        return Some(self.spine_at((st + pos) as usize));
                     }
                 }
                 return None;
@@ -899,47 +946,32 @@ impl<'env> TypeChecker<'env> {
             {
                 return None;
             }
-            if plan.num_fields == 0 {
-                let inner_e = plan.fields_start;
-                let inner_v = if let Some(v) = self.try_bvar_proj_chain(st, len, inner_e) {
-                    v
+            let eval_plan = |tc: &mut Self, expr: ExprId| -> Option<ValId> {
+                if let Some(v) = tc.try_bvar_proj_chain(st, len, expr) {
+                    return Some(v);
+                }
+                let arg_env = tc.build_spine_venv(st, len);
+                let sub = if ls == EMPTY_LEVELS {
+                    ID_LEVEL_SUB
                 } else {
-                    let arg_env = self.build_spine_venv(st, len);
-                    let sub = if ls == EMPTY_LEVELS {
-                        ID_LEVEL_SUB
-                    } else {
-                        self.mk_sub(&info.level_params, ls)
-                    };
-                    let v = self.eval_raw(arg_env, sub, inner_e);
-                    if v == NONE {
-                        return None;
-                    }
-                    v
+                    tc.mk_sub(&info.level_params, ls)
                 };
+                Some(tc.eval_raw(arg_env, sub, expr)).filter(|&v| v != NONE)
+            };
+            if plan.num_fields == 0 {
+                let inner_v = eval_plan(self, plan.fields_start)?;
                 sv = self.mk_proj(plan.struct_name, u32::from(plan.proj_idx), inner_v);
                 continue;
             }
             if plan.struct_name != sname || idx >= u32::from(plan.num_fields) {
                 return None;
             }
-            let field_e = plans.def_proj_fields[(plan.fields_start + idx) as usize];
-            if let Some(v) = self.try_bvar_proj_chain(st, len, field_e) {
-                self.counters.proj_steps += 1;
-                return Some(v);
-            }
-            let arg_env = self.build_spine_venv(st, len);
-            let sub = if ls == EMPTY_LEVELS {
-                ID_LEVEL_SUB
-            } else {
-                self.mk_sub(&info.level_params, ls)
-            };
-            let out = self.eval_raw(arg_env, sub, field_e);
-            return if out != NONE {
-                self.counters.proj_steps += 1;
-                Some(out)
-            } else {
-                None
-            };
+            let out = eval_plan(
+                self,
+                plans.def_proj_fields[(plan.fields_start + idx) as usize],
+            )?;
+            self.counters.proj_steps += 1;
+            return Some(out);
         }
         None
     }
@@ -957,14 +989,14 @@ impl<'env> TypeChecker<'env> {
     }
 
     #[inline(always)]
-    fn inst_clo(&mut self, c: Clo, x: ValId) -> R<ValId> {
+    fn inst_clo(&mut self, c: Clos, x: ValId) -> R<ValId> {
         let v = self.inst_clo_raw(c, x);
         self.ok_val(v)
     }
 
     #[inline(always)]
-    fn inst_clo_raw(&mut self, c: Clo, x: ValId) -> ValId {
-        let env1 = self.s.push_env(c.env, x);
+    fn inst_clo_raw(&mut self, c: Clos, x: ValId) -> ValId {
+        let env1 = self.s.push_frame(c.frame, x);
         if c.typed {
             self.infer_raw(env1, c.sub, c.body, Mode::Only)
         } else {
@@ -981,27 +1013,27 @@ impl<'env> TypeChecker<'env> {
     fn apply_raw(&mut self, mut f: ValId, args: &[ValId]) -> ValId {
         let mut i = 0usize;
         while i < args.len() {
-            match self.s.bank.decode(f) {
-                Val::Lam(_, c) if !c.typed => {
+            match self.decode(f) {
+                ValView::Lam(_, c) if !c.typed => {
                     self.counters.beta_steps += 1;
-                    let (mut env, mut body) = (self.s.push_env(c.env, args[i]), c.body);
+                    let (mut env, mut body) = (self.s.push_frame(c.frame, args[i]), c.body);
                     i += 1;
                     while i < args.len() && (self.entry(body).w0 & 0xF) as u8 == TAG_LAM {
                         (env, body, i) =
-                            (self.s.push_env(env, args[i]), self.entry(body).w2, i + 1);
+                            (self.s.push_frame(env, args[i]), self.entry(body).w2, i + 1);
                     }
                     f = vtry!(self.eval_raw(env, c.sub, body));
                 }
-                Val::Lam(_, c) => {
+                ValView::Lam(_, c) => {
                     self.counters.beta_steps += 1;
                     (f, i) = (vtry!(self.inst_clo_raw(c, args[i])), i + 1);
                 }
-                Val::Neu(head, st, len) => {
+                ValView::Neu(head, st, len) => {
                     let rest = &args[i..];
                     return if len == 0 {
                         self.s.mk_neu(head, rest)
                     } else {
-                        self.s.mk_neu_core(head, (f & OPEN_BIT) != 0, st, len, rest)
+                        self.s.mk_neu_core(head, is_open_id(f), st, len, rest)
                     };
                 }
                 _ => return self.fail_val("function expected in application"),
@@ -1015,16 +1047,16 @@ impl<'env> TypeChecker<'env> {
             Ok(f)
         } else if n <= 16 {
             let mut buf = [0u32; 16];
-            buf[..n].copy_from_slice(self.s.bank.spine(st, len));
+            buf[..n].copy_from_slice(self.spine(st, len));
             self.apply(f, &buf[..n])
         } else {
-            let vec = self.s.bank.spine(st, len).to_vec();
+            let vec = self.spine(st, len).to_vec();
             self.apply(f, &vec)
         }
     }
 
     fn run_zeta(&mut self, sub: Subst<'_>, t: ValId) -> R<ValId> {
-        if (t & OPEN_BIT) == 0 {
+        if !is_open_id(t) {
             return Ok(t);
         }
         let mut memo = core::mem::take(&mut self.s.zeta_memo);
@@ -1034,7 +1066,7 @@ impl<'env> TypeChecker<'env> {
         res
     }
     fn zeta_val(&mut self, sub: Subst<'_>, t: ValId, memo: &mut [WordMap<u32>; 2]) -> R<ValId> {
-        if (t & OPEN_BIT) == 0 {
+        if !is_open_id(t) {
             return Ok(t);
         }
         if let Some(&r) = memo[0].get(t as u64) {
@@ -1047,11 +1079,11 @@ impl<'env> TypeChecker<'env> {
     fn zeta_open(&mut self, sub: Subst<'_>, t: ValId, memo: &mut [WordMap<u32>; 2]) -> R<ValId> {
         guard_stack!(self, |tc| tc.zeta_open(sub, t, memo));
         self.tick()?;
-        let r = match self.s.bank.decode(t) {
-            Val::Neu(head, st, len) => {
+        let r = match self.decode(t) {
+            ValView::Neu(head, st, len) => {
                 let (mut vs, mut changed) = (Vec::with_capacity(len as usize), false);
                 for i in 0..len as usize {
-                    let old = self.s.bank.spine_at(st as usize + i);
+                    let old = self.spine_at(st as usize + i);
                     let nv = self.zeta_val(sub, old, memo)?;
                     changed |= nv != old;
                     vs.push(nv);
@@ -1086,32 +1118,32 @@ impl<'env> TypeChecker<'env> {
                     t
                 }
             }
-            Val::Pi(d, c) => {
+            ValView::Pi(d, c) => {
                 let (d1, env1) = (
                     self.zeta_val(sub, d, memo)?,
-                    self.zeta_env(sub, c.env, memo)?,
+                    self.zeta_env(sub, c.frame, memo)?,
                 );
-                if (d1, env1) == (d, c.env) {
+                if (d1, env1) == (d, c.frame) {
                     t
                 } else {
-                    let open = ((d1 | env1) & OPEN_BIT) != 0
+                    let open = any_open_id(d1, env1)
                         || self.exprs.has_fvar(c.body)
                         || c.body >= self.durable_lim;
                     self.s
-                        .hc_intern(ValRaw::binder(VT_PI, d1, Clo { env: env1, ..c }), open)
+                        .hc_intern(ValRaw::binder(VT_PI, d1, Clos { frame: env1, ..c }), open)
                 }
             }
-            Val::Lam(de, c) => {
-                let env1 = self.zeta_env(sub, c.env, memo)?;
-                if env1 == c.env {
+            ValView::Lam(de, c) => {
+                let env1 = self.zeta_env(sub, c.frame, memo)?;
+                if env1 == c.frame {
                     t
                 } else {
-                    let open = (env1 & OPEN_BIT) != 0
+                    let open = is_open_id(env1)
                         || self.exprs.has_fvar(c.body)
                         || de >= self.durable_lim
                         || c.body >= self.durable_lim;
                     self.s
-                        .hc_intern(ValRaw::binder(VT_LAM, de, Clo { env: env1, ..c }), open)
+                        .hc_intern(ValRaw::binder(VT_LAM, de, Clos { frame: env1, ..c }), open)
                 }
             }
             _ => t,
@@ -1120,25 +1152,30 @@ impl<'env> TypeChecker<'env> {
         Ok(r)
     }
 
-    fn zeta_env(&mut self, sub: Subst<'_>, env: VEnvId, memo: &mut [WordMap<u32>; 2]) -> R<VEnvId> {
-        if (env & OPEN_BIT) == 0 {
+    fn zeta_env(
+        &mut self,
+        sub: Subst<'_>,
+        env: FrameId,
+        memo: &mut [WordMap<u32>; 2],
+    ) -> R<FrameId> {
+        if !is_open_id(env) {
             return Ok(env);
         }
         if let Some(&r) = memo[1].get(env as u64) {
             return Ok(r);
         }
-        let VEnvNode(a, b, _, meta) = self.s.bank.venv_node(env);
-        let r = if (meta & VENV_FRAME) != 0 {
+        let FrameNode(a, b, _, meta) = frame_node(&self.s.bank, env);
+        let r = if (meta & FRAME_SLICE_BIT) != 0 {
             let (mut vals, mut changed, mut open) = (Vec::with_capacity(b as usize), false, false);
             for i in 0..b as usize {
-                let old = self.s.bank.frame_at(env, a + i as u32);
+                let old = frame_at(&self.s.bank, env, a + i as u32);
                 let nv = self.zeta_val(sub, old, memo)?;
                 changed |= nv != old;
-                open |= (nv & OPEN_BIT) != 0;
+                open |= is_open_id(nv);
                 vals.push(nv);
             }
             if changed {
-                self.s.mk_frame_in(&vals, open)
+                mk_frame_slice(&mut self.s.bank, &mut self.s.it, &vals, open)
             } else {
                 env
             }
@@ -1147,7 +1184,7 @@ impl<'env> TypeChecker<'env> {
             if (t1, h1) == (b, a) {
                 env
             } else {
-                self.s.push_env(t1, h1)
+                self.s.push_frame(t1, h1)
             }
         };
         memo[1].insert(env as u64, r);
@@ -1156,10 +1193,10 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn whnf_core_val(&mut self, v: ValId) -> R<ValId> {
-        if self.s.bank.is_irred(v) {
+        if is_irred(&self.s.bank, v) {
             return Ok(v);
         }
-        let cached = self.s.bank.memo(v).whnf_core;
+        let cached = self.memo(v).whnf_core;
         if cached != NONE {
             self.counters.whnf_cache_hits += 1;
             return Ok(cached);
@@ -1174,7 +1211,7 @@ impl<'env> TypeChecker<'env> {
             1 => return self.hop_stack(|tc| tc.whnf_core_miss(v)),
             _ => return Err(self.last_stop),
         }
-        let Val::Neu(head, st, len) = self.s.bank.decode(v) else {
+        let ValView::Neu(head, st, len) = self.decode(v) else {
             unreachable!()
         };
         let r = match head {
@@ -1195,8 +1232,8 @@ impl<'env> TypeChecker<'env> {
                 self.whnf_core_val(app)?
             }
         };
-        if !self.deriving || (v & OPEN_BIT) == 0 {
-            self.s.bank.set_whnf_core(v, r);
+        if !self.deriving || !is_open_id(v) {
+            set_whnf_core(&mut self.s.bank, v, r);
         }
         Ok(r)
     }
@@ -1209,10 +1246,10 @@ impl<'env> TypeChecker<'env> {
 
     #[inline(always)]
     fn whnf_val_raw(&mut self, v: ValId) -> ValId {
-        if self.s.bank.is_irred(v) {
+        if is_irred(&self.s.bank, v) {
             return v;
         }
-        let cached = self.s.bank.memo(v).whnf;
+        let cached = self.memo(v).whnf;
         if cached != NONE {
             self.counters.whnf_cache_hits += 1;
             return cached;
@@ -1228,7 +1265,7 @@ impl<'env> TypeChecker<'env> {
             && self.local_consts.is_none()
             && self.env.nat_verified
             && self.env.bool_verified
-            && let Val::Neu(Head::Const(cname, EMPTY_LEVELS), _, 0) = self.s.bank.decode(v)
+            && let ValView::Neu(Head::Const(cname, EMPTY_LEVELS), _, 0) = self.decode(v)
             && let Some(ref plans) = self.env.sealed_plans
             && let Some(&oid) = plans.name_to_order.get(cname as usize)
             && oid < self.order_ceiling
@@ -1240,14 +1277,14 @@ impl<'env> TypeChecker<'env> {
                 0 => mono_oid = Some(oid as usize),
                 2 => {
                     let ans = self.s.mk_nat_u64(g & 0x00FF_FFFF_FFFF_FFFF);
-                    self.s.bank.set_whnf(v, ans);
+                    set_whnf(&mut self.s.bank, v, ans);
                     return Ok(ans);
                 }
                 3 => {
                     let rc = (g & 0xFFFF_FFFF) as u32;
                     if self.lookup_const(rc).is_some() {
                         let ans = self.s.mk_const_head(rc, EMPTY_LEVELS);
-                        self.s.bank.set_whnf(v, ans);
+                        set_whnf(&mut self.s.bank, v, ans);
                         return Ok(ans);
                     }
                 }
@@ -1258,7 +1295,7 @@ impl<'env> TypeChecker<'env> {
         let (mut cur, mut path, mut plen, mut extra) = (v, [DUMMY_VAL; 16], 0usize, Vec::new());
         let ans = loop {
             self.tick()?;
-            let c = self.s.bank.memo(cur).whnf;
+            let c = self.memo(cur).whnf;
             if c != NONE {
                 self.counters.whnf_cache_hits += 1;
                 break c;
@@ -1274,8 +1311,8 @@ impl<'env> TypeChecker<'env> {
                 break nv;
             }
             if self.deriving
-                && (t1 & OPEN_BIT) != 0
-                && matches!(self.s.bank.decode(t1), Val::Neu(Head::Const(c, _), _, _) if self.env.is_nat_prim(c))
+                && is_open_id(t1)
+                && matches!(self.decode(t1), ValView::Neu(Head::Const(c, _), _, _) if self.env.is_nat_prim(c))
             {
                 return Ok(t1);
             }
@@ -1285,16 +1322,16 @@ impl<'env> TypeChecker<'env> {
             }
         };
         for &p in path[..plen].iter().chain(&extra) {
-            if !self.deriving || (p & OPEN_BIT) == 0 {
-                self.s.bank.set_whnf(p, ans);
+            if !self.deriving || !is_open_id(p) {
+                set_whnf(&mut self.s.bank, p, ans);
             }
         }
         if let Some(oid) = mono_oid
             && let Some(ref plans) = self.env.sealed_plans
         {
-            let enc = match self.s.bank.decode(ans) {
-                Val::NatSmall(n) if n < (1u64 << 56) => (2u64 << 56) | n,
-                Val::Neu(Head::Const(rc, EMPTY_LEVELS), _, 0)
+            let enc = match self.decode(ans) {
+                ValView::NatSmall(n) if n < (1u64 << 56) => (2u64 << 56) | n,
+                ValView::Neu(Head::Const(rc, EMPTY_LEVELS), _, 0)
                     if matches!(
                         self.lookup_const(rc).map(|i| &i.kind),
                         Some(DeclKind::Constructor { .. }) | Some(DeclKind::Inductive { .. })
@@ -1311,7 +1348,7 @@ impl<'env> TypeChecker<'env> {
 
     fn whnf_unstr(&mut self, v: ValId) -> R<ValId> {
         let w = self.whnf_val(v)?;
-        if let Val::Str(sid) = self.s.bank.decode(w)
+        if let ValView::Str(sid) = self.decode(w)
             && let Some(exp) = self.s.str_to_ctor(
                 self.env,
                 self.local_consts,
@@ -1325,10 +1362,10 @@ impl<'env> TypeChecker<'env> {
         Ok(w)
     }
     fn delta_hint(&self, v: ValId) -> Option<Reducibility> {
-        if self.s.bank.memo(v).unfold == NONE - 1 {
+        if self.memo(v).unfold == NONE - 1 {
             return None;
         }
-        let Val::Neu(Head::Const(cname, ls), _, _) = self.s.bank.decode(v) else {
+        let ValView::Neu(Head::Const(cname, ls), _, _) = self.decode(v) else {
             return None;
         };
         let info = self.lookup_const(cname)?;
@@ -1343,14 +1380,14 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn unfold_val(&mut self, v: ValId, use_rules: bool) -> R<Option<ValId>> {
-        let cached = self.s.bank.memo(v).unfold;
+        let cached = self.memo(v).unfold;
         if cached == NONE - 1 {
             return Ok(None);
         }
         if cached != NONE && !use_rules {
             return Ok(Some(cached));
         }
-        let Val::Neu(Head::Const(cname, ls), st, len) = self.s.bank.decode(v) else {
+        let ValView::Neu(Head::Const(cname, ls), st, len) = self.decode(v) else {
             return Ok(None);
         };
         let Some(info) = self.lookup_const(cname) else {
@@ -1361,7 +1398,7 @@ impl<'env> TypeChecker<'env> {
         } = info.kind
         else {
             if !self.deriving && self.local_consts.is_none() {
-                self.s.bank.set_unfold(v, NONE - 1);
+                set_unfold(&mut self.s.bank, v, NONE - 1);
             }
             return Ok(None);
         };
@@ -1370,7 +1407,7 @@ impl<'env> TypeChecker<'env> {
         }
         if self.local_consts.is_some() {
             let sub = self.mk_sub(&info.level_params, ls);
-            let fv = self.eval(EMPTY_VENV, sub, body)?;
+            let fv = self.eval(EMPTY_FRAME, sub, body)?;
             self.counters.delta_steps += 1;
             return self.apply_spine(fv, st, len).map(Some);
         }
@@ -1387,8 +1424,8 @@ impl<'env> TypeChecker<'env> {
             }
             None => {
                 let sub = self.mk_sub(&info.level_params, ls);
-                let fv = self.eval(EMPTY_VENV, sub, body)?;
-                if (fv & OPEN_BIT) == 0 {
+                let fv = self.eval(EMPTY_FRAME, sub, body)?;
+                if !is_open_id(fv) {
                     let keys = &mut self.s.wm64_1_keys;
                     *self.s.wm64[1].get_or_insert_with_hash(dh, dkey, || {
                         keys.push(dkey);
@@ -1420,8 +1457,8 @@ impl<'env> TypeChecker<'env> {
         }
         self.counters.delta_steps += 1;
         let unfolded = self.apply_spine(def_val, st, len)?;
-        if !self.deriving || (v & OPEN_BIT) == 0 {
-            self.s.bank.set_unfold(v, unfolded);
+        if !self.deriving || !is_open_id(v) {
+            set_unfold(&mut self.s.bank, v, unfolded);
         }
         Ok(Some(unfolded))
     }
@@ -1431,7 +1468,7 @@ impl<'env> TypeChecker<'env> {
             return Ok(Some(v));
         }
         let c = self.whnf_unstr(sv)?;
-        let Val::Neu(Head::Const(cname, _), st, len) = self.s.bank.decode(c) else {
+        let ValView::Neu(Head::Const(cname, _), st, len) = self.decode(c) else {
             return Ok(None);
         };
         let Some(DeclKind::Constructor { num_params, .. }) =
@@ -1442,7 +1479,7 @@ impl<'env> TypeChecker<'env> {
         let pos = num_params.saturating_add(idx);
         Ok((pos < len).then(|| {
             self.counters.proj_steps += 1;
-            self.s.bank.spine_at((st + pos) as usize)
+            self.spine_at((st + pos) as usize)
         }))
     }
 
@@ -1453,12 +1490,12 @@ impl<'env> TypeChecker<'env> {
         cache_pi: bool,
     ) -> R<Option<ValId>> {
         for &p in params {
-            let w = if (self.s.bank.raw(cur).0[0] & 7) == VT_PI {
+            let w = if (self.raw(cur).0[0] & 7) == VT_PI {
                 cur
             } else {
                 self.whnf_val(cur)?
             };
-            let Val::Pi(_, c) = self.s.bank.decode(w) else {
+            let ValView::Pi(_, c) = self.decode(w) else {
                 return Ok(None);
             };
             cur = if cache_pi {
@@ -1482,7 +1519,7 @@ impl<'env> TypeChecker<'env> {
             return Ok(false);
         };
         let sort_w = self.whnf_val(cur)?;
-        let Val::Sort(ind_lvl) = self.s.bank.decode(sort_w) else {
+        let ValView::Sort(ind_lvl) = self.decode(sort_w) else {
             return Ok(false);
         };
         if !allow_prop && level_is_zero(&self.env.levels, &mut self.s.level_scratch, ind_lvl) {
@@ -1497,7 +1534,7 @@ impl<'env> TypeChecker<'env> {
         };
         for j in 0..nf {
             let w = self.whnf_val(ctor_ty)?;
-            let Val::Pi(dom, c) = self.s.bank.decode(w) else {
+            let ValView::Pi(dom, c) = self.decode(w) else {
                 return Ok(false);
             };
             if !self.is_prop_val(dom)? {
@@ -1530,14 +1567,14 @@ impl<'env> TypeChecker<'env> {
         };
         let t = self.type_of_val(v)?;
         let tw = self.whnf_val(t)?;
-        let Val::Neu(Head::Const(n, ls), st, len) = self.s.bank.decode(tw) else {
+        let ValView::Neu(Head::Const(n, ls), st, len) = self.decode(tw) else {
             return Ok(None);
         };
         if n != ind || len != np {
             return Ok(None);
         }
         let mut params = Vec::with_capacity((np + nf) as usize);
-        params.extend_from_slice(self.s.bank.spine(st, np));
+        params.extend_from_slice(self.spine(st, np));
         if !self.valid_struct_eta(
             (ind, ctor, cls_opt.unwrap_or(ls), nf),
             &params,
@@ -1562,7 +1599,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn is_ctor_val(&self, v: ValId) -> bool {
-        matches!(self.s.bank.decode(v), Val::Neu(Head::Const(c, _), _, _)
+        matches!(self.decode(v), ValView::Neu(Head::Const(c, _), _, _)
             if matches!(self.lookup_const(c).map(|i| &i.kind), Some(DeclKind::Constructor { .. })))
     }
 
@@ -1573,9 +1610,9 @@ impl<'env> TypeChecker<'env> {
         rec_st: u32,
         major: ValId,
     ) -> R<Option<ValId>> {
-        if (self.s.bank.raw(major).0[0] & 7) <= VT_STR
+        if (self.raw(major).0[0] & 7) <= VT_STR
             || self.is_ctor_val(major)
-            || (self.deriving && (major & OPEN_BIT) != 0)
+            || (self.deriving && is_open_id(major))
         {
             return Ok(None);
         }
@@ -1593,7 +1630,7 @@ impl<'env> TypeChecker<'env> {
             return Ok(None);
         };
         let mut all = Vec::with_capacity((np + nf) as usize);
-        all.extend_from_slice(self.s.bank.spine(rec_st, np));
+        all.extend_from_slice(self.spine(rec_st, np));
         if !self.valid_struct_eta((ind, ctor, cls, nf), &all, major, false)? {
             return Ok(None);
         }
@@ -1624,8 +1661,8 @@ impl<'env> TypeChecker<'env> {
                 if (len as usize) <= mk_pos {
                     return Ok(None);
                 }
-                let mk_w = self.whnf_val(self.s.bank.spine_at(st as usize + mk_pos))?;
-                let Val::Neu(Head::Const(mc, _), mst, 3) = self.s.bank.decode(mk_w) else {
+                let mk_w = self.whnf_val(self.spine_at(st as usize + mk_pos))?;
+                let ValView::Neu(Head::Const(mc, _), mst, 3) = self.decode(mk_w) else {
                     return Ok(None);
                 };
                 if mc != self.env.wk.quot_mk {
@@ -1633,8 +1670,8 @@ impl<'env> TypeChecker<'env> {
                 }
                 self.counters.iota_steps += 1;
                 let (fn_v, arg_v) = (
-                    self.s.bank.spine_at(st as usize + 3),
-                    self.s.bank.spine_at(mst as usize + 2),
+                    self.spine_at(st as usize + 3),
+                    self.spine_at(mst as usize + 2),
                 );
                 let r = self.apply(fn_v, &[arg_v])?;
                 let rem = mk_pos as u32 + 1;
@@ -1656,22 +1693,22 @@ impl<'env> TypeChecker<'env> {
                 {
                     return Ok(None);
                 }
-                let mut major = self.s.bank.spine_at(st as usize + major_idx);
+                let mut major = self.spine_at(st as usize + major_idx);
                 let ind_opt = (all.len() == 1).then(|| all[0]);
                 if *k
                     && rules.len() == 1
                     && rules[0].nfields == 0
-                    && !(self.deriving && (major & OPEN_BIT) != 0)
+                    && !(self.deriving && is_open_id(major))
                     && let Some(ind_name) = ind_opt
                 {
                     let m_ty = self.type_of_val(major)?;
                     let m_ty_w = self.whnf_val(m_ty)?;
-                    if let Val::Neu(Head::Const(n, mls), mst, mlen) = self.s.bank.decode(m_ty_w)
+                    if let ValView::Neu(Head::Const(n, mls), mst, mlen) = self.decode(m_ty_w)
                         && n == ind_name
                         && mlen >= *num_params
                         && self.is_prop_val(m_ty_w)?
                     {
-                        let params = self.s.bank.spine(mst, *num_params).to_vec();
+                        let params = self.spine(mst, *num_params).to_vec();
                         let nc = self.s.mk_neu(Head::Const(rules[0].ctor, mls), &params);
                         let nt = self.type_of_val(nc)?;
                         if self.def_eq_val(m_ty_w, nt, true)? {
@@ -1685,13 +1722,13 @@ impl<'env> TypeChecker<'env> {
                     major = eta_m;
                 } else {
                     major = self.whnf_unstr(major)?;
-                    match self.s.bank.decode(major) {
-                        Val::NatSmall(_) | Val::NatBig(_) => {
+                    match self.decode(major) {
+                        ValView::NatSmall(_) | ValView::NatBig(_) => {
                             major = self.s.nat_to_ctor(self.env, major);
                         }
                         _ if ind_opt.is_some()
                             && !self.is_ctor_val(major)
-                            && !(self.deriving && (major & OPEN_BIT) != 0) =>
+                            && !(self.deriving && is_open_id(major)) =>
                         {
                             let ind_name = ind_opt.unwrap();
                             if let Some((cn, cls, nf, _, all_a)) =
@@ -1704,8 +1741,7 @@ impl<'env> TypeChecker<'env> {
                         _ => {}
                     }
                 }
-                let Val::Neu(Head::Const(ctor_name, _), mst, mlen) = self.s.bank.decode(major)
-                else {
+                let ValView::Neu(Head::Const(ctor_name, _), mst, mlen) = self.decode(major) else {
                     return Ok(None);
                 };
                 let Some(ri) = rules.iter().position(|r| r.ctor == ctor_name) else {
@@ -1721,27 +1757,27 @@ impl<'env> TypeChecker<'env> {
                 }
                 self.counters.iota_steps += 1;
                 let rkey = (cname, ri as u32, ls);
-                let rhs_val = if self.local_consts.is_some() {
-                    let sub = self.mk_sub(&info.level_params, ls);
-                    self.eval(EMPTY_VENV, sub, rules[ri].rhs)?
-                } else {
-                    match self.s.rec_rules.get(&rkey) {
-                        Some(&rv) => rv,
-                        None => {
-                            let sub = self.mk_sub(&info.level_params, ls);
-                            let rv = self.eval(EMPTY_VENV, sub, rules[ri].rhs)?;
-                            if (rv & OPEN_BIT) == 0 {
-                                self.s.rec_rules.insert(rkey, rv);
-                            }
-                            rv
+                let cached_rhs = self
+                    .local_consts
+                    .is_none()
+                    .then(|| self.s.rec_rules.get(&rkey).copied())
+                    .flatten();
+                let rhs_val = match cached_rhs {
+                    Some(rv) => rv,
+                    None => {
+                        let sub = self.mk_sub(&info.level_params, ls);
+                        let rv = self.eval(EMPTY_FRAME, sub, rules[ri].rhs)?;
+                        if self.local_consts.is_none() && !is_open_id(rv) {
+                            self.s.rec_rules.insert(rkey, rv);
                         }
+                        rv
                     }
                 };
                 let (pfx, extra) = (prefix as u32, len - (major_idx as u32 + 1));
                 let mut args = Vec::with_capacity((pfx + nf + extra) as usize);
-                args.extend_from_slice(self.s.bank.spine(st, pfx));
-                args.extend_from_slice(self.s.bank.spine(mst + ctor_np, nf));
-                args.extend_from_slice(self.s.bank.spine(st + major_idx as u32 + 1, extra));
+                args.extend_from_slice(self.spine(st, pfx));
+                args.extend_from_slice(self.spine(mst + ctor_np, nf));
+                args.extend_from_slice(self.spine(st + major_idx as u32 + 1, extra));
                 self.apply(rhs_val, &args).map(Some)
             }
             _ => Ok(None),
@@ -1750,10 +1786,10 @@ impl<'env> TypeChecker<'env> {
 
     fn extract_nat_opt(&mut self, v: ValId, deep: bool) -> R<Option<Result<u64, u32>>> {
         let w = if deep { self.whnf_val(v)? } else { v };
-        Ok(match self.s.bank.decode(w) {
-            Val::NatSmall(n) => Some(Ok(n)),
-            Val::NatBig(ni) => Some(Err(ni)),
-            Val::Neu(Head::Const(c, EMPTY_LEVELS), _, 0)
+        Ok(match self.decode(w) {
+            ValView::NatSmall(n) => Some(Ok(n)),
+            ValView::NatBig(ni) => Some(Err(ni)),
+            ValView::Neu(Head::Const(c, EMPTY_LEVELS), _, 0)
                 if self.env.nat_verified && c == self.env.wk.nat_zero =>
             {
                 Some(Ok(0))
@@ -1766,7 +1802,7 @@ impl<'env> TypeChecker<'env> {
         if !self.env.nat_verified {
             return Ok(None);
         }
-        let Val::Neu(Head::Const(cname, EMPTY_LEVELS), st, len) = self.s.bank.decode(v) else {
+        let ValView::Neu(Head::Const(cname, EMPTY_LEVELS), st, len) = self.decode(v) else {
             return Ok(None);
         };
         let wk = &self.env.wk;
@@ -1774,7 +1810,7 @@ impl<'env> TypeChecker<'env> {
             if cname != wk.nat_succ {
                 return Ok(None);
             }
-            let Some(x) = self.extract_nat_opt(self.s.bank.spine_at(st as usize), deep)? else {
+            let Some(x) = self.extract_nat_opt(self.spine_at(st as usize), deep)? else {
                 return Ok(None);
             };
             self.counters.nat_evals += 1;
@@ -1793,16 +1829,13 @@ impl<'env> TypeChecker<'env> {
             return Ok(None);
         };
         if op == NatOp::Land
-            && let Val::Neu(Head::Const(cs, EMPTY_LEVELS), sst, 2) = self.s.bank.decode(a0)
+            && let ValView::Neu(Head::Const(cs, EMPTY_LEVELS), sst, 2) = self.decode(a0)
             && cs == wk.nat_shr
             && self
                 .env
                 .valid_nat_def(self.local_consts, self.order_ceiling, cs)
             && let Some(Ok(mask)) = self.extract_nat_opt(a1, deep)?
-            && let [sa0, sa1] = [
-                self.s.bank.spine_at(sst as usize),
-                self.s.bank.spine_at(sst as usize + 1),
-            ]
+            && let [sa0, sa1] = [self.spine_at(sst as usize), self.spine_at(sst as usize + 1)]
             && let (Some(x), Some(Ok(sh))) = (
                 self.extract_nat_opt(sa0, deep)?,
                 self.extract_nat_opt(sa1, deep)?,
@@ -1912,26 +1945,25 @@ impl<'env> TypeChecker<'env> {
         if depth < 3 {
             let mut cur = r;
             for _ in 0..8 {
-                match self.s.bank.decode(cur) {
-                    Val::Neu(Head::Const(cname, ls), st, len) => {
+                match self.decode(cur) {
+                    ValView::Neu(Head::Const(cname, ls), st, len) => {
                         let Some(DeclKind::Recursor {
                             all,
-                            num_params,
-                            num_indices,
-                            num_motives,
-                            num_minors,
+                            num_params: np,
+                            num_indices: ni,
+                            num_motives: nm,
+                            num_minors: nmi,
                             ..
                         }) = self.lookup_const(cname).map(|i| &i.kind)
                         else {
                             break;
                         };
-                        let midx =
-                            (*num_params + *num_motives + *num_minors + *num_indices) as usize;
+                        let midx = (*np + *nm + *nmi + *ni) as usize;
                         if all.len() != 1 || (len as usize) <= midx {
                             break;
                         }
-                        let mw = self.whnf_val(self.s.bank.spine_at(st as usize + midx))?;
-                        if let Val::Neu(Head::Local(li), _, 0) = self.s.bank.decode(mw)
+                        let mw = self.whnf_val(self.spine_at(st as usize + midx))?;
+                        if let ValView::Neu(Head::Local(li), _, 0) = self.decode(mw)
                             && self.s.bank.locals[li as usize].2 == NONE
                         {
                             let uid = self.s.bank.locals[li as usize].0;
@@ -1943,23 +1975,25 @@ impl<'env> TypeChecker<'env> {
                         }
                         cur = mw;
                     }
-                    Val::Neu(Head::Proj(_, _, sv), _, _) => cur = self.whnf_val(sv)?,
+                    ValView::Neu(Head::Proj(_, _, sv), _, _) => cur = self.whnf_val(sv)?,
                     _ => break,
                 }
             }
         }
         let mut ctor_arities = [(0u32, 0usize); 8];
-        let Some((slot_idx, cls, n_ctors)) = split.and_then(|(si, ind, rls)| {
+        let (lc, ceil) = (self.local_consts, self.order_ceiling);
+        let prep = split.and_then(|(si, ind, rls)| {
             self.s
                 .prep_derive_ctors(
                     self.env,
-                    self.local_consts,
-                    self.order_ceiling,
+                    lc,
+                    ceil,
                     (ind, rls, slots.len()),
                     &mut ctor_arities,
                 )
-                .map(|(cls, nc)| (si, cls, nc))
-        }) else {
+                .map(|(c, n)| (si, c, n))
+        });
+        let Some((slot_idx, cls, n_ctors)) = prep else {
             return Ok(self.s.push_dleaf(r));
         };
         let mut built = Vec::with_capacity(n_ctors);
@@ -1993,12 +2027,8 @@ impl<'env> TypeChecker<'env> {
         }
         self.tick()?;
         let mut slot_vals = [DUMMY_VAL; 64];
-        slot_vals[..ar].copy_from_slice(self.s.bank.spine(st, arity as u32));
-        let extra = self
-            .s
-            .bank
-            .spine(st + arity as u32, len - arity as u32)
-            .to_vec();
+        slot_vals[..ar].copy_from_slice(self.spine(st, arity as u32));
+        let extra = self.spine(st + arity as u32, len - arity as u32).to_vec();
         loop {
             match self.s.dnodes[node as usize] {
                 DNode::Fail => return Ok(None),
@@ -2053,10 +2083,10 @@ impl<'env> TypeChecker<'env> {
                 )
                 .is_some_and(|&v| (v & CHECKED_BIT) != 0)
         {
-            return self.ensure_sort_at(EMPTY_VENV, ID_LEVEL_SUB, ty);
+            return self.ensure_sort_at(EMPTY_FRAME, ID_LEVEL_SUB, ty);
         }
         self.with_depth(|tc| {
-            let (mut env, mut cur, mut s_inline, mut n) = (EMPTY_VENV, ty, [0u32; 32], 0usize);
+            let (mut env, mut cur, mut s_inline, mut n) = (EMPTY_FRAME, ty, [0u32; 32], 0usize);
             let mut s_rest = Vec::new();
             while (tc.entry(cur).w0 & 0xF) as u8 == TAG_PI {
                 let ce = tc.entry(cur);
@@ -2070,7 +2100,7 @@ impl<'env> TypeChecker<'env> {
                 n += 1;
                 let dom = tc.eval(env, ID_LEVEL_SUB, ce.w1)?;
                 let x = tc.binder_local(dom);
-                (env, cur) = (tc.s.push_env(env, x), ce.w2);
+                (env, cur) = (tc.s.push_frame(env, x), ce.w2);
             }
             let mut l = tc.ensure_sort_at(env, ID_LEVEL_SUB, cur)?;
             for &s1 in s_rest
@@ -2090,7 +2120,7 @@ impl<'env> TypeChecker<'env> {
 
     fn check_value(&mut self, mut v: ExprId, mut ty: ExprId) -> R<()> {
         self.with_depth(|tc| {
-            let (mut env, mut doms) = (EMPTY_VENV, Vec::new());
+            let (mut env, mut doms) = (EMPTY_FRAME, Vec::new());
             loop {
                 let (ve, te) = (tc.entry(v), tc.entry(ty));
                 if (ve.w0 & 0xF) as u8 != TAG_LAM || (te.w0 & 0xF) as u8 != TAG_PI {
@@ -2102,7 +2132,7 @@ impl<'env> TypeChecker<'env> {
                     doms.push((dom, env, te.w1));
                 }
                 let x = tc.binder_local(dom);
-                (env, v, ty) = (tc.s.push_env(env, x), ve.w2, te.w2);
+                (env, v, ty) = (tc.s.push_frame(env, x), ve.w2, te.w2);
             }
             for (dom, d_env, pi_dom) in doms {
                 let want = tc.eval(d_env, ID_LEVEL_SUB, pi_dom)?;
@@ -2123,13 +2153,13 @@ impl<'env> TypeChecker<'env> {
 
     /// Infers `ty_e` has type `Sort(u)` and returns `u`.
     pub fn ensure_type_sort(&mut self, ty_e: ExprId) -> Result<LevelId, KernelError> {
-        let r = self.ensure_sort_at(EMPTY_VENV, ID_LEVEL_SUB, ty_e);
+        let r = self.ensure_sort_at(EMPTY_FRAME, ID_LEVEL_SUB, ty_e);
         self.export(r)
     }
 
     pub(crate) fn infer_sort_unchecked(&mut self, ty_e: ExprId) -> Result<LevelId, KernelError> {
         let r = self
-            .infer(EMPTY_VENV, ID_LEVEL_SUB, ty_e, Mode::Only)
+            .infer(EMPTY_FRAME, ID_LEVEL_SUB, ty_e, Mode::Only)
             .and_then(|s| self.ensure_sort_val(s));
         self.export(r)
     }
@@ -2137,20 +2167,20 @@ impl<'env> TypeChecker<'env> {
     pub(crate) fn mark_tainted(&mut self) {
         self.s.tainted = true;
     }
-    fn ensure_sort_at(&mut self, env: VEnvId, sub: LevelSubId, ty_e: ExprId) -> R<LevelId> {
+    fn ensure_sort_at(&mut self, env: FrameId, sub: LevelSubId, ty_e: ExprId) -> R<LevelId> {
         let s = self.infer(env, sub, ty_e, Mode::Check)?;
         self.ensure_sort_val(s)
     }
 
-    fn eval_checked_dom_raw(&mut self, env: VEnvId, sub: LevelSubId, dom_e: ExprId) -> ValId {
+    fn eval_checked_dom_raw(&mut self, env: FrameId, sub: LevelSubId, dom_e: ExprId) -> ValId {
         let ent = self.entry(dom_e);
         let tag = (ent.w0 & 0xF) as u8;
         if tag == TAG_BVAR {
-            let Some(v) = self.s.bank.venv_get(env, ent.w1) else {
+            let Some(v) = frame_get(&self.s.bank, env, ent.w1) else {
                 return self.fail_val("loose bvar in infer_type");
             };
-            if let Some(ty) = self.s.bank.bare_local_ty(v)
-                && (self.s.bank.raw(ty).0[0] & 7) == VT_SORT
+            if let Some(ty) = bare_local_ty(&self.s.bank, v)
+                && (self.raw(ty).0[0] & 7) == VT_SORT
             {
                 return v;
             }
@@ -2180,13 +2210,13 @@ impl<'env> TypeChecker<'env> {
             let cached_ty = self.s.wm[0].get_with_hash(hc, kc).copied().unwrap_or(NONE);
             if cached_ty != NONE
                 && (cached_ty & CHECKED_BIT) != 0
-                && (self.s.bank.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
+                && (self.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
             {
                 self.counters.infer_cache_hits += 1;
                 if let Some(&ev) = self.s.wm[1].get_with_hash(hc, kc) {
                     return ev;
                 }
-                return self.eval_miss(EMPTY_VENV, eff_sub, dom_e, hc, u64::MAX);
+                return self.eval_miss(EMPTY_FRAME, eff_sub, dom_e, hc, u64::MAX);
             }
         } else if ent.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
             let idx = (ent.w3 as usize) & crate::env::APP_MEMO_MASK;
@@ -2195,7 +2225,7 @@ impl<'env> TypeChecker<'env> {
                 && slot.sub == eff_sub
                 && slot.ty_enc != NONE
                 && (slot.ty_enc & CHECKED_BIT) != 0
-                && (self.s.bank.raw(slot.ty_enc & !CHECKED_BIT).0[0] & 7) == VT_SORT
+                && (self.raw(slot.ty_enc & !CHECKED_BIT).0[0] & 7) == VT_SORT
                 && self.app_env_matches(slot.ty_env, env, dom_e)
             {
                 self.s.app_memo[idx].ty_env = env;
@@ -2215,7 +2245,7 @@ impl<'env> TypeChecker<'env> {
                 let ho = mix64(ko);
                 if let Some(cached_ty) = self.s.ec_open[0].get_with_hash(ho, ko)
                     && (cached_ty & CHECKED_BIT) != 0
-                    && (self.s.bank.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
+                    && (self.raw(cached_ty & !CHECKED_BIT).0[0] & 7) == VT_SORT
                 {
                     self.counters.infer_cache_hits += 1;
                     if let Some(ev) = self.s.ec_open[1].get_with_hash(ho, ko) {
@@ -2232,12 +2262,12 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn ensure_sort_val(&mut self, t: ValId) -> R<LevelId> {
-        if let Val::Sort(l) = self.s.bank.decode(t) {
+        if let ValView::Sort(l) = self.decode(t) {
             return Ok(l);
         }
         let w = self.whnf_val(t)?;
-        match self.s.bank.decode(w) {
-            Val::Sort(l) => Ok(l),
+        match self.decode(w) {
+            ValView::Sort(l) => Ok(l),
             _ => self.fail("type expected (Sort)"),
         }
     }
@@ -2246,11 +2276,10 @@ impl<'env> TypeChecker<'env> {
         let s = self.type_of_val(ty_v)?;
         let sw = self.whnf_val(s)?;
         Ok(
-            matches!(self.s.bank.decode(sw), Val::Sort(l) if level_is_zero(&self.env.levels, &mut self.s.level_scratch, l)),
+            matches!(self.decode(sw), ValView::Sort(l) if level_is_zero(&self.env.levels, &mut self.s.level_scratch, l)),
         )
     }
 
-    #[inline(always)]
     fn infer_const(&mut self, cname: NameId, ls: LevelSliceId) -> R<ValId> {
         if ls == EMPTY_LEVELS
             && self.local_consts.is_none()
@@ -2283,8 +2312,8 @@ impl<'env> TypeChecker<'env> {
         } else {
             self.mk_sub(&info.level_params, ls)
         };
-        let v = self.eval(EMPTY_VENV, sub, info.ty)?;
-        if self.local_consts.is_none() && (v & OPEN_BIT) == 0 {
+        let v = self.eval(EMPTY_FRAME, sub, info.ty)?;
+        if self.local_consts.is_none() && !is_open_id(v) {
             let e = self.s.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
             let hd = (*e >> 32) as u32;
             *e = pack_u64(hd, v);
@@ -2310,8 +2339,9 @@ impl<'env> TypeChecker<'env> {
         self.req(ok, "invalid literal type sort")?;
         Ok(ty)
     }
+    #[inline(always)]
     fn type_of_val(&mut self, v: ValId) -> R<ValId> {
-        let cached = self.s.bank.memo(v).ty;
+        let cached = self.memo(v).ty;
         if cached != NONE {
             Ok(cached & !CHECKED_BIT)
         } else {
@@ -2323,18 +2353,18 @@ impl<'env> TypeChecker<'env> {
     fn type_of_miss(&mut self, v: ValId) -> R<ValId> {
         guard_stack!(self, |tc| tc.type_of_miss(v));
         self.tick()?;
-        let t = match self.s.bank.decode(v) {
-            Val::Sort(l) => {
+        let t = match self.decode(v) {
+            ValView::Sort(l) => {
                 let su = intern_level_succ(&mut self.levels_mut(), l);
                 self.s.mk_sort(su)
             }
-            Val::NatSmall(_) | Val::NatBig(_) => {
+            ValView::NatSmall(_) | ValView::NatBig(_) => {
                 self.literal_type_val(self.env.wk.nat, "Nat not in environment")?
             }
-            Val::Str(_) => {
+            ValView::Str(_) => {
                 self.literal_type_val(self.env.wk.string_ty, "String not in environment")?
             }
-            Val::Pi(d, c) => {
+            ValView::Pi(d, c) => {
                 let s1_v = self.type_of_val(d)?;
                 let s1 = self.ensure_sort_val(s1_v)?;
                 let s2_v = self.with_depth(|tc| {
@@ -2346,14 +2376,14 @@ impl<'env> TypeChecker<'env> {
                 let im = intern_level_imax(&mut self.levels_mut(), s1, s2);
                 self.s.mk_sort(im)
             }
-            Val::Lam(de, c) => {
-                let d = self.eval(c.env, c.sub, de)?;
+            ValView::Lam(de, c) => {
+                let d = self.eval(c.frame, c.sub, de)?;
                 self.s.hc_intern(
-                    ValRaw::binder(VT_PI, d, Clo { typed: true, ..c }),
-                    ((v | d) & OPEN_BIT) != 0,
+                    ValRaw::binder(VT_PI, d, Clos { typed: true, ..c }),
+                    any_open_id(v, d),
                 )
             }
-            Val::Neu(head, st, len) => {
+            ValView::Neu(head, st, len) => {
                 let mut cur_t = match head {
                     Head::Local(li) => self.s.bank.locals[li as usize].1,
                     Head::Const(cname, ls) => self.infer_const(cname, ls)?,
@@ -2363,37 +2393,37 @@ impl<'env> TypeChecker<'env> {
                 };
                 let mut i = 0;
                 while i < len {
-                    let mut p = self.s.bank.spine_at((st + i) as usize);
-                    let w = if (self.s.bank.raw(cur_t).0[0] & 7) == VT_PI {
+                    let mut p = self.spine_at((st + i) as usize);
+                    let w = if (self.raw(cur_t).0[0] & 7) == VT_PI {
                         cur_t
                     } else {
                         self.whnf_val(cur_t)?
                     };
-                    let Val::Pi(_, c) = self.s.bank.decode(w) else {
+                    let ValView::Pi(_, c) = self.decode(w) else {
                         return self.fail("function expected in neutral spine");
                     };
                     i += 1;
-                    let c_cod = self.s.bank.memo(w).whnf_core;
+                    let c_cod = self.memo(w).whnf_core;
                     if c_cod != NONE {
                         cur_t = c_cod;
                         continue;
                     }
                     if !c.uses_b0 {
-                        if (w & OPEN_BIT) == 0 && !self.deriving {
+                        if !is_open_id(w) && !self.deriving {
                             cur_t = self.inst_pi(w, c, DUMMY_VAL)?;
                             continue;
                         }
                         p = DUMMY_VAL;
                     } else {
                         let h = hash_u32x2(w, p);
-                        if let Some(v) = self.s.get_inst_pi(h, w, p) {
+                        if let Some(v) = get_inst_pi_in(&self.s.ec2, h, w, p) {
                             cur_t = v;
                             continue;
                         }
                         let can_fuse = i < len
                             && !c.typed
                             && (self.entry(c.body).w0 & 0xF) as u8 == TAG_PI
-                            && self.s.should_fuse_pi(w, p, h);
+                            && should_fuse_pi_in(&mut self.s.seen_pi, w, p, h);
                         if !can_fuse {
                             let v = self.inst_pi_miss(w, c, p, h);
                             cur_t = self.ok_val(v)?;
@@ -2401,25 +2431,25 @@ impl<'env> TypeChecker<'env> {
                         }
                     }
                     if i < len && !c.typed && (self.entry(c.body).w0 & 0xF) as u8 == TAG_PI {
-                        let mut capture = c.env;
+                        let mut capture = c.frame;
                         let mut pi_e = c.body;
                         loop {
                             let pi_ent = self.entry(pi_e);
                             capture = if (pi_ent.w0 >> 8) == 0 {
-                                EMPTY_VENV
+                                EMPTY_FRAME
                             } else {
-                                self.s.push_env(capture, p)
+                                self.s.push_frame(capture, p)
                             };
-                            p = self.s.bank.spine_at((st + i) as usize);
+                            p = self.spine_at((st + i) as usize);
                             i += 1;
                             let next_body = pi_ent.w2;
                             let more_pi =
                                 i < len && (self.entry(next_body).w0 & 0xF) as u8 == TAG_PI;
                             if !more_pi {
                                 let end_env = if (self.entry(next_body).w0 >> 8) == 0 {
-                                    EMPTY_VENV
+                                    EMPTY_FRAME
                                 } else {
-                                    self.s.push_env(capture, p)
+                                    self.s.push_frame(capture, p)
                                 };
                                 cur_t = self.eval(end_env, c.sub, next_body)?;
                                 break;
@@ -2433,7 +2463,7 @@ impl<'env> TypeChecker<'env> {
                 cur_t
             }
         };
-        self.s.bank.set_ty_if_none(v, t);
+        set_ty_if_none(&mut self.s.bank, v, t);
         Ok(t)
     }
 
@@ -2450,7 +2480,7 @@ impl<'env> TypeChecker<'env> {
             None => self.type_of_val(sv)?,
         };
         let st_w = self.whnf_val(st)?;
-        let Val::Neu(Head::Const(iname, ls), sp_st, sp_len) = self.s.bank.decode(st_w) else {
+        let ValView::Neu(Head::Const(iname, ls), sp_st, sp_len) = self.decode(st_w) else {
             return self.fail("projection target does not have inductive structure type");
         };
         self.req(iname == sname, "projection structure name mismatch")?;
@@ -2471,29 +2501,29 @@ impl<'env> TypeChecker<'env> {
             {
                 let fde = self.entry(fdom);
                 if (fde.w0 & 0xF) as u8 == TAG_BVAR && fde.w1 >= idx && (fde.w1 - idx) < sp_len {
-                    return Ok(self
-                        .s
-                        .bank
-                        .spine_at((sp_st + sp_len - 1 - (fde.w1 - idx)) as usize));
+                    return Ok(val_spine_at(
+                        &self.s.bank,
+                        (sp_st + sp_len - 1 - (fde.w1 - idx)) as usize,
+                    ));
                 }
                 let tot = (idx + sp_len) as usize;
                 let f_env = if tot == 0 {
-                    EMPTY_VENV
+                    EMPTY_FRAME
                 } else if idx == 0 && sp_len == 1 {
-                    let p0 = self.s.bank.spine_at(sp_st as usize);
-                    self.s.push_env(EMPTY_VENV, p0)
+                    let p0 = self.spine_at(sp_st as usize);
+                    self.s.push_frame(EMPTY_FRAME, p0)
                 } else {
                     let mut buf = [DUMMY_VAL; 48];
                     let mut open = false;
                     let np = sp_len as usize;
                     for k in 0..np {
-                        let pk = self.s.bank.spine_at(sp_st as usize + (np - 1 - k));
+                        let pk = self.spine_at(sp_st as usize + (np - 1 - k));
                         buf[idx as usize + k] = pk;
-                        if (pk & OPEN_BIT) != 0 {
+                        if is_open_id(pk) {
                             open = true;
                         }
                     }
-                    self.s.mk_frame_in(&buf[..tot], open)
+                    mk_frame_slice(&mut self.s.bank, &mut self.s.it, &buf[..tot], open)
                 };
                 let c_sub = if ls == EMPTY_LEVELS {
                     ID_LEVEL_SUB
@@ -2513,29 +2543,24 @@ impl<'env> TypeChecker<'env> {
             sp_len == np && idx < nf,
             "projection index or parameter mismatch",
         )?;
-        let maybe_prop = if check_prop {
+        let maybe_prop = check_prop && {
             let s_ty = self.type_of_val(st_w)?;
             let sort = self.ensure_sort_val(s_ty)?;
             !level_is_always_nonzero(&self.levels(), sort)
-        } else {
-            false
         };
-        let params = self.s.bank.spine(sp_st, sp_len).to_vec();
+        let params = self.spine(sp_st, sp_len).to_vec();
         let ctor_base = self.infer_const(ctor, ls)?;
         let Some(mut r) = self.inst_params(ctor_base, &params, false)? else {
             return self.fail("malformed constructor parameter telescope");
         };
         for i in 0..idx {
             let w = self.whnf_val(r)?;
-            let Val::Pi(d, c) = self.s.bank.decode(w) else {
+            let ValView::Pi(d, c) = self.decode(w) else {
                 return self.fail("malformed constructor field telescope");
             };
             let pj = if c.uses_b0 {
                 let ok = !maybe_prop || self.is_prop_val(d)?;
-                self.req(
-                    ok,
-                    "invalid dependent projection from potentially-Prop structure",
-                )?;
+                self.req(ok, "invalid dependent projection from Prop structure")?;
                 self.mk_proj(sname, i, sv)
             } else {
                 DUMMY_VAL
@@ -2543,22 +2568,24 @@ impl<'env> TypeChecker<'env> {
             r = self.inst_clo(c, pj)?;
         }
         let w = self.whnf_val(r)?;
-        let Val::Pi(d, _) = self.s.bank.decode(w) else {
+        let ValView::Pi(d, _) = self.decode(w) else {
             return self.fail("malformed constructor field telescope");
         };
         let ok = !maybe_prop || self.is_prop_val(d)?;
         self.req(
             ok,
-            "invalid projection of non-Prop field from potentially-Prop structure",
+            "invalid projection of non-Prop field from Prop structure",
         )?;
         Ok(d)
     }
-    fn inst_pi(&mut self, p_val: ValId, c: Clo, x: ValId) -> R<ValId> {
+    #[inline(always)]
+    fn inst_pi(&mut self, p_val: ValId, c: Clos, x: ValId) -> R<ValId> {
         let v = self.inst_pi_raw(p_val, c, x);
         self.ok_val(v)
     }
-    fn inst_pi_raw(&mut self, p_val: ValId, c: Clo, x: ValId) -> ValId {
-        let c_cod = self.s.bank.memo(p_val).whnf_core;
+    #[inline(always)]
+    fn inst_pi_raw(&mut self, p_val: ValId, c: Clos, x: ValId) -> ValId {
+        let c_cod = self.memo(p_val).whnf_core;
         if c_cod != NONE {
             return c_cod;
         }
@@ -2566,47 +2593,47 @@ impl<'env> TypeChecker<'env> {
             return self.inst_pi_const_miss(p_val, c);
         }
         let h = hash_u32x2(p_val, x);
-        if let Some(v) = self.s.get_inst_pi(h, p_val, x) {
+        if let Some(v) = get_inst_pi_in(&self.s.ec2, h, p_val, x) {
             return v;
         }
         self.inst_pi_miss(p_val, c, x, h)
     }
 
     #[inline(never)]
-    fn inst_pi_const_miss(&mut self, p_val: ValId, c: Clo) -> ValId {
+    fn inst_pi_const_miss(&mut self, p_val: ValId, c: Clos) -> ValId {
         let v = vtry!(self.inst_clo_raw(c, DUMMY_VAL));
-        if !self.deriving || (p_val & OPEN_BIT) == 0 {
-            self.s.bank.set_whnf_core(p_val, v);
+        if !self.deriving || !is_open_id(p_val) {
+            set_whnf_core(&mut self.s.bank, p_val, v);
         }
         v
     }
 
     #[inline(never)]
-    fn inst_pi_miss(&mut self, p_val: ValId, c: Clo, x: ValId, h: u64) -> ValId {
+    fn inst_pi_miss(&mut self, p_val: ValId, c: Clos, x: ValId, h: u64) -> ValId {
         let v = vtry!(self.inst_clo_raw(c, x));
-        if !self.deriving || ((p_val | x) & OPEN_BIT) == 0 {
-            self.s.put_inst_pi(h, p_val, x, v);
+        if !self.deriving || !any_open_id(p_val, x) {
+            put_inst_pi_in(&mut self.s.ec2, h, p_val, x, v);
         }
         v
     }
 
     #[inline(always)]
-    fn infer(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId, mode: Mode) -> R<ValId> {
+    fn infer(&mut self, env: FrameId, sub: LevelSubId, e: ExprId, mode: Mode) -> R<ValId> {
         let v = self.infer_raw(env, sub, e, mode);
         self.ok_val(v)
     }
 
     #[inline(always)]
-    fn infer_raw(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId, mode: Mode) -> ValId {
+    fn infer_raw(&mut self, env: FrameId, sub: LevelSubId, e: ExprId, mode: Mode) -> ValId {
         self.counters.infer_calls += 1;
         let ent = self.entry(e);
         let tag = (ent.w0 & 0xF) as u8;
         if tag == TAG_BVAR {
             flow_inc!(self, INFER_ATOM);
-            let Some(v) = self.s.bank.venv_get(env, ent.w1) else {
+            let Some(v) = frame_get(&self.s.bank, env, ent.w1) else {
                 return self.fail_val("loose bvar in infer_type");
             };
-            return match self.s.bank.bare_local_ty(v) {
+            return match bare_local_ty(&self.s.bank, v) {
                 Some(ty) => ty,
                 None => self.type_of_val(v).unwrap_or(NONE),
             };
@@ -2637,7 +2664,7 @@ impl<'env> TypeChecker<'env> {
 
     fn infer_cached(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         mut sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -2657,7 +2684,7 @@ impl<'env> TypeChecker<'env> {
                 return cached & !CHECKED_BIT;
             }
             flow_inc!(self, INFER_CLOSED_MISS);
-            return self.infer_slow(EMPTY_VENV, sub, e, mode, hc, true);
+            return self.infer_slow(EMPTY_FRAME, sub, e, mode, hc, true);
         }
         let tag = (w0 & 0xF) as u8;
         if ent.w3 != 0 && ExprEntry::has_open_slot_tag(tag) && self.local_consts.is_none() {
@@ -2699,13 +2726,12 @@ impl<'env> TypeChecker<'env> {
         self.infer_slow(env, sub, e, mode, ho, false)
     }
 
-    #[inline(always)]
     fn save_open_ty_slot(
         &mut self,
         idx: usize,
         e: ExprId,
         sub: LevelSubId,
-        env: VEnvId,
+        env: FrameId,
         mode: Mode,
         ty: ValId,
     ) {
@@ -2722,24 +2748,21 @@ impl<'env> TypeChecker<'env> {
             *slot = crate::env::OpenAppSlot {
                 expr_id: e,
                 sub,
-                val_env: 0,
-                val: NONE,
                 ty_env: env,
                 ty_enc: enc,
+                ..crate::env::OpenAppSlot::EMPTY
             };
         }
     }
 
-    #[inline(always)]
-    fn infer_app_core(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId, mode: Mode) -> ValId {
+    fn infer_app_core(&mut self, env: FrameId, sub: LevelSubId, e: ExprId, mode: Mode) -> ValId {
         let mut raw16 = [0u32; 16];
-        let (cur, n, more) = self
-            .exprs
-            .collect_app_slice(self.base_entries, e, &mut raw16);
+        let (cur, n, more) =
+            collect_app_slice(self.base_entries, e, &mut raw16, |id| self.exprs.entry(id));
         if !more {
             self.infer_spine(env, sub, cur, &raw16[..n], mode)
         } else {
-            let (cw, ov) = self.exprs.collect_apps_wide(self.base_entries, e);
+            let (cw, ov) = collect_apps_wide(self.base_entries, e, |id| self.exprs.entry(id));
             self.infer_spine(env, sub, cw, &ov, mode)
         }
     }
@@ -2747,7 +2770,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     fn infer_open_binder_miss(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -2761,7 +2784,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     fn infer_open_app_miss(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -2776,7 +2799,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     fn infer_slow(
         &mut self,
-        raw_env: VEnvId,
+        raw_env: FrameId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -2789,10 +2812,10 @@ impl<'env> TypeChecker<'env> {
         let tag = (ent.w0 & 0xF) as u8;
         if tag == TAG_FVAR {
             let v = vtry!(self.fvar_val(ent.w1).unwrap_or(NONE));
-            return self.s.bank.locals[(self.s.bank.raw(v).0[0] >> 32) as usize].1;
+            return self.s.bank.locals[(self.raw(v).0[0] >> 32) as usize].1;
         }
         let env = if !closed && matches!(tag, TAG_LAM | TAG_PI | TAG_LET) {
-            let Some(id) = self.s.trim_env(raw_env, ent.w0, self.mask(e)) else {
+            let Some(id) = self.trim_env(raw_env, ent.w0, e) else {
                 return self.fail_val("loose bvar in closure");
             };
             id
@@ -2801,9 +2824,12 @@ impl<'env> TypeChecker<'env> {
         };
         if !closed
             && h_in != u64::MAX
-            && let Some(hit) =
-                self.s
-                    .probe_open_infer((e, sub, raw_env, env), h_in, mode == Mode::Only)
+            && let Some(hit) = probe_open_infer_in(
+                &mut self.s.ec_open[0],
+                (e, sub, raw_env, env),
+                h_in,
+                mode == Mode::Only,
+            )
         {
             self.counters.infer_cache_hits += 1;
             return hit;
@@ -2840,7 +2866,7 @@ impl<'env> TypeChecker<'env> {
                 if mode == Mode::Check {
                     let saved = self.binder_depth;
                     let x = self.binder_local(dom);
-                    let e1 = self.s.push_env(env, x);
+                    let e1 = self.s.push_frame(env, x);
                     let bt = self.infer_raw(e1, sub, ent.w2, Mode::Check);
                     self.binder_depth = saved;
                     if bt == NONE {
@@ -2848,24 +2874,24 @@ impl<'env> TypeChecker<'env> {
                     }
                     bt_pair = Some((x, bt));
                 }
-                let mut clo = ExprArena::mk_clo(env, sub, ent.w2, ent.w0, true);
+                let mut clo = mk_clos(env, sub, ent.w2, ent.w0, true);
                 if let Some((_, bt)) = bt_pair
                     && !self.deriving
-                    && (bt & OPEN_BIT) == 0
+                    && !is_open_id(bt)
                 {
                     clo.uses_b0 = false;
                 }
                 let p_val = self.s.hc_intern(
                     ValRaw::binder(VT_PI, dom, clo),
-                    ((dom | env) & OPEN_BIT) != 0 || has_fv,
+                    any_open_id(dom, env) || has_fv,
                 );
                 if let Some((x, bt)) = bt_pair
                     && !self.deriving
                 {
                     if !clo.uses_b0 {
-                        self.s.bank.set_whnf_core(p_val, bt);
+                        set_whnf_core(&mut self.s.bank, p_val, bt);
                     } else {
-                        self.s.put_inst_pi(hash_u32x2(p_val, x), p_val, x, bt);
+                        put_inst_pi_in(&mut self.s.ec2, hash_u32x2(p_val, x), p_val, x, bt);
                     }
                 }
                 p_val
@@ -2878,7 +2904,7 @@ impl<'env> TypeChecker<'env> {
                 let dom = vtry!(self.eval_raw(env, sub, ent.w1));
                 let saved = self.binder_depth;
                 let x = self.binder_local(dom);
-                let e1 = self.s.push_env(env, x);
+                let e1 = self.s.push_frame(env, x);
                 let s2_v = self.infer_raw(e1, sub, ent.w2, mode);
                 self.binder_depth = saved;
                 if s2_v == NONE {
@@ -2908,11 +2934,11 @@ impl<'env> TypeChecker<'env> {
                     let uid = self.s.next_local_uid;
                     self.s.next_local_uid += 1;
                     let x = self.s.mk_local_raw(uid, tv, v);
-                    let env1 = self.s.push_env(env, x);
+                    let env1 = self.s.push_frame(env, x);
                     let bt = vtry!(self.infer_raw(env1, sub, ent.w3, Mode::Check));
                     vtry!(self.run_zeta(Subst::One(uid, v), bt).unwrap_or(NONE))
                 } else {
-                    let env1 = self.s.push_env(env, v);
+                    let env1 = self.s.push_frame(env, v);
                     vtry!(self.infer_raw(env1, sub, ent.w3, mode))
                 }
             }
@@ -2928,7 +2954,7 @@ impl<'env> TypeChecker<'env> {
                 };
                 let sv = vtry!(self.eval_raw(env, sub, ent.w3));
                 let p_neu = self.s.mk_neu(Head::Proj(ent.w1, ent.w2, sv), &[]);
-                let m_ty = self.s.bank.memo(p_neu).ty;
+                let m_ty = self.memo(p_neu).ty;
                 if m_ty != NONE && ((m_ty & CHECKED_BIT) != 0 || mode == Mode::Only) {
                     m_ty & !CHECKED_BIT
                 } else {
@@ -2936,7 +2962,7 @@ impl<'env> TypeChecker<'env> {
                         self.proj_type_val(ent.w1, ent.w2, sv, known_ty, mode == Mode::Check)
                             .unwrap_or(NONE)
                     );
-                    self.s.bank.set_ty_checked(p_neu, pt, mode == Mode::Check);
+                    set_ty_checked(&mut self.s.bank, p_neu, pt, mode == Mode::Check);
                     pt
                 }
             }
@@ -2944,7 +2970,9 @@ impl<'env> TypeChecker<'env> {
         };
         let enc = ty | if mode == Mode::Check { CHECKED_BIT } else { 0 };
         if closed || h_in != u64::MAX {
-            self.s.store_infer(
+            store_infer_in(
+                &mut self.s.wm[0],
+                &mut self.s.ec_open[0],
                 (e, sub, raw_env, env),
                 h_in,
                 (closed, self.local_consts.is_none()),
@@ -2954,10 +2982,9 @@ impl<'env> TypeChecker<'env> {
         ty
     }
 
-    #[inline(always)]
     fn check_arg(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         a: ExprId,
         dom: ValId,
@@ -2973,10 +3000,10 @@ impl<'env> TypeChecker<'env> {
         }
     }
 
-    fn check_term(&mut self, env: VEnvId, sub: LevelSubId, a: ExprId, want: ValId) -> R<bool> {
+    fn check_term(&mut self, env: FrameId, sub: LevelSubId, a: ExprId, want: ValId) -> R<bool> {
         flow_inc!(self, CHECK_TERM_CALLS);
         if (self.entry(a).w0 & 0xF) as u8 == TAG_LAM {
-            let pw = if (self.s.bank.raw(want).0[0] & 7) == VT_PI {
+            let pw = if (self.raw(want).0[0] & 7) == VT_PI {
                 want
             } else {
                 let w = self.whnf_val_raw(want);
@@ -2986,7 +3013,7 @@ impl<'env> TypeChecker<'env> {
                 }
                 w
             };
-            if (self.s.bank.raw(pw).0[0] & 7) == VT_PI {
+            if (self.raw(pw).0[0] & 7) == VT_PI {
                 flow_inc!(self, CHECK_LAM_PI);
                 return self.check_lam(env, sub, a, pw);
             }
@@ -3005,7 +3032,7 @@ impl<'env> TypeChecker<'env> {
     }
     fn infer_spine(
         &mut self,
-        env: VEnvId,
+        env: FrameId,
         sub: LevelSubId,
         head_e: ExprId,
         rev_args: &[ExprId],
@@ -3030,7 +3057,7 @@ impl<'env> TypeChecker<'env> {
             ) {
                 return NONE;
             }
-            let uses0 = ExprArena::mk_clo(env, sub, he.w2, he.w0, true).uses_b0;
+            let uses0 = mk_clos(env, sub, he.w2, he.w0, true).uses_b0;
             let av = if uses0 {
                 Some(vtry!(self.eval_raw(env, sub, first_arg)))
             } else {
@@ -3038,8 +3065,8 @@ impl<'env> TypeChecker<'env> {
             };
             let saved = self.binder_depth;
             let x = self.binder_local(dom);
-            let li = (self.s.bank.raw(x).0[0] >> 32) as usize;
-            let (uid, env1) = (self.s.bank.locals[li].0, self.s.push_env(env, x));
+            let li = (self.raw(x).0[0] >> 32) as usize;
+            let (uid, env1) = (self.s.bank.locals[li].0, self.s.push_frame(env, x));
             let t = self.infer_raw(env1, sub, he.w2, Mode::Check);
             self.binder_depth = saved;
             if t == NONE {
@@ -3057,10 +3084,10 @@ impl<'env> TypeChecker<'env> {
         while idx > 0 {
             idx -= 1;
             let a = rest[idx];
-            if (self.s.bank.raw(ft).0[0] & 7) != VT_PI {
+            if (self.raw(ft).0[0] & 7) != VT_PI {
                 ft = vtry!(self.whnf_val_raw(ft));
             }
-            let Val::Pi(dom, c) = self.s.bank.decode(ft) else {
+            let ValView::Pi(dom, c) = self.decode(ft) else {
                 return self.fail_val("function expected in application");
             };
             if mode == Mode::Check
@@ -3073,40 +3100,40 @@ impl<'env> TypeChecker<'env> {
             } else {
                 DUMMY_VAL
             };
-            let c_cod = self.s.bank.memo(ft).whnf_core;
+            let c_cod = self.memo(ft).whnf_core;
             if c_cod != NONE {
                 ft = c_cod;
                 continue;
             }
             if !c.uses_b0 {
-                if (ft & OPEN_BIT) == 0 && !self.deriving {
+                if !is_open_id(ft) && !self.deriving {
                     ft = vtry!(self.inst_pi_const_miss(ft, c));
                     continue;
                 }
             } else {
                 let h = hash_u32x2(ft, cur_x);
-                if let Some(v) = self.s.get_inst_pi(h, ft, cur_x) {
+                if let Some(v) = get_inst_pi_in(&self.s.ec2, h, ft, cur_x) {
                     ft = v;
                     continue;
                 }
                 let can_fuse = idx > 0
                     && !c.typed
                     && (self.entry(c.body).w0 & 0xF) as u8 == TAG_PI
-                    && self.s.should_fuse_pi(ft, cur_x, h);
+                    && should_fuse_pi_in(&mut self.s.seen_pi, ft, cur_x, h);
                 if !can_fuse {
                     ft = vtry!(self.inst_pi_miss(ft, c, cur_x, h));
                     continue;
                 }
             }
             if idx > 0 && !c.typed && (self.entry(c.body).w0 & 0xF) as u8 == TAG_PI {
-                let mut capture = c.env;
+                let mut capture = c.frame;
                 let mut pi_e = c.body;
                 loop {
                     let pi_ent = self.entry(pi_e);
                     capture = if (pi_ent.w0 >> 8) == 0 {
-                        EMPTY_VENV
+                        EMPTY_FRAME
                     } else {
-                        self.s.push_env(capture, cur_x)
+                        self.s.push_frame(capture, cur_x)
                     };
                     let next_dom = vtry!(self.eval_raw(capture, c.sub, pi_ent.w1));
                     idx -= 1;
@@ -3122,7 +3149,8 @@ impl<'env> TypeChecker<'env> {
                     {
                         return NONE;
                     }
-                    let uses0 = (pi_ent.w0 & ((crate::expr::FLAG_BODY_B0 as u32) << 4)) != 0;
+                    let uses0 =
+                        (pi_ent.w0 & ((crate::syntax::expr::FLAG_BODY_B0 as u32) << 4)) != 0;
                     cur_x = if uses0 {
                         vtry!(self.eval_raw(env, sub, next_a))
                     } else {
@@ -3132,9 +3160,9 @@ impl<'env> TypeChecker<'env> {
                     let more_pi = idx > 0 && (self.entry(next_body).w0 & 0xF) as u8 == TAG_PI;
                     if !more_pi {
                         let end_env = if (self.entry(next_body).w0 >> 8) == 0 {
-                            EMPTY_VENV
+                            EMPTY_FRAME
                         } else {
-                            self.s.push_env(capture, cur_x)
+                            self.s.push_frame(capture, cur_x)
                         };
                         ft = vtry!(self.eval_raw(end_env, c.sub, next_body));
                         break;
@@ -3149,14 +3177,14 @@ impl<'env> TypeChecker<'env> {
     }
 
     #[inline(never)]
-    fn check_lam(&mut self, env: VEnvId, mut sub: LevelSubId, le: ExprId, want: ValId) -> R<bool> {
+    fn check_lam(&mut self, env: FrameId, mut sub: LevelSubId, le: ExprId, want: ValId) -> R<bool> {
         guard_stack!(self, |tc| tc.check_lam(env, sub, le, want));
         let lw0 = self.entry(le).w0;
         if (lw0 & 0x20) == 0 {
             sub = ID_LEVEL_SUB;
         }
         let k_env = if (lw0 & 0xFFFF_FF10) == 0 {
-            EMPTY_VENV
+            EMPTY_FRAME
         } else {
             env
         };
@@ -3172,12 +3200,12 @@ impl<'env> TypeChecker<'env> {
                 if (ce.w0 & 0xF) as u8 != TAG_LAM {
                     break;
                 }
-                let pw = if (tc.s.bank.raw(cur_want).0[0] & 7) == VT_PI {
+                let pw = if (val_raw(&tc.s.bank, cur_want).0[0] & 7) == VT_PI {
                     cur_want
                 } else {
                     tc.whnf_val(cur_want)?
                 };
-                let Val::Pi(d, c) = tc.s.bank.decode(pw) else {
+                let ValView::Pi(d, c) = tc.decode(pw) else {
                     cur_want = pw;
                     break;
                 };
@@ -3191,7 +3219,7 @@ impl<'env> TypeChecker<'env> {
                 }
                 let x = tc.binder_local(dom);
                 (cur_env, cur_want, cur_e) =
-                    (tc.s.push_env(cur_env, x), tc.inst_pi(pw, c, x)?, ce.w2);
+                    (tc.s.push_frame(cur_env, x), tc.inst_pi(pw, c, x)?, ce.w2);
             }
             tc.check_term(cur_env, sub, cur_e, cur_want)
         })?;
@@ -3200,16 +3228,17 @@ impl<'env> TypeChecker<'env> {
         }
         Ok(ok)
     }
+    #[inline(always)]
     fn def_eq_val(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
         self.counters.def_eq_calls += 1;
         if t == s {
             return Ok(true);
         }
-        let (rf_t, rf_s) = (self.s.bank.rigid_fp(t), self.s.bank.rigid_fp(s));
+        let (rf_t, rf_s) = (rigid_fp(&self.s.bank, t), rigid_fp(&self.s.bank, s));
         if rf_t != 0 && rf_s != 0 && rf_t != rf_s {
             return Ok(false);
         }
-        if let Some(ans) = self.s.lookup_verdict(t, s, typed) {
+        if let Some(ans) = lookup_verdict_in(&self.s.verdicts, t, s, typed) {
             self.counters.def_eq_cache_hits += 1;
             return Ok(ans);
         }
@@ -3220,8 +3249,8 @@ impl<'env> TypeChecker<'env> {
     fn def_eq_slow(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
         self.tick()?;
         let mut fuel = 512u32;
-        if self.s.bank.same_val(t, s, &mut fuel) {
-            self.s.record_verdict(self.deriving, t, s, typed, true);
+        if same_val(&self.s.bank, t, s, &mut fuel) {
+            self.save_verdict(t, s, typed, true);
             return Ok(true);
         }
         let eq = if self.stack_low() {
@@ -3229,27 +3258,28 @@ impl<'env> TypeChecker<'env> {
         } else {
             self.def_eq_core(t, s, typed)?
         };
-        self.s.record_verdict(self.deriving, t, s, typed, eq);
+        self.save_verdict(t, s, typed, eq);
         Ok(eq)
     }
 
     fn quick_eq(&mut self, t: ValId, s: ValId, typed: bool) -> R<Option<bool>> {
-        if t == s || self.s.lookup_verdict(t, s, typed) == Some(true) {
+        if t == s || lookup_verdict_in(&self.s.verdicts, t, s, typed) == Some(true) {
             return Ok(Some(true));
         }
-        Ok(match (self.s.bank.decode(t), self.s.bank.decode(s)) {
-            (Val::Lam(..), Val::Lam(..)) | (Val::Pi(..), Val::Pi(..)) => {
+        Ok(match (self.decode(t), self.decode(s)) {
+            (ValView::Lam(..), ValView::Lam(..)) | (ValView::Pi(..), ValView::Pi(..)) => {
                 Some(self.def_eq_binding(t, s, typed)?)
             }
-            (Val::Sort(a), Val::Sort(b)) => {
+            (ValView::Sort(a), ValView::Sort(b)) => {
                 Some(level_eq(&self.env.levels, &mut self.s.level_scratch, a, b))
             }
-            (Val::NatSmall(a), Val::NatSmall(b)) => Some(a == b),
-            (Val::NatBig(a), Val::NatBig(b)) => {
+            (ValView::NatSmall(a), ValView::NatSmall(b)) => Some(a == b),
+            (ValView::NatBig(a), ValView::NatBig(b)) => {
                 Some(self.s.bank.nats[a as usize] == self.s.bank.nats[b as usize])
             }
-            (Val::NatSmall(_), Val::NatBig(_)) | (Val::NatBig(_), Val::NatSmall(_)) => Some(false),
-            (Val::Str(a), Val::Str(b)) => {
+            (ValView::NatSmall(_), ValView::NatBig(_))
+            | (ValView::NatBig(_), ValView::NatSmall(_)) => Some(false),
+            (ValView::Str(a), ValView::Str(b)) => {
                 Some(a == b || self.exprs.string(a) == self.exprs.string(b))
             }
             _ => None,
@@ -3261,17 +3291,17 @@ impl<'env> TypeChecker<'env> {
         self.with_depth(|tc| {
             let (mut t, mut s) = (t0, s0);
             loop {
-                let (is_pi, td, c1, sd, c2) = match (tc.s.bank.decode(t), tc.s.bank.decode(s)) {
-                    (Val::Pi(td, c1), Val::Pi(sd, c2)) => (true, td, c1, sd, c2),
-                    (Val::Lam(te, c1), Val::Lam(se, c2)) => {
+                let (is_pi, td, c1, sd, c2) = match (tc.decode(t), tc.decode(s)) {
+                    (ValView::Pi(td, c1), ValView::Pi(sd, c2)) => (true, td, c1, sd, c2),
+                    (ValView::Lam(te, c1), ValView::Lam(se, c2)) => {
                         if te == se && c1.same_key(c2) {
                             return Ok(true);
                         }
                         (
                             false,
-                            tc.eval(c1.env, c1.sub, te)?,
+                            tc.eval(c1.frame, c1.sub, te)?,
                             c1,
-                            tc.eval(c2.env, c2.sub, se)?,
+                            tc.eval(c2.frame, c2.sub, se)?,
                             c2,
                         )
                     }
@@ -3299,8 +3329,10 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn try_const_congr(&mut self, a: ValId, b: ValId, typed: bool, reg_only: bool) -> R<bool> {
-        let (Val::Neu(Head::Const(ca, la), _, len_a), Val::Neu(Head::Const(cb, lb), _, len_b)) =
-            (self.s.bank.decode(a), self.s.bank.decode(b))
+        let (
+            ValView::Neu(Head::Const(ca, la), _, len_a),
+            ValView::Neu(Head::Const(cb, lb), _, len_b),
+        ) = (self.decode(a), self.decode(b))
         else {
             return Ok(false);
         };
@@ -3333,11 +3365,11 @@ impl<'env> TypeChecker<'env> {
         if self.env.bool_verified {
             let (bt, bf) = (self.env.wk.bool_true, self.env.wk.bool_false);
             for (x, y) in [(t, s), (s, t)] {
-                if (x & OPEN_BIT) == 0
-                    && matches!(self.s.bank.decode(y), Val::Neu(Head::Const(n, EMPTY_LEVELS), _, 0) if n == bt)
+                if !is_open_id(x)
+                    && matches!(self.decode(y), ValView::Neu(Head::Const(n, EMPTY_LEVELS), _, 0) if n == bt)
                 {
                     let xw = self.whnf_val(x)?;
-                    if let Val::Neu(Head::Const(n, EMPTY_LEVELS), _, 0) = self.s.bank.decode(xw)
+                    if let ValView::Neu(Head::Const(n, EMPTY_LEVELS), _, 0) = self.decode(xw)
                         && (n == bt || n == bf)
                     {
                         return Ok(n == bt);
@@ -3361,15 +3393,16 @@ impl<'env> TypeChecker<'env> {
             Ok(r) => return Ok(r),
             Err(pair) => pair,
         };
-        match (self.s.bank.decode(tn), self.s.bank.decode(sn)) {
-            (Val::Neu(Head::Const(ca, la), _, 0), Val::Neu(Head::Const(cb, lb), _, 0))
+        match (self.decode(tn), self.decode(sn)) {
+            (ValView::Neu(Head::Const(ca, la), _, 0), ValView::Neu(Head::Const(cb, lb), _, 0))
                 if ca == cb && self.levels_eq(la, lb) =>
             {
                 return Ok(true);
             }
-            (Val::Neu(Head::Proj(ma, ia, xa), _, 0), Val::Neu(Head::Proj(mb, ib, xb), _, 0))
-                if (ma, ia) == (mb, ib) && self.def_eq_val(xa, xb, typed)? =>
-            {
+            (
+                ValView::Neu(Head::Proj(ma, ia, xa), _, 0),
+                ValView::Neu(Head::Proj(mb, ib, xb), _, 0),
+            ) if (ma, ia) == (mb, ib) && self.def_eq_val(xa, xb, typed)? => {
                 return Ok(true);
             }
             _ => {}
@@ -3398,16 +3431,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn check_proof_irrel(&mut self, t: ValId, s: ValId) -> R<Option<bool>> {
-        if self.deriving
-            || self.env.val_not_proof(
-                &self.s.bank,
-                self.local_consts,
-                self.order_ceiling,
-                &self.exprs,
-                &self.s.level_scratch,
-                t,
-            )
-        {
+        if self.deriving || self.not_proof(t) {
             return Ok(None);
         }
         let tt = self.type_of_val(t)?;
@@ -3415,14 +3439,7 @@ impl<'env> TypeChecker<'env> {
             return Ok(None);
         }
         self.counters.proof_irrel_hits += 1;
-        if self.env.val_not_proof(
-            &self.s.bank,
-            self.local_consts,
-            self.order_ceiling,
-            &self.exprs,
-            &self.s.level_scratch,
-            s,
-        ) {
+        if self.not_proof(s) {
             return Ok(Some(false));
         }
         let st = self.type_of_val(s)?;
@@ -3430,7 +3447,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn probe_args(&mut self, t: ValId, s: ValId, typed: bool, budget: u32) -> R<bool> {
-        let vtier = usize::from(((t | s) & OPEN_BIT) != 0);
+        let vtier = usize::from(any_open_id(t, s));
         let fkey = pack_sym(t, s);
         let fh = mix64(fkey);
         if (self.s.verdicts[vtier]
@@ -3459,8 +3476,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn args_eq(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
-        let (Val::Neu(th, ts, tl), Val::Neu(_, ss, sl)) =
-            (self.s.bank.decode(t), self.s.bank.decode(s))
+        let (ValView::Neu(th, ts, tl), ValView::Neu(_, ss, sl)) = (self.decode(t), self.decode(s))
         else {
             return Ok(false);
         };
@@ -3484,8 +3500,8 @@ impl<'env> TypeChecker<'env> {
         for i in 0..n {
             if i >= 64 || ((rel >> i) & 1) != 0 {
                 let (ai, bi) = (
-                    self.s.bank.spine_at(ts as usize + i),
-                    self.s.bank.spine_at(ss as usize + i),
+                    self.spine_at(ts as usize + i),
+                    self.spine_at(ss as usize + i),
                 );
                 if ai != bi && !self.def_eq_val(ai, bi, typed)? {
                     return Ok(false);
@@ -3499,35 +3515,31 @@ impl<'env> TypeChecker<'env> {
         let is_zero = |tc: &Self, v: ValId| {
             v == NAT0_VAL
                 || (tc.env.nat_verified
-                    && matches!(tc.s.bank.decode(v), Val::Neu(Head::Const(c, EMPTY_LEVELS), _, 0) if c == tc.env.wk.nat_zero))
+                    && matches!(tc.decode(v), ValView::Neu(Head::Const(c, EMPTY_LEVELS), _, 0) if c == tc.env.wk.nat_zero))
         };
         let is_succ = |tc: &Self, v: ValId| {
             tc.env.nat_verified
-                && matches!(tc.s.bank.decode(v), Val::Neu(Head::Const(c, EMPTY_LEVELS), _, 1) if c == tc.env.wk.nat_succ)
+                && matches!(tc.decode(v), ValView::Neu(Head::Const(c, EMPTY_LEVELS), _, 1) if c == tc.env.wk.nat_succ)
         };
         let mut peeled = false;
         loop {
             if t == s || (is_zero(self, t) && is_zero(self, s)) {
                 return Ok(Some(true));
             }
-            if !is_succ(self, t) && !is_succ(self, s) {
-                return Ok(if peeled {
-                    Some(self.def_eq_val(t, s, typed)?)
-                } else {
-                    None
-                });
+            if (is_succ(self, t) || is_succ(self, s))
+                && let (Some(a), Some(b)) = (
+                    self.s.nat_pred_val(self.env, t),
+                    self.s.nat_pred_val(self.env, s),
+                )
+            {
+                (t, s, peeled) = (a, b, true);
+                continue;
             }
-            let (Some(a), Some(b)) = (
-                self.s.nat_pred_val(self.env, t),
-                self.s.nat_pred_val(self.env, s),
-            ) else {
-                return Ok(if peeled {
-                    Some(self.def_eq_val(t, s, typed)?)
-                } else {
-                    None
-                });
+            return if peeled {
+                self.def_eq_val(t, s, typed).map(Some)
+            } else {
+                Ok(None)
             };
-            (t, s, peeled) = (a, b, true);
         }
     }
 
@@ -3552,7 +3564,7 @@ impl<'env> TypeChecker<'env> {
             let (ht, hs) = (self.delta_hint(t), self.delta_hint(s));
             let is_add = |tc: &Self, v: ValId| {
                 tc.env.nat_verified
-                    && matches!(tc.s.bank.decode(v), Val::Neu(Head::Const(c, EMPTY_LEVELS), _, 2) if c == tc.env.wk.nat_add)
+                    && matches!(tc.decode(v), ValView::Neu(Head::Const(c, EMPTY_LEVELS), _, 2) if c == tc.env.wk.nat_add)
             };
             let (ta, sa) = (is_add(self, t), is_add(self, s));
             if ta && sa && self.try_const_congr(t, s, typed, true)? {
@@ -3562,12 +3574,12 @@ impl<'env> TypeChecker<'env> {
                 ta && !sa && hs.is_some() && steps < 16,
                 sa && !ta && ht.is_some() && steps < 16,
             );
-            if (t & OPEN_BIT) == 0
+            if !is_open_id(t)
                 && let Some(tv) = self.reduce_nat_opt(t, !defer_t)?
             {
                 return Ok(Ok(self.def_eq_core(tv, s, typed)?));
             }
-            if (s & OPEN_BIT) == 0
+            if !is_open_id(s)
                 && let Some(sv) = self.reduce_nat_opt(s, !defer_s)?
             {
                 return Ok(Ok(self.def_eq_core(t, sv, typed)?));
@@ -3600,7 +3612,7 @@ impl<'env> TypeChecker<'env> {
                         };
                         if past_len < 4
                             && matches!(h_cur, Reducibility::Regular(_))
-                            && matches!(self.s.bank.decode(cur), Val::Neu(Head::Const(..), _, len) if len > 0)
+                            && matches!(self.decode(cur), ValView::Neu(Head::Const(..), _, len) if len > 0)
                         {
                             past[past_len] = (right, cur);
                             past_len += 1;
@@ -3632,8 +3644,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn def_eq_app(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
-        let (Val::Neu(th, _, tl), Val::Neu(sh, _, sl)) =
-            (self.s.bank.decode(t), self.s.bank.decode(s))
+        let (ValView::Neu(th, _, tl), ValView::Neu(sh, _, sl)) = (self.decode(t), self.decode(s))
         else {
             return Ok(false);
         };
@@ -3656,18 +3667,18 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn eta_fun(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
-        let Val::Lam(tl, tc_clo) = self.s.bank.decode(t) else {
+        let ValView::Lam(tl, tc_clo) = self.decode(t) else {
             return Ok(false);
         };
-        if (self.s.bank.raw(s).0[0] & 7) == VT_LAM || self.deriving {
+        if (self.raw(s).0[0] & 7) == VT_LAM || self.deriving {
             return Ok(false);
         }
         let st = self.type_of_val(s)?;
         let st_w = self.whnf_val(st)?;
-        let Val::Pi(d, _) = self.s.bank.decode(st_w) else {
+        let ValView::Pi(d, _) = self.decode(st_w) else {
             return Ok(false);
         };
-        let td = self.eval(tc_clo.env, tc_clo.sub, tl)?;
+        let td = self.eval(tc_clo.frame, tc_clo.sub, tl)?;
         if td != d && !self.def_eq_val(td, d, typed)? {
             return Ok(false);
         }
@@ -3682,7 +3693,7 @@ impl<'env> TypeChecker<'env> {
         if self.deriving {
             return Ok(false);
         }
-        let Val::Neu(Head::Const(ctor_name, cls), st, len) = self.s.bank.decode(s) else {
+        let ValView::Neu(Head::Const(ctor_name, cls), st, len) = self.decode(s) else {
             return Ok(false);
         };
         let Some(DeclKind::Constructor {
@@ -3708,14 +3719,7 @@ impl<'env> TypeChecker<'env> {
         if !self.def_eq_val(ttw, st_ty, typed)? {
             return Ok(false);
         }
-        for (i, fv) in self
-            .s
-            .bank
-            .spine(st + np, nf)
-            .to_vec()
-            .into_iter()
-            .enumerate()
-        {
+        for (i, fv) in self.spine(st + np, nf).to_vec().into_iter().enumerate() {
             let p = self.mk_proj(induct, i as u32, t);
             if !self.def_eq_val(p, fv, typed)? {
                 return Ok(false);
@@ -3725,23 +3729,14 @@ impl<'env> TypeChecker<'env> {
     }
 
     fn string_expand_eq(&mut self, t: ValId, s: ValId, typed: bool) -> R<Option<bool>> {
-        let wk = &self.env.wk;
+        let (wk, lc, ceil) = (&self.env.wk, self.local_consts, self.order_ceiling);
         for (a, b, flip) in [(t, s, false), (s, t, true)] {
-            if let Val::Str(sid) = self.s.bank.decode(a)
-                && matches!(self.s.bank.decode(b), Val::Neu(Head::Const(n, _), _, _) if n == wk.string_of_list || n == wk.string_mk)
-                && let Some(exp) = self.s.str_to_ctor(
-                    self.env,
-                    self.local_consts,
-                    self.order_ceiling,
-                    &self.exprs,
-                    sid,
-                )
+            if let ValView::Str(sid) = self.decode(a)
+                && matches!(self.decode(b), ValView::Neu(Head::Const(n, _), _, _) if n == wk.string_of_list || n == wk.string_mk)
+                && let Some(exp) = self.s.str_to_ctor(self.env, lc, ceil, &self.exprs, sid)
             {
-                return Ok(Some(if flip {
-                    self.def_eq_core(b, exp, typed)?
-                } else {
-                    self.def_eq_core(exp, b, typed)?
-                }));
+                let (x, y) = if flip { (b, exp) } else { (exp, b) };
+                return self.def_eq_core(x, y, typed).map(Some);
             }
         }
         Ok(None)
@@ -3749,7 +3744,7 @@ impl<'env> TypeChecker<'env> {
 
     fn eta_partial(&mut self, t: ValId, s: ValId, typed: bool) -> R<bool> {
         let cand = |tc: &Self, v: ValId| {
-            matches!(tc.s.bank.decode(v), Val::Neu(Head::Const(c, _), _, l)
+            matches!(tc.decode(v), ValView::Neu(Head::Const(c, _), _, l)
                 if tc.env.is_partial_eta_cand(tc.local_consts, tc.order_ceiling, c, l))
         };
         if self.deriving || (!cand(self, t) && !cand(self, s)) {
@@ -3757,8 +3752,7 @@ impl<'env> TypeChecker<'env> {
         }
         let (tt, st) = (self.type_of_val(t)?, self.type_of_val(s)?);
         let (ttw, stw) = (self.whnf_val(tt)?, self.whnf_val(st)?);
-        let (Val::Pi(d, _), Val::Pi(e, _)) = (self.s.bank.decode(ttw), self.s.bank.decode(stw))
-        else {
+        let (ValView::Pi(d, _), ValView::Pi(e, _)) = (self.decode(ttw), self.decode(stw)) else {
             return Ok(false);
         };
         if d != e && !self.def_eq_val(d, e, typed)? {
@@ -3774,13 +3768,13 @@ impl<'env> TypeChecker<'env> {
     fn unit_valued(&mut self, v: ValId, typed: bool) -> R<bool> {
         let ty = self.type_of_val(v)?;
         let tyw = self.whnf_val(ty)?;
-        match self.s.bank.decode(tyw) {
-            Val::Pi(d, _) if typed => self.with_depth(|tc| {
+        match self.decode(tyw) {
+            ValView::Pi(d, _) if typed => self.with_depth(|tc| {
                 let x = tc.binder_local(d);
                 let b = tc.apply(v, &[x])?;
                 tc.unit_valued(b, typed)
             }),
-            Val::Neu(Head::Const(ind_name, _), _, _) => {
+            ValView::Neu(Head::Const(ind_name, _), _, _) => {
                 let Some((_, _, nf, _, _)) = self.struct_eta_check(ind_name, v, None, typed)?
                 else {
                     return Ok(false);
@@ -3803,12 +3797,12 @@ impl<'env> TypeChecker<'env> {
 
     fn eval_and_quote(&mut self, e: ExprId, core_only: bool) -> Result<ExprId, KernelError> {
         let r = (|| {
-            let v = self.eval(EMPTY_VENV, ID_LEVEL_SUB, e)?;
+            let v = self.eval(EMPTY_FRAME, ID_LEVEL_SUB, e)?;
             let w = if core_only {
-                self.whnf_core_val(v)?
+                self.whnf_core_val(v)
             } else {
-                self.whnf_val(v)?
-            };
+                self.whnf_val(v)
+            }?;
             self.quote_val(w, 0, &mut Vec::new())
         })();
         self.export(r)
@@ -3829,7 +3823,7 @@ impl<'env> TypeChecker<'env> {
                 self.exprs.loose_bvar_range(root) == 0,
                 "loose bvar in infer_type",
             )?;
-            let ty = self.infer(EMPTY_VENV, ID_LEVEL_SUB, root, Mode::Check)?;
+            let ty = self.infer(EMPTY_FRAME, ID_LEVEL_SUB, root, Mode::Check)?;
             self.quote_val(ty, 0, &mut Vec::new())
         })();
         self.export(r)
@@ -3847,8 +3841,8 @@ impl<'env> TypeChecker<'env> {
         b: ExprId,
     ) -> Result<bool, KernelError> {
         let r = (|| {
-            let ta = self.infer(EMPTY_VENV, ID_LEVEL_SUB, a, Mode::Check)?;
-            let tb = self.infer(EMPTY_VENV, ID_LEVEL_SUB, b, Mode::Check)?;
+            let ta = self.infer(EMPTY_FRAME, ID_LEVEL_SUB, a, Mode::Check)?;
+            let tb = self.infer(EMPTY_FRAME, ID_LEVEL_SUB, b, Mode::Check)?;
             Ok(self.def_eq_val(ta, tb, true)? && self.def_eq_roots(a, b, true)?)
         })();
         self.export(r)
@@ -3860,8 +3854,8 @@ impl<'env> TypeChecker<'env> {
             return Ok(true);
         }
         let (vt, vs) = (
-            self.eval(EMPTY_VENV, ID_LEVEL_SUB, a)?,
-            self.eval(EMPTY_VENV, ID_LEVEL_SUB, b)?,
+            self.eval(EMPTY_FRAME, ID_LEVEL_SUB, a)?,
+            self.eval(EMPTY_FRAME, ID_LEVEL_SUB, b)?,
         );
         self.def_eq_val(vt, vs, typed)
     }
@@ -3870,15 +3864,16 @@ impl<'env> TypeChecker<'env> {
     fn quote_val(&mut self, v: ValId, depth: u32, binds: &mut Vec<(u32, u32)>) -> R<ExprId> {
         guard_stack!(self, |tc| tc.quote_val(v, depth, binds));
         self.tick()?;
-        if let Some(atom) = self
-            .s
-            .quote_atom(&mut self.exprs, &self.env.levels, v, depth, binds)
-        {
-            return Ok(atom);
-        }
-        match self.s.bank.decode(v) {
-            Val::Pi(dom, clo) => {
-                let c_cod = self.s.bank.memo(v).whnf_core;
+        match self.decode(v) {
+            ValView::Sort(l) => Ok(self.mk_sort(l)),
+            ValView::NatSmall(n) => Ok(self.exprs.intern_nat(NatLit::from_u64(n))),
+            ValView::NatBig(ni) => Ok(self.exprs.intern_nat(self.s.bank.nats[ni as usize].clone())),
+            ValView::Str(sid) => {
+                let s = self.exprs.string(sid).to_owned();
+                Ok(self.exprs.intern_str(&s))
+            }
+            ValView::Pi(dom, clo) => {
+                let c_cod = self.memo(v).whnf_core;
                 if c_cod != NONE {
                     let dom_e = self.quote_val(dom, depth, binds)?;
                     let body_e = self.quote_val(c_cod, depth + 1, binds)?;
@@ -3887,17 +3882,16 @@ impl<'env> TypeChecker<'env> {
                     self.quote_binder(dom, clo, true, depth, binds)
                 }
             }
-            Val::Lam(de, clo) => {
-                let dom = self.eval(clo.env, clo.sub, de)?;
+            ValView::Lam(de, clo) => {
+                let dom = self.eval(clo.frame, clo.sub, de)?;
                 self.quote_binder(dom, clo, false, depth, binds)
             }
-            Val::Neu(head, st, len) => {
+            ValView::Neu(head, st, len) => {
                 let mut acc = match head {
-                    Head::Const(cname, ls) => self.exprs.mk_const(
-                        &(&self.env.levels, &self.s.level_scratch),
-                        cname,
-                        level_slice(&self.s.subs, ls),
-                    ),
+                    Head::Const(c, ls) => {
+                        let lv = (&self.env.levels, &self.s.level_scratch);
+                        self.exprs.mk_const(&lv, c, level_slice(&self.s.subs, ls))
+                    }
                     Head::Proj(sname, idx, sv) => {
                         let se = self.quote_val(sv, depth, binds)?;
                         self.exprs.mk_proj(sname, idx, se)
@@ -3915,26 +3909,25 @@ impl<'env> TypeChecker<'env> {
                         }
                     }
                 };
-                for a in self.s.bank.spine(st, len).to_vec() {
+                for a in self.spine(st, len).to_vec() {
                     let ae = self.quote_val(a, depth, binds)?;
                     acc = self.exprs.mk_app(acc, ae);
                 }
                 Ok(acc)
             }
-            _ => unreachable!(),
         }
     }
 
     fn quote_binder(
         &mut self,
         dom: ValId,
-        clo: Clo,
+        clo: Clos,
         is_pi: bool,
         depth: u32,
         binds: &mut Vec<(u32, u32)>,
     ) -> R<ExprId> {
         let dom_e = self.quote_val(dom, depth, binds)?;
-        let body_e = if !clo.typed && clo.env == EMPTY_VENV && clo.sub == ID_LEVEL_SUB {
+        let body_e = if !clo.typed && clo.frame == EMPTY_FRAME && clo.sub == ID_LEVEL_SUB {
             clo.body
         } else {
             let uid = self.s.next_local_uid;

@@ -3,11 +3,14 @@
 //! `DeclSigMeta`-guided polymorphic call unification and 1-step deterministic
 //! typeclass dictionary projection (`with lk.using(...)` + local/global instances).
 
+use crate::env::OpenExprView;
 use crate::env::{DeclKind, ParamMeta};
-use crate::expr::{BinderInfo, ExprId, ExprKind};
-use crate::lang::lower::{LowerCtx, UsingDict};
+use crate::lang::lower::{BinderFrame, LowerCtx, UsingDict, span_err};
 use crate::lang::parser::{BinOp, CallArg, Expr, UnaryOp};
 use crate::lang::{CompileError, Span};
+use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_has_level_param, expr_view, loose_bvar_range, mk_const,
+};
 use crate::syntax::{
     LEVEL_ZERO, LevelBank, LevelId, LevelRead, LevelView, NameId, format_name, level_view,
     lookup_dotted_name,
@@ -15,6 +18,88 @@ use crate::syntax::{
 use crate::tc::ScopedTcSession;
 
 impl<'a> LowerCtx<'a> {
+    fn enter_open_frames(sess: &mut ScopedTcSession<'_>, frames: &[BinderFrame]) {
+        for frame in frames {
+            let dom_open = sess.open_bvars(frame.ty);
+            let val_open = frame.let_val.map(|v| sess.open_bvars(v));
+            let _ = sess.push_binder_open(dom_open, val_open);
+        }
+    }
+
+    pub(super) fn run_in_open_tc<R>(
+        &mut self,
+        f: impl FnOnce(&mut ScopedTcSession<'_>, &[UsingDict], u32) -> R,
+    ) -> R {
+        let (frames, using, cur_depth) = (
+            self.binder_frames.clone(),
+            self.using_dicts.clone(),
+            self.depth,
+        );
+        self.env.with_scoped_tc(|sess| {
+            Self::enter_open_frames(sess, &frames);
+            f(sess, &using, cur_depth)
+        })
+    }
+
+    pub(super) fn run_in_open_tc_expr(
+        &mut self,
+        f: impl FnOnce(&mut ScopedTcSession<'_>, &[UsingDict], u32) -> Result<ExprId, CompileError>,
+    ) -> Result<ExprId, CompileError> {
+        let (frames, using, cur_depth) = (
+            self.binder_frames.clone(),
+            self.using_dicts.clone(),
+            self.depth,
+        );
+        self.env.with_scoped_expr(|sess| {
+            Self::enter_open_frames(sess, &frames);
+            f(sess, &using, cur_depth)
+        })
+    }
+
+    pub(super) fn run_in_open_tc_opt_pair(
+        &mut self,
+        f: impl FnOnce(&mut ScopedTcSession<'_>, &[UsingDict], u32) -> Option<(ExprId, ExprId)>,
+    ) -> Option<(ExprId, ExprId)> {
+        let (frames, using, cur_depth) = (
+            self.binder_frames.clone(),
+            self.using_dicts.clone(),
+            self.depth,
+        );
+        self.env.with_scoped_expr_opt_pair(|sess| {
+            Self::enter_open_frames(sess, &frames);
+            f(sess, &using, cur_depth)
+        })
+    }
+
+    pub(super) fn infer_sort_bvar(
+        &mut self,
+        ty_bvar: ExprId,
+        sp: Span,
+    ) -> Result<LevelId, CompileError> {
+        self.run_in_open_tc(|sess, _, _| {
+            let ty_open = sess.open_bvars(ty_bvar);
+            sess.ensure_sort_open(ty_open)
+                .map_err(|ke| span_err(sp, format!("expected Sort/Type: {ke}")))
+        })
+    }
+
+    pub(super) fn extract_pi_domain_bvar(
+        &mut self,
+        ty_bvar: ExprId,
+        sp: Span,
+    ) -> Result<ExprId, CompileError> {
+        self.run_in_open_tc_expr(|sess, _, _| {
+            let open = sess.open_bvars(ty_bvar);
+            let w = sess
+                .whnf_open(open)
+                .map_err(|ke| span_err(sp, format!("WHNF failed: {ke}")))?;
+            let OpenExprView::Pi(_, _, dom, _) = sess.tc.exprs.view(w) else {
+                return Err(span_err(sp, "expected function Pi type"));
+            };
+            Ok(sess.close_to_bvars(dom))
+        })
+    }
+
     pub(super) fn apply_const_callable(
         &mut self,
         cid: NameId,
@@ -38,7 +123,7 @@ impl<'a> LowerCtx<'a> {
         let total_pos = pre_args_bvar.len() + raw_asts.len();
         if total_pos == 0 {
             return Ok(match explicit_lvls {
-                Some(ls) => self.env.exprs.mk_const(&self.env.levels, cid, &ls),
+                Some(ls) => mk_const(&mut self.env.exprs, &self.env.levels, cid, &ls),
                 None => self.const_default_levels(cid),
             });
         }
@@ -61,7 +146,7 @@ impl<'a> LowerCtx<'a> {
             .filter(|m| !m.params.is_empty())
             .map(|m| m.params.clone())
             .or_else(|| {
-                if let ExprKind::Const(pid, _) = self.env.exprs.kind(info.ty) {
+                if let ExprView::Const(pid, _) = expr_view(&self.env.exprs, info.ty) {
                     self.env
                         .get_sig_meta(pid)
                         .filter(|m| !m.val_binders.is_empty())
@@ -74,8 +159,10 @@ impl<'a> LowerCtx<'a> {
 
         // Extract raw `Pi` domains for 1-step implicit & universe parameter unification.
         let mut raw_ty_root = info.ty;
-        if !matches!(self.env.exprs.kind(raw_ty_root), ExprKind::Pi(_, _, _, _))
-            && let ExprKind::Const(pid, _) = self.env.exprs.kind(raw_ty_root)
+        if !matches!(
+            expr_view(&self.env.exprs, raw_ty_root),
+            ExprView::Pi(_, _, _, _)
+        ) && let ExprView::Const(pid, _) = expr_view(&self.env.exprs, raw_ty_root)
             && let Some(pinfo) = self.env.get(pid)
             && let DeclKind::Def {
                 value: Some(pval), ..
@@ -85,7 +172,7 @@ impl<'a> LowerCtx<'a> {
         }
         let mut slot_doms_raw = Vec::new();
         let mut walk_ty = raw_ty_root;
-        while let ExprKind::Pi(_, _, dom, body) = self.env.exprs.kind(walk_ty) {
+        while let ExprView::Pi(_, _, dom, body) = expr_view(&self.env.exprs, walk_ty) {
             slot_doms_raw.push(dom);
             walk_ty = body;
         }
@@ -120,14 +207,14 @@ impl<'a> LowerCtx<'a> {
         for (m, &slot_k) in pos_to_slot.iter().enumerate() {
             if let Some(num_ast) = pos_bvars[m].1
                 && slot_k < slot_doms_raw.len()
-                && self.env.exprs.loose_bvar_range(slot_doms_raw[slot_k]) == 0
-                && !self.env.exprs.has_level_param(slot_doms_raw[slot_k])
+                && loose_bvar_range(&self.env.exprs, slot_doms_raw[slot_k]) == 0
+                && !expr_has_level_param(&self.env.exprs, slot_doms_raw[slot_k])
             {
                 pos_bvars[m].0 = self.lower_expr_expected(num_ast, Some(slot_doms_raw[slot_k]))?;
             }
         }
 
-        self.run_in_open_tc(|sess, using_dicts, cur_depth| {
+        self.run_in_open_tc_expr(|sess, using_dicts, cur_depth| {
             let mut pos_open = Vec::with_capacity(total_pos);
             let mut pos_ty_open = Vec::with_capacity(total_pos);
             for &(eb, _) in &pos_bvars {
@@ -143,7 +230,7 @@ impl<'a> LowerCtx<'a> {
                 solved_slots[slot_k] = Some(pos_open[m]);
                 if slot_k < slot_doms_raw.len() {
                     let dom_pat = slot_doms_raw[slot_k];
-                    if let ExprKind::Sort(u_pat) = sess.tc.exprs.kind(dom_pat) {
+                    if let OpenExprView::Sort(u_pat) = sess.tc.exprs.view(dom_pat) {
                         if let Ok(act_u) = sess.ensure_sort_open(pos_open[m]) {
                             unify_level_pat(
                                 &sess.tc.levels(),
@@ -180,7 +267,8 @@ impl<'a> LowerCtx<'a> {
                 cur_ty = sess.whnf_open(cur_ty).map_err(|ke| {
                     CompileError::new(Some(sp), format!("callable WHNF error: {ke}"))
                 })?;
-                let ExprKind::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.kind(cur_ty) else {
+                let OpenExprView::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.view(cur_ty)
+                else {
                     return Err(CompileError::new(
                         Some(sp),
                         format!(
@@ -216,7 +304,8 @@ impl<'a> LowerCtx<'a> {
                     break;
                 };
                 cur_ty = wty;
-                let ExprKind::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.kind(cur_ty) else {
+                let OpenExprView::Pi(_, _, dom_open, body_bvar1) = sess.tc.exprs.view(cur_ty)
+                else {
                     break;
                 };
                 let Ok(inst_open) =
@@ -271,15 +360,16 @@ fn unify_bvar_pat(
     actual_open: ExprId,
     uctx: &mut UnifyCtx<'_>,
 ) {
-    match sess.tc.exprs.kind(pat_bvar) {
-        ExprKind::BVar(rel) => {
+    match sess.tc.exprs.view(pat_bvar) {
+        OpenExprView::BVar(rel) => {
             let r = rel as usize;
             if r < slot_idx {
                 let target = slot_idx - 1 - r;
                 if uctx.solved_slots[target].is_none() {
                     uctx.solved_slots[target] = Some(actual_open);
                     if target < uctx.slot_doms.len()
-                        && let ExprKind::Sort(u_pat) = sess.tc.exprs.kind(uctx.slot_doms[target])
+                        && let OpenExprView::Sort(u_pat) =
+                            sess.tc.exprs.view(uctx.slot_doms[target])
                         && let Ok(act_u) = sess.ensure_sort_open(actual_open)
                     {
                         unify_level_pat(
@@ -293,22 +383,22 @@ fn unify_bvar_pat(
                 }
             }
         }
-        ExprKind::App(_, _) => {
+        OpenExprView::App(_, _) => {
             let mut p_args = Vec::new();
             let p_head = sess.tc.exprs.unfold_apps(pat_bvar, &mut p_args);
-            let ExprKind::Const(pc, p_sl) = sess.tc.exprs.kind(p_head) else {
+            let OpenExprView::Const(pc, p_sl) = sess.tc.exprs.view(p_head) else {
                 return;
             };
             let p_lvls: Vec<LevelId> = sess.tc.exprs.level_slice(p_sl).to_vec();
             let mut a_args = Vec::new();
             let mut a_head = sess.tc.exprs.unfold_apps(actual_open, &mut a_args);
-            if !matches!(sess.tc.exprs.kind(a_head), ExprKind::Const(ac, _) if ac == pc)
+            if !matches!(sess.tc.exprs.view(a_head), OpenExprView::Const(ac, _) if ac == pc)
                 && let Ok(w) = sess.whnf_open(actual_open)
             {
                 a_args.clear();
                 a_head = sess.tc.exprs.unfold_apps(w, &mut a_args);
             }
-            if let ExprKind::Const(ac, a_sl) = sess.tc.exprs.kind(a_head)
+            if let OpenExprView::Const(ac, a_sl) = sess.tc.exprs.view(a_head)
                 && ac == pc
                 && p_args.len() == a_args.len()
             {
@@ -369,19 +459,19 @@ pub(super) fn resolve_instance_open(
     // Concrete global carrier lookup (1-step deterministic table).
     let mut targs = Vec::new();
     let thead = sess.tc.exprs.unfold_apps(target_open, &mut targs);
-    if let ExprKind::Const(cls_id, _) = sess.tc.exprs.kind(thead)
+    if let OpenExprView::Const(cls_id, _) = sess.tc.exprs.view(thead)
         && let Some(&carrier_open) = targs.first()
     {
         let cls_nm = format_name(&sess.tc.env.names, cls_id);
         let mut cargs = Vec::new();
         let mut chead = sess.tc.exprs.unfold_apps(carrier_open, &mut cargs);
-        if !matches!(sess.tc.exprs.kind(chead), ExprKind::Const(_, _))
+        if !matches!(sess.tc.exprs.view(chead), OpenExprView::Const(_, _))
             && let Ok(cw) = sess.whnf_open(carrier_open)
         {
             cargs.clear();
             chead = sess.tc.exprs.unfold_apps(cw, &mut cargs);
         }
-        if let ExprKind::Const(ccid, _) = sess.tc.exprs.kind(chead) {
+        if let OpenExprView::Const(ccid, _) = sess.tc.exprs.view(chead) {
             let cnm = format_name(&sess.tc.env.names, ccid);
             for direct in [format!("{cnm}.inst{cls_nm}"), format!("inst{cls_nm}{cnm}")] {
                 if let Some(id) = lookup_dotted_name(&sess.tc.env.names, &direct)
@@ -440,8 +530,8 @@ fn project_superclass_open(
     let s_head = sess.tc.exprs.unfold_apps(inst_ty_open, &mut s_args);
     let mut d_args = Vec::new();
     let d_head = sess.tc.exprs.unfold_apps(target_open, &mut d_args);
-    let (ExprKind::Const(sid, s_sl), ExprKind::Const(did, _)) =
-        (sess.tc.exprs.kind(s_head), sess.tc.exprs.kind(d_head))
+    let (OpenExprView::Const(sid, s_sl), OpenExprView::Const(did, _)) =
+        (sess.tc.exprs.view(s_head), sess.tc.exprs.view(d_head))
     else {
         return None;
     };

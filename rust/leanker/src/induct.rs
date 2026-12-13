@@ -8,7 +8,11 @@ use stria::{FlatMap, FlatSet};
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, QuotKind, RecRule, Safety, WfCache,
 };
-use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
+use crate::env::{FVarId, OpenExprView, TcExprs};
+use crate::syntax::{
+    BinderInfo, ExprBank, ExprId, expr_struct_eq, mk_app, mk_app_many, mk_bvar, mk_const, mk_pi,
+    mk_sort,
+};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_level_param,
     intern_name_str, level_eq, level_is_always_nonzero, level_is_zero, level_leq,
@@ -129,17 +133,13 @@ pub fn check_and_add_quot(
     }
 
     let u = intern_level_param(&mut env.levels, lparams[0]);
-    let sort_u = env.exprs.mk_sort(&env.levels, u);
-    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let b2 = env.exprs.mk_bvar(2);
-    let b3 = env.exprs.mk_bvar(3);
-    let b4 = env.exprs.mk_bvar(4);
+    let sort_u = mk_sort(&mut env.exprs, &env.levels, u);
+    let prop = mk_sort(&mut env.exprs, &env.levels, LEVEL_ZERO);
+    let [b0, b1, b2, b3, b4] = [0, 1, 2, 3, 4].map(|i| mk_bvar(&mut env.exprs, i));
 
     use BinderInfo::{Default as D, Implicit as I};
     let relation = mk_pis(&mut env.exprs, &[(D, b0), (D, b1)], prop);
-    let quot = env.exprs.mk_const(&env.levels, env.wk.quot, &[u]);
+    let quot = mk_const(&mut env.exprs, &env.levels, env.wk.quot, &[u]);
     let mut binders = vec![(I, sort_u), (I, relation)];
     let ret = match qkind {
         QuotKind::Type => {
@@ -149,7 +149,7 @@ pub fn check_and_add_quot(
         QuotKind::Mk => {
             binders[1].0 = D;
             binders.push((D, b1));
-            env.exprs.mk_app_many(quot, &[b2, b1])
+            mk_app_many(&mut env.exprs, quot, &[b2, b1])
         }
         QuotKind::Lift => {
             let eq_name = intern_dotted_name(&mut env.names, "Eq");
@@ -160,15 +160,15 @@ pub fn check_and_add_quot(
                 return Err(derr(&dname, "invalid Eq for Quot.lift"));
             }
             let v = intern_level_param(&mut env.levels, lparams[1]);
-            let sort_v = env.exprs.mk_sort(&env.levels, v);
+            let sort_v = mk_sort(&mut env.exprs, &env.levels, v);
             let f_ty = mk_pis(&mut env.exprs, &[(D, b2)], b1);
-            let rab = env.exprs.mk_app_many(b4, &[b1, b0]);
-            let eq = env.exprs.mk_const(&env.levels, eq_name, &[v]);
-            let fa = env.exprs.mk_app(b3, b2);
-            let fb = env.exprs.mk_app(b3, b1);
-            let eq = env.exprs.mk_app_many(eq, &[b4, fa, fb]);
+            let rab = mk_app_many(&mut env.exprs, b4, &[b1, b0]);
+            let eq = mk_const(&mut env.exprs, &env.levels, eq_name, &[v]);
+            let fa = mk_app(&mut env.exprs, b3, b2);
+            let fb = mk_app(&mut env.exprs, b3, b1);
+            let eq = mk_app_many(&mut env.exprs, eq, &[b4, fa, fb]);
             let respects = mk_pis(&mut env.exprs, &[(D, b3), (D, b4), (D, rab)], eq);
-            let domain = env.exprs.mk_app_many(quot, &[b4, b3]);
+            let domain = mk_app_many(&mut env.exprs, quot, &[b4, b3]);
             binders.extend([(I, sort_v), (D, f_ty), (D, respects), (D, domain)]);
             b3
         }
@@ -176,20 +176,20 @@ pub fn check_and_add_quot(
             if !env.contains(env.wk.quot_mk) {
                 return Err(derr(&dname, "Quot.ind requires Quot.mk"));
             }
-            let domain = env.exprs.mk_app_many(quot, &[b1, b0]);
+            let domain = mk_app_many(&mut env.exprs, quot, &[b1, b0]);
             let motive = mk_pis(&mut env.exprs, &[(D, domain)], prop);
-            let mk = env.exprs.mk_const(&env.levels, env.wk.quot_mk, &[u]);
-            let mk = env.exprs.mk_app_many(mk, &[b3, b2, b0]);
-            let step = env.exprs.mk_app(b1, mk);
+            let mk = mk_const(&mut env.exprs, &env.levels, env.wk.quot_mk, &[u]);
+            let mk = mk_app_many(&mut env.exprs, mk, &[b3, b2, b0]);
+            let step = mk_app(&mut env.exprs, b1, mk);
             let step = mk_pis(&mut env.exprs, &[(D, b2)], step);
-            let domain = env.exprs.mk_app_many(quot, &[b3, b2]);
+            let domain = mk_app_many(&mut env.exprs, quot, &[b3, b2]);
             binders.extend([(I, motive), (D, step), (D, domain)]);
-            env.exprs.mk_app(b2, b0)
+            mk_app(&mut env.exprs, b2, b0)
         }
     };
     let expected_ty = mk_pis(&mut env.exprs, &binders, ret);
 
-    if !env.exprs.struct_eq(ty, expected_ty) {
+    if !expr_struct_eq(&env.exprs, ty, expected_ty) {
         return Err(derr(&dname, "quotient primitive type mismatch"));
     }
     env.insert(ConstantInfo {
@@ -207,11 +207,11 @@ pub fn check_and_add_quot(
 }
 
 // Domains are already expressed under all preceding binders.
-fn mk_pis(exprs: &mut ExprArena, binders: &[(BinderInfo, ExprId)], ret: ExprId) -> ExprId {
+fn mk_pis(exprs: &mut ExprBank, binders: &[(BinderInfo, ExprId)], ret: ExprId) -> ExprId {
     binders
         .iter()
         .rev()
-        .fold(ret, |body, &(bi, dom)| exprs.mk_pi(0, bi, dom, body))
+        .fold(ret, |body, &(bi, dom)| mk_pi(exprs, 0, bi, dom, body))
 }
 
 #[derive(Clone, Copy)]
@@ -280,75 +280,83 @@ fn require(ok: bool, message: &str) -> Check {
 }
 
 fn constant(
-    name: NameId,
-    level_params: &[NameId],
-    ty: ExprId,
-    unsafe_decl: bool,
+    (name, ty, unsafe_decl): (NameId, ExprId, bool),
+    lp: &[NameId],
     kind: DeclKind,
 ) -> ConstantInfo {
+    let safety = if unsafe_decl {
+        Safety::Unsafe
+    } else {
+        Safety::Safe
+    };
     ConstantInfo {
         name,
-        level_params: level_params.to_vec(),
+        level_params: lp.to_vec(),
         ty,
-        safety: if unsafe_decl {
-            Safety::Unsafe
-        } else {
-            Safety::Safe
-        },
+        safety,
         order_id: 0,
         kind,
     }
 }
 impl RawIndType {
     fn info(&self) -> ConstantInfo {
+        let (num_params, num_indices, is_rec, is_reflexive) = (
+            self.num_params,
+            self.num_indices,
+            self.is_rec,
+            self.is_reflexive,
+        );
+        let kind = DeclKind::Inductive {
+            num_params,
+            num_indices,
+            ctors: self.ctors.clone(),
+            all: self.all.clone(),
+            is_rec,
+            is_reflexive,
+        };
         constant(
-            self.name,
+            (self.name, self.ty, self.unsafe_decl),
             &self.level_params,
-            self.ty,
-            self.unsafe_decl,
-            DeclKind::Inductive {
-                num_params: self.num_params,
-                num_indices: self.num_indices,
-                ctors: self.ctors.clone(),
-                all: self.all.clone(),
-                is_rec: self.is_rec,
-                is_reflexive: self.is_reflexive,
-            },
+            kind,
         )
     }
 }
 impl RawCtor {
     fn info(&self) -> ConstantInfo {
+        let kind = DeclKind::Constructor {
+            induct: self.induct,
+            cidx: self.cidx,
+            num_params: self.num_params,
+            num_fields: self.num_fields,
+        };
         constant(
-            self.name,
+            (self.name, self.ty, self.unsafe_decl),
             &self.level_params,
-            self.ty,
-            self.unsafe_decl,
-            DeclKind::Constructor {
-                induct: self.induct,
-                cidx: self.cidx,
-                num_params: self.num_params,
-                num_fields: self.num_fields,
-            },
+            kind,
         )
     }
 }
 impl RawRec {
     fn info(&self) -> ConstantInfo {
+        let (num_params, num_indices, num_motives, num_minors) = (
+            self.num_params,
+            self.num_indices,
+            self.num_motives,
+            self.num_minors,
+        );
+        let kind = DeclKind::Recursor {
+            all: self.all.clone(),
+            num_params,
+            num_indices,
+            num_motives,
+            num_minors,
+            rules: self.rules.clone(),
+            k: self.k,
+        };
         constant(
-            self.name,
+            (self.name, self.ty, self.unsafe_decl),
             &self.level_params,
-            self.ty,
-            self.unsafe_decl,
-            DeclKind::Recursor {
-                all: self.all.clone(),
-                num_params: self.num_params,
-                num_indices: self.num_indices,
-                num_motives: self.num_motives,
-                num_minors: self.num_minors,
-                rules: self.rules.clone(),
-                k: self.k,
-            },
+            kind,
         )
     }
 }
@@ -360,8 +368,7 @@ fn prepare_block(
     recs: Vec<RawRec>,
 ) -> Check<DeferredInductive> {
     require(!types.is_empty(), "empty inductive declaration")?;
-    let lparams = types[0].level_params.clone();
-    let unsafe_decl = types[0].unsafe_decl;
+    let (lparams, unsafe_decl) = (types[0].level_params.clone(), types[0].unsafe_decl);
     let safety = if unsafe_decl {
         Safety::Unsafe
     } else {
@@ -399,17 +406,14 @@ fn prepare_block(
             !has_dup_names(&t.ctors),
             "duplicate constructor in type.ctors",
         )?;
-        // Order constructors strictly according to `types[i].ctors`
         for (idx, &name) in t.ctors.iter().enumerate() {
             let c = ctors
                 .iter()
                 .find(|c| c.name == name)
-                .ok_or_else(|| err("missing declared constructor"))?;
+                .ok_or_else(|| err("missing constructor"))?;
+            let ok = (c.induct, c.cidx, c.num_params) == (t.name, idx as u32, t.num_params);
             require(
-                c.induct == t.name
-                    && c.cidx == idx as u32
-                    && c.level_params == lparams
-                    && c.num_params == t.num_params,
+                ok && c.level_params == lparams,
                 "constructor metadata mismatch",
             )?;
             ordered_ctors.push(c.clone());
@@ -417,7 +421,7 @@ fn prepare_block(
     }
     require(
         ordered_ctors.len() == ctors.len(),
-        "orphan constructor in inductive block",
+        "orphan constructor in block",
     )?;
     let rec_names_pre = all
         .iter()
@@ -456,44 +460,30 @@ fn stage_block(env: &mut Environment, d: &DeferredInductive, cache: &mut WfCache
         d.ordered_ctors.iter().map(RawCtor::info).collect(),
         d.recs.iter().map(RawRec::info).collect(),
     ] {
-        let ceiling = env.len() as u32;
+        let ceil = env.len() as u32;
         for info in &group {
-            env.check_expr_wf_monotonic(
-                info.ty,
-                &info.level_params,
-                d.safety,
-                ceiling,
-                &[],
-                cache,
-            )?;
+            env.check_expr_wf_monotonic(info.ty, &info.level_params, d.safety, ceil, &[], cache)?;
         }
         for info in group {
             env.insert(info)?;
         }
     }
+    let ceil = env.len() as u32;
     for r in &d.recs {
         for rule in &r.rules {
-            env.check_expr_wf_monotonic(
-                rule.rhs,
-                &r.level_params,
-                d.safety,
-                env.len() as u32,
-                &[],
-                cache,
-            )?;
+            env.check_expr_wf_monotonic(rule.rhs, &r.level_params, d.safety, ceil, &[], cache)?;
         }
     }
     Ok(())
 }
 
 fn discard_block(env: &mut Environment, d: &DeferredInductive, flags: (bool, bool)) {
-    for n in d
-        .types
+    let cnames = d
+        .ordered_ctors
         .iter()
-        .map(|t| t.name)
-        .chain(d.ordered_ctors.iter().map(|c| c.name))
-        .chain(d.recs.iter().map(|r| r.name))
-    {
+        .map(|c| c.name)
+        .chain(d.recs.iter().map(|r| r.name));
+    for n in d.types.iter().map(|t| t.name).chain(cnames) {
         env.remove_constant(n);
     }
     (env.nat_verified, env.bool_verified) = flags;
@@ -511,23 +501,12 @@ fn add_inductive_impl(
     let result = (|| {
         stage_block(env, &d, &mut WfCache::new())?;
         let slots = auxiliary_slots(env, &d);
-        let keep_exported_recs = !d.recs.is_empty();
-        let prev_bulk = env.exprs.is_bulk_import();
-        let scope = keep_exported_recs.then(|| env.exprs.begin_transient_scope());
-        let mut worker = Some(WorkerTcSession::new(env));
-        let core_res = verify_inductive_core(env, worker.as_mut().unwrap(), &d, &slots);
-        if let Some(sc) = scope {
-            drop(worker.take());
-            env.exprs.end_transient_scope(sc);
-        }
-        let (recs, detected_rec, detected_refl) = core_res?;
-        if let Some(mut w) = worker {
-            discard_block(env, &d, flags);
-            let mut exprs = w.take_exprs_and_merge_levels(&mut env.levels);
-            exprs.set_bulk_import(prev_bulk);
-            env.exprs = exprs;
-        } else {
-            discard_block(env, &d, flags);
+        let mut worker = WorkerTcSession::new(env);
+        let (mut recs, detected_rec, detected_refl) =
+            verify_inductive_core(env, &mut worker, &d, &slots)?;
+        discard_block(env, &d, flags);
+        if d.recs.is_empty() {
+            worker.commit_recs_and_levels(&mut env.exprs, &mut env.levels, &mut recs);
         }
         for mut t in d.types.clone() {
             t.is_rec = detected_rec;
@@ -634,31 +613,29 @@ pub fn verify_inductive_deferred(
 }
 
 fn auxiliary_slots(env: &mut Environment, d: &DeferredInductive) -> Vec<AuxNameSlot> {
-    let mut reserved: FlatSet<_> = d.rec_names_pre.iter().copied().collect();
-    let mut probe = 0;
+    let (mut reserved, mut probe, t0) = (
+        d.rec_names_pre.iter().copied().collect::<FlatSet<_>>(),
+        0,
+        d.types[0].name,
+    );
     (0..d.types[0].num_nested)
         .map(|i| {
-            let user_rec =
-                intern_name_str(&mut env.names, d.types[0].name, &format!("rec_{}", i + 1));
+            let user_rec = intern_name_str(&mut env.names, t0, &format!("rec_{}", i + 1));
             loop {
                 probe += 1;
-                let aux_ind =
-                    intern_name_str(&mut env.names, d.types[0].name, &format!("_nested_{probe}"));
+                let aux_ind = intern_name_str(&mut env.names, t0, &format!("_nested_{probe}"));
                 let aux_rec = intern_name_str(&mut env.names, aux_ind, "rec");
                 let ctor_names: Vec<_> = (0..32)
                     .map(|j| intern_name_str(&mut env.names, aux_ind, &format!("ctor_{j}")))
                     .collect();
-                let names: Vec<_> = [aux_ind, aux_rec]
+                if [aux_ind, aux_rec]
                     .into_iter()
                     .chain(ctor_names.iter().copied())
-                    .collect();
-                if names
-                    .iter()
-                    .any(|n| env.contains(*n) || reserved.contains(n))
+                    .any(|n| env.contains(n) || reserved.contains(&n))
                 {
                     continue;
                 }
-                for n in names {
+                for &n in [aux_ind, aux_rec].iter().chain(&ctor_names) {
                     reserved.insert(n);
                 }
                 break AuxNameSlot {
@@ -679,12 +656,13 @@ fn verify_inductive_core(
     slots: &[AuxNameSlot],
 ) -> Check<(Vec<RawRec>, bool, bool)> {
     let np = d.types[0].num_params as usize;
+    let (types, ctors, lparams) = (d.types.clone(), d.ordered_ctors.clone(), &d.lparams[..]);
     let mut expansion = Expansion {
-        types: d.types.clone(),
-        ctors: d.ordered_ctors.clone(),
+        types,
+        ctors,
         aux: Vec::new(),
         slots,
-        lparams: &d.lparams,
+        lparams,
         next_slot: 0,
     };
     let (_, result_level) = worker.with_tc(env, d.order_ceiling, None, true, |tc| {
@@ -719,7 +697,7 @@ fn verify_inductive_core(
     for t in &d.types {
         require(
             t.num_nested as usize == expansion.aux.len(),
-            "numNested does not match actual nested inductive expansion count",
+            "numNested count mismatch",
         )?;
     }
     let expanded_all: Vec<_> = expansion.types.iter().map(|t| t.name).collect();
@@ -762,7 +740,7 @@ fn verify_inductive_core(
             require(t.is_rec == detected_rec, "inductive isRec flag mismatch")?;
             require(
                 t.is_reflexive == detected_refl,
-                "inductive isReflexive flag mismatch",
+                "inductive isReflexive mismatch",
             )?;
         }
         for c in &d.ordered_ctors {
@@ -782,7 +760,7 @@ fn verify_inductive_core(
     } else {
         require(
             synth.iter().all(|r| !env.contains(r.name)),
-            "duplicate synthesized recursor name",
+            "duplicate recursor name",
         )?;
         Ok((synth, detected_rec, detected_refl))
     }
@@ -795,30 +773,35 @@ fn compare_recursors(tc: &mut TypeChecker<'_>, d: &DeferredInductive, synth: &[R
             .iter()
             .find(|r| r.name == sr.name)
             .ok_or_else(|| err("missing or misnamed recursor"))?;
+        let hdr = |r: &RawRec| {
+            (
+                r.num_params,
+                r.num_indices,
+                r.num_motives,
+                r.num_minors,
+                r.k,
+                r.rules.len(),
+            )
+        };
         require(
-            er.all == sr.all
-                && er.num_params == sr.num_params
-                && er.num_indices == sr.num_indices
-                && er.num_motives == sr.num_motives
-                && er.num_minors == sr.num_minors
-                && er.k == sr.k
-                && er.rules.len() == sr.rules.len(),
+            er.all == sr.all && hdr(er) == hdr(sr),
             "recursor header metadata mismatch",
         )?;
         require(
             er.level_params.len() == sr.level_params.len(),
-            "recursor universe parameter count mismatch (invalid large elimination)",
+            "recursor level count mismatch",
         )?;
+        let tail_lp = &er.level_params[sr.level_params.len() - d.lparams.len()..];
         require(
-            er.level_params[sr.level_params.len() - d.lparams.len()..] == d.lparams,
-            "recursor trailing universe parameters do not match inductive levelParams",
+            tail_lp == d.lparams,
+            "recursor trailing universe parameters mismatch",
         )?;
         let us = universes(tc, &er.level_params);
         let mut pairs = vec![(er.ty, sr.ty)];
         for (e, s) in er.rules.iter().zip(&sr.rules) {
             require(
-                e.ctor == s.ctor && e.nfields == s.nfields,
-                "recursor rule constructor or nfields mismatch",
+                (e.ctor, e.nfields) == (s.ctor, s.nfields),
+                "recursor rule header mismatch",
             )?;
             pairs.push((e.rhs, s.rhs));
         }
@@ -837,17 +820,17 @@ fn compare_recursors(tc: &mut TypeChecker<'_>, d: &DeferredInductive, synth: &[R
                 tc.mark_tainted();
                 require(
                     tc.check_def_eq_with_types(actual, expected)?,
-                    "recursor does not match canonical synthesized signature or computation rule",
+                    "recursor rule/type mismatch",
                 )?;
             }
         }
     }
     Ok(())
 }
-fn unfold(exprs: &ExprArena, e: ExprId) -> (ExprKind, Vec<ExprId>) {
+fn unfold(exprs: &TcExprs<'_>, e: ExprId) -> (OpenExprView, Vec<ExprId>) {
     let mut args = Vec::new();
     let head = exprs.unfold_apps(e, &mut args);
-    (exprs.kind(head), args)
+    (exprs.view(head), args)
 }
 fn universes(tc: &mut TypeChecker<'_>, names: &[NameId]) -> Vec<LevelId> {
     names
@@ -857,7 +840,7 @@ fn universes(tc: &mut TypeChecker<'_>, names: &[NameId]) -> Vec<LevelId> {
 }
 fn strip_gadget(env: &Environment, tc: &mut TypeChecker<'_>, dom: ExprId) -> Check<ExprId> {
     let (head, args) = unfold(&tc.exprs, dom);
-    let ExprKind::Const(cname, _) = head else {
+    let OpenExprView::Const(cname, _) = head else {
         return Ok(dom);
     };
     let is_gadget = ((cname == env.wk.out_param || cname == env.wk.semi_out_param)
@@ -870,11 +853,7 @@ fn strip_gadget(env: &Environment, tc: &mut TypeChecker<'_>, dom: ExprId) -> Che
 }
 
 fn push_var(tc: &mut TypeChecker<'_>, ty: ExprId) -> LocalVar {
-    let expr = tc.push_local(ty, None);
-    let fvar = match tc.exprs.kind(expr) {
-        ExprKind::FVar(id) => id,
-        _ => unreachable!(),
-    };
+    let (fvar, expr) = tc.push_local_with_id(ty, None);
     LocalVar { fvar, expr, ty }
 }
 
@@ -886,39 +865,31 @@ fn close_binders(tc: &mut TypeChecker<'_>, vars: &[LocalVar], body: ExprId, is_p
     let mut acc = tc.exprs.abstract_fvars(body, &fvars);
     for (i, v) in vars.iter().enumerate().rev() {
         let dom = tc.exprs.abstract_fvars(v.ty, &fvars[..i]);
+        let bi = BinderInfo::Default;
         acc = if is_pi {
-            tc.exprs.mk_pi(0, BinderInfo::Default, dom, acc)
+            tc.exprs.mk_pi(0, bi, dom, acc)
         } else {
-            tc.exprs.mk_lam(0, BinderInfo::Default, dom, acc)
+            tc.exprs.mk_lam(0, bi, dom, acc)
         };
     }
     acc
 }
 
-fn walk_expr(tc: &TypeChecker<'_>, root: ExprId, mut visit: impl FnMut(ExprKind)) {
+fn walk_expr(tc: &TypeChecker<'_>, root: ExprId, mut visit: impl FnMut(OpenExprView)) {
     let mut visited = FlatSet::new();
     let mut stack = vec![root];
     while let Some(cur) = stack.pop() {
         if !visited.insert(cur) {
             continue;
         }
-        let kind = tc.exprs.kind(cur);
+        let kind = tc.exprs.view(cur);
         visit(kind);
         match kind {
-            ExprKind::App(f, a) => {
-                stack.push(f);
-                stack.push(a);
-            }
-            ExprKind::Lam(_, _, d, b) | ExprKind::Pi(_, _, d, b) => {
-                stack.push(d);
-                stack.push(b);
-            }
-            ExprKind::Let(_, d, v, b) => {
-                stack.push(d);
-                stack.push(v);
-                stack.push(b);
-            }
-            ExprKind::Proj(_, _, s) => stack.push(s),
+            OpenExprView::App(a, b)
+            | OpenExprView::Lam(_, _, a, b)
+            | OpenExprView::Pi(_, _, a, b) => stack.extend([a, b]),
+            OpenExprView::Let(_, d, v, b) => stack.extend([d, v, b]),
+            OpenExprView::Proj(_, _, s) => stack.push(s),
             _ => {}
         }
     }
@@ -927,7 +898,7 @@ fn walk_expr(tc: &TypeChecker<'_>, root: ExprId, mut visit: impl FnMut(ExprKind)
 fn expr_mentions_any_const(tc: &TypeChecker<'_>, root: ExprId, targets: &[NameId]) -> bool {
     let mut found = false;
     walk_expr(tc, root, |kind| {
-        if let ExprKind::Const(n, _) = kind {
+        if let OpenExprView::Const(n, _) = kind {
             found |= targets.contains(&n);
         }
     });
@@ -939,66 +910,59 @@ fn collect_fvars(tc: &TypeChecker<'_>, root: ExprId, out: &mut FlatSet<FVarId>) 
         return;
     }
     walk_expr(tc, root, |kind| {
-        if let ExprKind::FVar(fv) = kind {
+        if let OpenExprView::FVar(fv) = kind {
             out.insert(fv);
         }
     });
 }
 
-fn pi(tc: &mut TypeChecker<'_>, ty: ExprId) -> Check<(ExprId, ExprId)> {
-    let ty = if tc.exprs.is_pi(ty) { ty } else { tc.whnf(ty)? };
-    let ExprKind::Pi(_, _, dom, body) = tc.exprs.kind(ty) else {
+fn peel_pi_raw(tc: &mut TypeChecker<'_>, ty: ExprId) -> Check<(ExprId, ExprId)> {
+    let w = if tc.exprs.is_pi(ty) { ty } else { tc.whnf(ty)? };
+    let OpenExprView::Pi(_, _, dom, body) = tc.exprs.view(w) else {
         return Err(err("expected Pi telescope"));
     };
+    Ok((dom, body))
+}
+
+fn pi(tc: &mut TypeChecker<'_>, ty: ExprId) -> Check<(ExprId, ExprId)> {
+    let (dom, body) = peel_pi_raw(tc, ty)?;
     Ok((strip_gadget(tc.env, tc, dom)?, body))
 }
 
-// Reuse shared parameters only after checking their domains in the current telescope.
 fn open_binders(
     tc: &mut TypeChecker<'_>,
     mut ty: ExprId,
     shared: &[LocalVar],
     count: usize,
 ) -> Check<(Vec<LocalVar>, ExprId)> {
-    let mut vars = Vec::with_capacity(count);
-    let mut pending = Vec::with_capacity(count);
+    let (mut vars, mut pending) = (Vec::with_capacity(count), Vec::with_capacity(count));
     for i in 0..count {
         if !tc.exprs.is_pi(ty) {
             ty = tc.exprs.instantiate_rev(ty, &pending);
             pending.clear();
         }
-        let (raw_dom, body) = if tc.exprs.is_pi(ty) {
-            match tc.exprs.kind(ty) {
-                ExprKind::Pi(_, _, d, b) => (d, b),
-                _ => unreachable!(),
-            }
-        } else {
-            let w = tc.whnf(ty)?;
-            let ExprKind::Pi(_, _, d, b) = tc.exprs.kind(w) else {
-                return Err(err("expected Pi telescope"));
-            };
-            (d, b)
-        };
+        let (raw_dom, body) = peel_pi_raw(tc, ty)?;
         let dom_inst = tc.exprs.instantiate_rev(raw_dom, &pending);
         let dom = strip_gadget(tc.env, tc, dom_inst)?;
-        let var = if let Some(&var) = shared.get(i) {
-            if dom != var.ty {
-                require(
-                    tc.is_def_eq(dom, var.ty)?,
-                    "telescope parameter domain mismatch",
-                )?;
+        let var = match shared.get(i) {
+            Some(&v) => {
+                if dom != v.ty {
+                    require(
+                        tc.is_def_eq(dom, v.ty)?,
+                        "telescope parameter domain mismatch",
+                    )?;
+                }
+                v
             }
-            var
-        } else {
-            push_var(tc, dom)
+            None => push_var(tc, dom),
         };
         vars.push(var);
         pending.push(var.expr);
         ty = body;
     }
-    ty = tc.exprs.instantiate_rev(ty, &pending);
-    Ok((vars, ty))
+    Ok((vars, tc.exprs.instantiate_rev(ty, &pending)))
 }
+
 fn instantiate_pi_params(
     tc: &mut TypeChecker<'_>,
     mut ty: ExprId,
@@ -1009,11 +973,8 @@ fn instantiate_pi_params(
         if !tc.exprs.is_pi(ty) {
             ty = tc.exprs.instantiate_rev(ty, &pending);
             pending.clear();
-            ty = tc.whnf(ty)?;
         }
-        let ExprKind::Pi(_, _, _, body) = tc.exprs.kind(ty) else {
-            return Err(err("expected Pi telescope"));
-        };
+        let (_, body) = peel_pi_raw(tc, ty)?;
         pending.push(arg);
         ty = body;
     }
@@ -1037,7 +998,7 @@ fn check_ind_headers_in_tc(
         params = opened;
         let (indices, cur) = open_binders(tc, cur, &[], t.num_indices as usize)?;
         let w = tc.whnf(cur)?;
-        let ExprKind::Sort(l) = tc.exprs.kind(w) else {
+        let OpenExprView::Sort(l) = tc.exprs.view(w) else {
             return Err(err("inductive arity does not end in Sort"));
         };
         if i == 0 {
@@ -1060,20 +1021,15 @@ fn synth_recursors_in_tc(
     exp: &Expansion<'_>,
     result_level: LevelId,
 ) -> Check<(Vec<RawRec>, bool, bool)> {
-    let exp_types = &exp.types;
-    let exp_ctors = &exp.ctors;
-    let expanded_all = &exp.types[0].all;
-    let orig_type_names = &d.types[0].all;
-    let lparams = &d.lparams;
-    let num_params = d.types[0].num_params as usize;
-    let safety = d.safety;
+    let (exp_types, exp_ctors, expanded_all) = (&exp.types, &exp.ctors, &exp.types[0].all);
+    let (orig_type_names, lparams, safety) = (&d.types[0].all, &d.lparams, d.safety);
+    let (num_params, fresh_elim_param) = (d.types[0].num_params as usize, d.fresh_elim_param);
     let rec_names_pre: Vec<_> = d
         .rec_names_pre
         .iter()
         .copied()
         .chain(exp.aux.iter().map(|a| a.aux_rec))
         .collect();
-    let fresh_elim_param = d.fresh_elim_param;
     let ind_us = universes(tc, lparams);
     let mut params = Vec::with_capacity(num_params);
     let mut all_indices: Vec<Vec<LocalVar>> = Vec::with_capacity(exp_types.len());
@@ -1095,8 +1051,8 @@ fn synth_recursors_in_tc(
             let c = exp_ctors
                 .iter()
                 .find(|x| x.name == cname)
-                .ok_or_else(|| err("missing expanded constructor"))?
-                .clone();
+                .cloned()
+                .ok_or_else(|| err("missing ctor"))?;
             if owner_idx >= d.types.len() {
                 let _ = tc.ensure_type_sort(c.ty)?;
             }
@@ -1108,15 +1064,12 @@ fn synth_recursors_in_tc(
             let mut fields = Vec::with_capacity(c.num_fields as usize);
             let mut rec_fields = Vec::with_capacity(c.num_fields as usize);
             let mut pending_f = Vec::with_capacity(c.num_fields as usize);
-            while let ExprKind::Pi(_, _, raw_dom, body) = tc.exprs.kind(cur) {
+            while let OpenExprView::Pi(_, _, raw_dom, body) = tc.exprs.view(cur) {
                 let dom = tc.exprs.instantiate_rev(raw_dom, &pending_f);
                 let field_sort = tc.infer_sort_unchecked(dom)?;
                 let (b, sc) = tc.levels_mut();
                 if !is_prop_ind && !level_leq(b, sc, field_sort, result_level) {
-                    return cerr(
-                        tc,
-                        "constructor field universe exceeds inductive resultant Sort",
-                    );
+                    return cerr(tc, "field universe exceeds inductive resultant Sort");
                 }
                 let clean_dom = strip_gadget(tc.env, tc, dom)?;
                 let has_ind = expr_mentions_any_const(tc, clean_dom, expanded_all);
@@ -1124,10 +1077,7 @@ fn synth_recursors_in_tc(
                 let rec = analyze_rec_field(
                     tc,
                     clean_dom,
-                    exp_types,
-                    expanded_all,
-                    &ind_us,
-                    &params,
+                    (exp_types, expanded_all, &ind_us, &params),
                     safety,
                 )?;
                 any_refl |= rec.as_ref().is_some_and(|(xs, _, _)| !xs.is_empty());
@@ -1139,10 +1089,7 @@ fn synth_recursors_in_tc(
             }
             cur = tc.exprs.instantiate_rev(cur, &pending_f);
             if fields.len() != c.num_fields as usize {
-                return cerr(
-                    tc,
-                    "constructor numFields mismatch (non-Pi return or unreduced type)",
-                );
+                return cerr(tc, "constructor numFields mismatch");
             }
             let Some((ret_owner, ret_indices)) =
                 match_ind_app(tc, cur, exp_types, expanded_all, &ind_us, &params)
@@ -1152,39 +1099,28 @@ fn synth_recursors_in_tc(
             if ret_owner != owner_idx {
                 return cerr(tc, "constructor returns wrong mutual inductive type");
             }
+            let (ctor, indices, owner) = (c, ret_indices, owner_idx);
             shapes.push(CtorShape {
-                ctor: c,
+                ctor,
                 fields,
-                indices: ret_indices,
-                owner: owner_idx,
+                indices,
+                owner,
                 rec_fields,
             });
         }
     }
 
-    let definitely_nonzero = level_is_always_nonzero(&tc.levels(), result_level);
-    let large_elim = if definitely_nonzero {
-        true
-    } else if exp_types.len() > 1 {
-        false
-    } else if shapes.is_empty() {
-        true
-    } else if shapes.len() > 1 {
-        false
-    } else {
-        let s0 = &shapes[0];
-        let mut ok = true;
+    let single_zero_fields = shapes.len() == 1 && {
+        let (s0, mut ok) = (&shapes[0], true);
         for fld in &s0.fields {
             let fs = tc.infer_sort_unchecked(fld.ty)?;
             let (b, sc) = tc.levels_mut();
-            if !level_is_zero(b, sc, fs) && !s0.indices.contains(&fld.expr) {
-                ok = false;
-                break;
-            }
+            ok &= level_is_zero(b, sc, fs) || s0.indices.contains(&fld.expr);
         }
         ok
     };
-
+    let large_elim = level_is_always_nonzero(&tc.levels(), result_level)
+        || (exp_types.len() == 1 && (shapes.is_empty() || single_zero_fields));
     let is_k =
         is_prop_ind && exp_types.len() == 1 && shapes.len() == 1 && shapes[0].fields.is_empty();
 
@@ -1202,34 +1138,30 @@ fn synth_recursors_in_tc(
     let mut majors = Vec::with_capacity(exp_types.len());
     for (ti, t) in exp_types.iter().enumerate() {
         let ind_c = tc.mk_const(t.name, &ind_us);
-        let mut ind_app = app_vars(tc, ind_c, &params);
-        ind_app = app_vars(tc, ind_app, &all_indices[ti]);
-        let major = push_var(tc, ind_app);
+        let p_app = app_vars(tc, ind_c, &params);
+        let full_app = app_vars(tc, p_app, &all_indices[ti]);
+        let major = push_var(tc, full_app);
         let m_body = close_binders(tc, &[major], motive_sort, true);
         let m_ty = close_binders(tc, &all_indices[ti], m_body, true);
-        let motive = push_var(tc, m_ty);
-        motives.push(motive);
+        motives.push(push_var(tc, m_ty));
         majors.push(major);
     }
 
     let mut minors = Vec::with_capacity(shapes.len());
     for shape in &shapes {
         let ctor_c = tc.mk_const(shape.ctor.name, &ind_us);
-        let mut ctor_app = app_vars(tc, ctor_c, &params);
-        ctor_app = app_vars(tc, ctor_app, &shape.fields);
-        let mut concl = tc
+        let p_app = app_vars(tc, ctor_c, &params);
+        let ctor_app = app_vars(tc, p_app, &shape.fields);
+        let m_idx = tc
             .exprs
             .mk_app_many(motives[shape.owner].expr, &shape.indices);
-        concl = tc.exprs.mk_app(concl, ctor_app);
-
+        let concl = tc.exprs.mk_app(m_idx, ctor_app);
         let mut ih_vars = Vec::new();
         for (fld, rec) in shape.fields.iter().zip(&shape.rec_fields) {
-            if let Some((xs, target_owner, target_indices)) = rec {
-                let applied_fld = app_vars(tc, fld.expr, xs);
-                let mut ih_body = tc
-                    .exprs
-                    .mk_app_many(motives[*target_owner].expr, target_indices);
-                ih_body = tc.exprs.mk_app(ih_body, applied_fld);
+            if let Some((xs, to, tidxs)) = rec {
+                let af = app_vars(tc, fld.expr, xs);
+                let m_app = tc.exprs.mk_app_many(motives[*to].expr, tidxs);
+                let ih_body = tc.exprs.mk_app(m_app, af);
                 let ih_ty = close_binders(tc, xs, ih_body, true);
                 ih_vars.push(push_var(tc, ih_ty));
             }
@@ -1249,14 +1181,8 @@ fn synth_recursors_in_tc(
 
     let mut generated_recs = Vec::with_capacity(exp_types.len());
     for (owner_idx, t) in exp_types.iter().enumerate() {
-        let mut ret_app = tc.exprs.mk_app_many(
-            motives[owner_idx].expr,
-            &all_indices[owner_idx]
-                .iter()
-                .map(|v| v.expr)
-                .collect::<Vec<_>>(),
-        );
-        ret_app = tc.exprs.mk_app(ret_app, majors[owner_idx].expr);
+        let idx_app = app_vars(tc, motives[owner_idx].expr, &all_indices[owner_idx]);
+        let ret_app = tc.exprs.mk_app(idx_app, majors[owner_idx].expr);
         let mut tail_vars = all_indices[owner_idx].clone();
         tail_vars.push(majors[owner_idx]);
         let rec_tail = close_binders(tc, &tail_vars, ret_app, true);
@@ -1269,23 +1195,23 @@ fn synth_recursors_in_tc(
             }
             let mut ih_terms = Vec::new();
             for (fld, rec) in shape.fields.iter().zip(&shape.rec_fields) {
-                if let Some((xs, target_owner, target_indices)) = rec {
-                    let rec_c = tc.mk_const(rec_names_pre[*target_owner], &rec_us);
-                    let mut call = tc.exprs.mk_app_many(rec_c, &prefix_exprs);
-                    call = tc.exprs.mk_app_many(call, target_indices);
-                    let applied_fld = app_vars(tc, fld.expr, xs);
-                    call = tc.exprs.mk_app(call, applied_fld);
+                if let Some((xs, to, tidxs)) = rec {
+                    let rec_c = tc.mk_const(rec_names_pre[*to], &rec_us);
+                    let c0 = tc.exprs.mk_app_many(rec_c, &prefix_exprs);
+                    let c1 = tc.exprs.mk_app_many(c0, tidxs);
+                    let af = app_vars(tc, fld.expr, xs);
+                    let call = tc.exprs.mk_app(c1, af);
                     ih_terms.push(close_binders(tc, xs, call, false));
                 }
             }
-            let mut rhs_body = app_vars(tc, minors[minor_idx].expr, &shape.fields);
-            rhs_body = tc.exprs.mk_app_many(rhs_body, &ih_terms);
-            let rhs_fields = close_binders(tc, &shape.fields, rhs_body, false);
-            let rhs_full = close_binders(tc, &prefix_vars, rhs_fields, false);
+            let m_app = app_vars(tc, minors[minor_idx].expr, &shape.fields);
+            let rhs_body = tc.exprs.mk_app_many(m_app, &ih_terms);
+            let rhs_f = close_binders(tc, &shape.fields, rhs_body, false);
+            let rhs = close_binders(tc, &prefix_vars, rhs_f, false);
             rules.push(RecRule {
                 ctor: shape.ctor.name,
                 nfields: shape.fields.len() as u32,
-                rhs: rhs_full,
+                rhs,
             });
         }
 
@@ -1312,28 +1238,24 @@ fn map_children(
     e: ExprId,
     mut visit: impl FnMut(&mut TypeChecker<'_>, ExprId) -> Check<ExprId>,
 ) -> Check<ExprId> {
-    Ok(match tc.exprs.kind(e) {
-        ExprKind::App(f, a) => {
-            let f = visit(tc, f)?;
-            let a = visit(tc, a)?;
+    Ok(match tc.exprs.view(e) {
+        OpenExprView::App(f, a) => {
+            let (f, a) = (visit(tc, f)?, visit(tc, a)?);
             tc.exprs.mk_app(f, a)
         }
-        ExprKind::Pi(n, bi, d, b) | ExprKind::Lam(n, bi, d, b) => {
-            let d = visit(tc, d)?;
-            let b = visit(tc, b)?;
-            if matches!(tc.exprs.kind(e), ExprKind::Pi(..)) {
-                tc.exprs.mk_pi(n, bi, d, b)
-            } else {
-                tc.exprs.mk_lam(n, bi, d, b)
-            }
+        OpenExprView::Pi(n, bi, d, b) => {
+            let (d, b) = (visit(tc, d)?, visit(tc, b)?);
+            tc.exprs.mk_pi(n, bi, d, b)
         }
-        ExprKind::Let(n, d, v, b) => {
-            let d = visit(tc, d)?;
-            let v = visit(tc, v)?;
-            let b = visit(tc, b)?;
+        OpenExprView::Lam(n, bi, d, b) => {
+            let (d, b) = (visit(tc, d)?, visit(tc, b)?);
+            tc.exprs.mk_lam(n, bi, d, b)
+        }
+        OpenExprView::Let(n, d, v, b) => {
+            let (d, v, b) = (visit(tc, d)?, visit(tc, v)?, visit(tc, b)?);
             tc.exprs.mk_let(n, d, v, b)
         }
-        ExprKind::Proj(n, i, s) => {
+        OpenExprView::Proj(n, i, s) => {
             let s = visit(tc, s)?;
             tc.exprs.mk_proj(n, i, s)
         }
@@ -1349,7 +1271,7 @@ fn strip_gadgets_rec(
         return Ok(r);
     }
     let (head, args) = unfold(&tc.exprs, e);
-    let gadget = matches!(head, ExprKind::Const(n, _) if ((n == tc.env.wk.out_param || n == tc.env.wk.semi_out_param) && args.len() == 1) || ((n == tc.env.wk.opt_param || n == tc.env.wk.auto_param) && args.len() == 2));
+    let gadget = matches!(head, OpenExprView::Const(n, _) if ((n == tc.env.wk.out_param || n == tc.env.wk.semi_out_param) && args.len() == 1) || ((n == tc.env.wk.opt_param || n == tc.env.wk.auto_param) && args.len() == 2));
     let r = if gadget {
         strip_gadgets_rec(tc, args[0], memo)?
     } else {
@@ -1359,50 +1281,35 @@ fn strip_gadgets_rec(
     Ok(r)
 }
 fn match_ind_app(
-    tc: &mut TypeChecker<'_>,
+    tc: &TypeChecker<'_>,
     e: ExprId,
     exp_types: &[RawIndType],
     all_names: &[NameId],
     ind_us: &[LevelId],
     params: &[LocalVar],
 ) -> Option<(usize, Vec<ExprId>)> {
-    let (head, args) = unfold(&tc.exprs, e);
-    let ExprKind::Const(cname, sl) = head else {
+    let (OpenExprView::Const(cname, sl), args) = unfold(&tc.exprs, e) else {
         return None;
     };
     let owner = exp_types.iter().position(|t| t.name == cname)?;
-    let us = tc.exprs.level_slice(sl);
-    if us != ind_us {
-        return None;
-    }
-    let np = params.len();
-    let ni = exp_types[owner].num_indices as usize;
-    if args.len() != np + ni {
-        return None;
-    }
-    for i in 0..np {
-        if args[i] != params[i].expr {
-            return None;
-        }
-    }
-    let indices = args[np..].to_vec();
-    if indices
-        .iter()
-        .any(|&idx| expr_mentions_any_const(tc, idx, all_names))
+    let (np, ni) = (params.len(), exp_types[owner].num_indices as usize);
+    if tc.exprs.level_slice(sl) != ind_us
+        || args.len() != np + ni
+        || args[..np].iter().zip(params).any(|(&a, p)| a != p.expr)
+        || args[np..]
+            .iter()
+            .any(|&i| expr_mentions_any_const(tc, i, all_names))
     {
         return None;
     }
-    Some((owner, indices))
+    Some((owner, args[np..].to_vec()))
 }
 
 type RecFieldInfo = (Vec<LocalVar>, usize, Vec<ExprId>);
 fn analyze_rec_field(
     tc: &mut TypeChecker<'_>,
     ty: ExprId,
-    types: &[RawIndType],
-    all: &[NameId],
-    us: &[LevelId],
-    params: &[LocalVar],
+    (types, all, us, params): (&[RawIndType], &[NameId], &[LevelId], &[LocalVar]),
     safety: Safety,
 ) -> Check<Option<RecFieldInfo>> {
     if !expr_mentions_any_const(tc, ty, all) {
@@ -1412,7 +1319,7 @@ fn analyze_rec_field(
     let mut xs = Vec::new();
     loop {
         let w = tc.whnf(cur)?;
-        if let ExprKind::Pi(..) = tc.exprs.kind(w) {
+        if let OpenExprView::Pi(..) = tc.exprs.view(w) {
             let (dom, body) = pi(tc, w)?;
             let v = push_var(tc, dom);
             let rest = tc.exprs.instantiate1(body, v.expr);
@@ -1468,13 +1375,13 @@ impl Expansion<'_> {
         e: ExprId,
         p_vars: &[LocalVar],
         active_inds: &[NameId],
-        u_level_args: &[LevelId],
+        u_args: &[LevelId],
     ) -> Check<ExprId> {
         if !expr_mentions_any_const(tc, e, active_inds) {
             return Ok(e);
         }
         let (head, args) = unfold(&tc.exprs, e);
-        if let ExprKind::Const(cname, sl) = head
+        if let OpenExprView::Const(cname, sl) = head
             && !active_inds.contains(&cname)
             && let Some(c_info) = tc.lookup_const(cname)
             && let DeclKind::Inductive {
@@ -1482,146 +1389,134 @@ impl Expansion<'_> {
                 ref all,
                 ..
             } = c_info.kind
+            && args.len() >= c_np as usize
+            && args[..c_np as usize]
+                .iter()
+                .any(|&a| expr_mentions_any_const(tc, a, active_inds))
         {
-            let cnp = c_np as usize;
-            if args.len() >= cnp {
-                let c_params = &args[..cnp];
-                if c_params
-                    .iter()
-                    .any(|&a| expr_mentions_any_const(tc, a, active_inds))
-                {
-                    require(
-                        c_params.iter().all(|&a| tc.exprs.loose_bvar_range(a) == 0),
-                        "nested inductive parameter depends on constructor-local binder",
-                    )?;
-                    let mut fvs = FlatSet::new();
-                    for &a in c_params {
-                        collect_fvars(tc, a, &mut fvs);
-                    }
-                    require(
-                        fvs.iter().all(|&fv| p_vars.iter().any(|p| p.fvar == fv)),
-                        "nested inductive parameter depends on constructor-local binder",
-                    )?;
-
-                    let c_us: Vec<LevelId> = tc.exprs.level_slice(sl).to_vec();
-                    let container_head = tc.mk_const(cname, &c_us);
-                    let container_app = tc.exprs.mk_app_many(container_head, c_params);
-                    let fvars: Vec<_> = p_vars.iter().map(|p| p.fvar).collect();
-                    let container_app = tc.exprs.abstract_fvars(container_app, &fvars);
-
-                    let aux_ind = if let Some(existing) = self
-                        .aux
-                        .iter()
-                        .find(|a| tc.exprs.struct_eq(a.container_app, container_app))
-                    {
-                        existing.aux_ind
-                    } else {
-                        let family_members = all.clone();
-                        let mut matched_aux = None;
-                        for member in family_members {
-                            let m_info = tc
-                                .lookup_const(member)
-                                .cloned()
-                                .ok_or_else(|| err("missing nested container member"))?;
-                            let DeclKind::Inductive {
-                                num_indices: m_ni,
-                                ctors: m_ctors,
-                                ..
-                            } = m_info.kind
-                            else {
-                                return Err(err("invalid nested container member"));
-                            };
-                            require(
-                                m_info.level_params.len() == c_us.len(),
-                                "nested container universe mismatch",
-                            )?;
-                            require(
-                                self.next_slot < self.slots.len() && m_ctors.len() <= 32,
-                                "nested inductive exceeds declared numNested budget",
-                            )?;
-                            let slot = self.slots[self.next_slot].clone();
-                            self.next_slot += 1;
-
-                            let m_ty_sub =
-                                tc.subst_expr_levels(m_info.ty, &m_info.level_params, &c_us);
-                            let m_ty_spec = instantiate_pi_params(tc, m_ty_sub, c_params)?;
-                            let aux_ty = close_binders(tc, p_vars, m_ty_spec, true);
-
-                            let mut aux_ctor_names = Vec::with_capacity(m_ctors.len());
-                            let mut paired_ctors = Vec::with_capacity(m_ctors.len());
-                            for (ci, &orig_cname) in m_ctors.iter().enumerate() {
-                                let oc_info = tc
-                                    .lookup_const(orig_cname)
-                                    .cloned()
-                                    .ok_or_else(|| err("missing nested container constructor"))?;
-                                let DeclKind::Constructor {
-                                    num_fields: oc_nf, ..
-                                } = oc_info.kind
-                                else {
-                                    return Err(err("invalid nested container constructor"));
-                                };
-                                let cty_sub =
-                                    tc.subst_expr_levels(oc_info.ty, &oc_info.level_params, &c_us);
-                                let cty_spec = instantiate_pi_params(tc, cty_sub, c_params)?;
-                                let aux_cty = close_binders(tc, p_vars, cty_spec, true);
-                                let aux_cname = slot.ctor_names[ci];
-                                self.ctors.push(RawCtor {
-                                    name: aux_cname,
-                                    level_params: self.lparams.to_vec(),
-                                    ty: aux_cty,
-                                    induct: slot.aux_ind,
-                                    cidx: ci as u32,
-                                    num_params: p_vars.len() as u32,
-                                    num_fields: oc_nf,
-                                    ..RawCtor::default()
-                                });
-                                aux_ctor_names.push(aux_cname);
-                                paired_ctors.push((aux_cname, orig_cname));
-                            }
-
-                            self.types.push(RawIndType {
-                                name: slot.aux_ind,
-                                level_params: self.lparams.to_vec(),
-                                ty: aux_ty,
-                                num_params: p_vars.len() as u32,
-                                num_indices: m_ni,
-                                ctors: aux_ctor_names,
-                                ..RawIndType::default()
-                            });
-
-                            let member_head = tc.mk_const(member, &c_us);
-                            let member_app = tc.exprs.mk_app_many(member_head, c_params);
-                            let member_app = tc.exprs.abstract_fvars(member_app, &fvars);
-                            self.aux.push(NestedAux {
-                                aux_ind: slot.aux_ind,
-                                aux_rec: slot.aux_rec,
-                                user_rec: slot.user_rec,
-                                container_app: member_app,
-                                ctors: paired_ctors,
-                            });
-                            if member == cname {
-                                matched_aux = Some(slot.aux_ind);
-                            }
-                        }
-                        matched_aux.ok_or_else(|| {
-                            err("nested container absent from its own mutual family")
-                        })?
-                    };
-
-                    let rewritten_rest = args[cnp..]
-                        .iter()
-                        .map(|&arg| self.rewrite(tc, arg, p_vars, active_inds, u_level_args))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let aux_c = tc.mk_const(aux_ind, u_level_args);
-                    let mut repl = app_vars(tc, aux_c, p_vars);
-                    repl = tc.exprs.mk_app_many(repl, &rewritten_rest);
-                    return Ok(repl);
-                }
+            let (cnp, c_params) = (c_np as usize, &args[..c_np as usize]);
+            let mut fvs = FlatSet::new();
+            for &a in c_params {
+                collect_fvars(tc, a, &mut fvs);
             }
+            let ok_p = c_params.iter().all(|&a| tc.exprs.loose_bvar_range(a) == 0)
+                && fvs.iter().all(|&fv| p_vars.iter().any(|p| p.fvar == fv));
+            require(
+                ok_p,
+                "nested inductive parameter depends on constructor-local binder",
+            )?;
+            let (c_us, fvars): (Vec<_>, Vec<_>) = (
+                tc.exprs.level_slice(sl).to_vec(),
+                p_vars.iter().map(|p| p.fvar).collect(),
+            );
+            let abs_app = |tc: &mut TypeChecker<'_>, nm: NameId| {
+                let h = tc.mk_const(nm, &c_us);
+                let a = tc.exprs.mk_app_many(h, c_params);
+                tc.exprs.abstract_fvars(a, &fvars)
+            };
+            let spec_ty = |tc: &mut TypeChecker<'_>, ty: ExprId, lp: &[NameId]| -> Check<ExprId> {
+                let sub = tc.subst_expr_levels(ty, lp, &c_us);
+                let sp = instantiate_pi_params(tc, sub, c_params)?;
+                Ok(close_binders(tc, p_vars, sp, true))
+            };
+            let container_app = abs_app(tc, cname);
+            let aux_ind = match self
+                .aux
+                .iter()
+                .find(|a| tc.exprs.struct_eq(a.container_app, container_app))
+            {
+                Some(ex) => ex.aux_ind,
+                None => {
+                    let (members, mut matched) = (all.clone(), None);
+                    for member in members {
+                        let m_info = tc
+                            .lookup_const(member)
+                            .cloned()
+                            .ok_or_else(|| err("missing nested container member"))?;
+                        let DeclKind::Inductive {
+                            num_indices: m_ni,
+                            ctors: m_ctors,
+                            ..
+                        } = m_info.kind
+                        else {
+                            return Err(err("invalid nested container member"));
+                        };
+                        require(
+                            m_info.level_params.len() == c_us.len(),
+                            "nested container universe mismatch",
+                        )?;
+                        require(
+                            self.next_slot < self.slots.len() && m_ctors.len() <= 32,
+                            "nested inductive exceeds declared numNested budget",
+                        )?;
+                        let slot = self.slots[self.next_slot].clone();
+                        self.next_slot += 1;
+                        let aux_ty = spec_ty(tc, m_info.ty, &m_info.level_params)?;
+                        let (mut aux_cnames, mut paired) = (
+                            Vec::with_capacity(m_ctors.len()),
+                            Vec::with_capacity(m_ctors.len()),
+                        );
+                        for (ci, &orig_c) in m_ctors.iter().enumerate() {
+                            let oc = tc
+                                .lookup_const(orig_c)
+                                .cloned()
+                                .ok_or_else(|| err("missing nested container constructor"))?;
+                            let DeclKind::Constructor {
+                                num_fields: oc_nf, ..
+                            } = oc.kind
+                            else {
+                                return Err(err("invalid nested container constructor"));
+                            };
+                            let aux_cty = spec_ty(tc, oc.ty, &oc.level_params)?;
+                            let aux_c = slot.ctor_names[ci];
+                            self.ctors.push(RawCtor {
+                                name: aux_c,
+                                level_params: self.lparams.to_vec(),
+                                ty: aux_cty,
+                                induct: slot.aux_ind,
+                                cidx: ci as u32,
+                                num_params: p_vars.len() as u32,
+                                num_fields: oc_nf,
+                                ..RawCtor::default()
+                            });
+                            aux_cnames.push(aux_c);
+                            paired.push((aux_c, orig_c));
+                        }
+                        self.types.push(RawIndType {
+                            name: slot.aux_ind,
+                            level_params: self.lparams.to_vec(),
+                            ty: aux_ty,
+                            num_params: p_vars.len() as u32,
+                            num_indices: m_ni,
+                            ctors: aux_cnames,
+                            ..RawIndType::default()
+                        });
+                        let member_app = abs_app(tc, member);
+                        self.aux.push(NestedAux {
+                            aux_ind: slot.aux_ind,
+                            aux_rec: slot.aux_rec,
+                            user_rec: slot.user_rec,
+                            container_app: member_app,
+                            ctors: paired,
+                        });
+                        if member == cname {
+                            matched = Some(slot.aux_ind);
+                        }
+                    }
+                    matched
+                        .ok_or_else(|| err("nested container absent from its own mutual family"))?
+                }
+            };
+            let rest = args[cnp..]
+                .iter()
+                .map(|&a| self.rewrite(tc, a, p_vars, active_inds, u_args))
+                .collect::<Check<Vec<_>>>()?;
+            let aux_c = tc.mk_const(aux_ind, u_args);
+            let repl = app_vars(tc, aux_c, p_vars);
+            return Ok(tc.exprs.mk_app_many(repl, &rest));
         }
-
-        map_children(tc, e, |tc, e| {
-            self.rewrite(tc, e, p_vars, active_inds, u_level_args)
+        map_children(tc, e, |tc, c| {
+            self.rewrite(tc, c, p_vars, active_inds, u_args)
         })
     }
 }
@@ -1636,13 +1531,12 @@ fn restore_nested_rec(
         return Ok(cached);
     }
     let (head, args) = unfold(&tc.exprs, e);
-    let matched = if let ExprKind::Const(name, levels) = head {
+    let matched = if let OpenExprView::Const(name, levels) = head {
         exp.aux.iter().find_map(|aux| {
             let ctor = aux
                 .ctors
                 .iter()
-                .find(|&&(n, _)| n == name)
-                .map(|&(_, original)| original);
+                .find_map(|&(n, orig)| (n == name).then_some(orig));
             (name == aux.aux_rec || name == aux.aux_ind || ctor.is_some())
                 .then_some((aux, name, levels, ctor))
         })
@@ -1653,7 +1547,7 @@ fn restore_nested_rec(
         let np = exp.types[0].num_params as usize;
         require(
             name == aux.aux_rec || args.len() >= np,
-            "unsaturated nested auxiliary application during restoration",
+            "unsaturated nested auxiliary app",
         )?;
         let us = tc.exprs.level_slice(levels).to_vec();
         let args = args
@@ -1667,7 +1561,7 @@ fn restore_nested_rec(
             // Instantiate the abstracted parameters simultaneously to prevent capture.
             let app = tc.exprs.instantiate_rev(app, &args[..np]);
             let base = if let Some(original) = ctor {
-                let (ExprKind::Const(_, levels), params) = unfold(&tc.exprs, app) else {
+                let (OpenExprView::Const(_, levels), params) = unfold(&tc.exprs, app) else {
                     return Err(err("invalid nested container restoration"));
                 };
                 let us = tc.exprs.level_slice(levels).to_vec();

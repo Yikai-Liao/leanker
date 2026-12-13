@@ -19,13 +19,17 @@ use stria::FlatMap;
 use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety, WfCache,
 };
-use crate::expr::{BinderInfo, ExprId};
 use crate::induct::{
     DeferredInductive, RawCtor, RawIndType, RawRec, check_and_add_quot, has_dup_names,
     try_admit_inductive_deferred, verify_inductive_deferred,
 };
 use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
+};
+use crate::syntax::expr::mk_bin;
+use crate::syntax::{
+    BinderInfo, ExprId, intern_nat_expr, intern_str_expr, mk_app, mk_bvar, mk_const,
+    mk_const_known, mk_lam, mk_let, mk_pi, mk_proj, mk_sort, mk_sort_known, set_bulk_import,
 };
 use crate::syntax::{
     LEVEL_ZERO, LevelId, NameId, NameView, NatLit, format_name, intern_level_imax,
@@ -1786,7 +1790,7 @@ impl ImporterSession {
             self.dep_rec.expr_start = self.env.exprs.len() as u32;
         }
         if ndjson.len() >= 65_536 {
-            self.env.exprs.set_bulk_import(true);
+            set_bulk_import(&mut self.env.exprs, true);
         }
         let mut deferred = Vec::new();
         if ndjson.len() < SCAN_CHUNK {
@@ -1819,7 +1823,7 @@ impl ImporterSession {
         use ScanKind::*;
         for &line in &chunk.lines {
             let here = deferred.len() as u32;
-            if self.env.exprs.is_pure_bulk()
+            if self.env.exprs.is_bulk_import()
                 && let Some(exp_id) = self.expr_map.next_seq_id()
                 && line.id == exp_id
             {
@@ -1831,7 +1835,7 @@ impl ImporterSession {
                         let (ao, ap, ad) = self.wf_cache.get_raw(arg);
                         let ds = self.dep_rec.on_pair_sum(func, fd, arg, ad, here);
                         Some((
-                            self.env.exprs.bulk_app(func, arg),
+                            mk_app(&mut self.env.exprs, func, arg),
                             (fo.max(ao), fp | ap),
                             ds,
                         ))
@@ -1844,12 +1848,12 @@ impl ImporterSession {
                             let (bo, bp, bd) = self.wf_cache.get_raw(body);
                             let ds = self.dep_rec.on_pair_sum(ty, td, body, bd, here);
                             let tag = if matches!(line.kind, Lam) {
-                                crate::expr::TAG_LAM
+                                crate::syntax::expr::TAG_LAM
                             } else {
-                                crate::expr::TAG_PI
+                                crate::syntax::expr::TAG_PI
                             };
                             Some((
-                                self.env.exprs.bulk_binder(tag, ty, body),
+                                mk_bin(&mut self.env.exprs, tag, ty, body),
                                 (to.max(bo), tp | bp),
                                 ds,
                             ))
@@ -1862,7 +1866,7 @@ impl ImporterSession {
                             if line.aux == 0 {
                                 let wf = self.env.const_wf(n, &[]);
                                 let ds = self.dep_rec.on_const(&self.env, n, here);
-                                Some((self.env.exprs.bulk_const(false, n, &[]), wf, ds))
+                                Some((mk_const_known(&mut self.env.exprs, false, n, &[]), wf, ds))
                             } else {
                                 let raw3 = [line.b, line.c, line.d];
                                 let cnt = line.aux as usize;
@@ -1879,7 +1883,11 @@ impl ImporterSession {
                                 if ok {
                                     let wf = self.env.const_wf(n, &us[..cnt]);
                                     let ds = self.dep_rec.on_const(&self.env, n, here);
-                                    Some((self.env.exprs.bulk_const(hp, n, &us[..cnt]), wf, ds))
+                                    Some((
+                                        mk_const_known(&mut self.env.exprs, hp, n, &us[..cnt]),
+                                        wf,
+                                        ds,
+                                    ))
                                 } else {
                                     None
                                 }
@@ -1888,13 +1896,15 @@ impl ImporterSession {
                             None
                         }
                     }
-                    Bvar => Some((self.env.exprs.bulk_bvar(line.a), (0, 0), 0)),
+                    Bvar => Some((mk_bvar(&mut self.env.exprs, line.a), (0, 0), 0)),
                     Sort => self.level_map.get_u32(line.a).map(|u| {
                         let wf = self.env.sort_wf(u);
                         (
-                            self.env
-                                .exprs
-                                .bulk_sort(level_has_param(&self.env.levels, u), u),
+                            mk_sort_known(
+                                &mut self.env.exprs,
+                                level_has_param(&self.env.levels, u),
+                                u,
+                            ),
                             wf,
                             0,
                         )
@@ -1903,7 +1913,7 @@ impl ImporterSession {
                         let st = self.expr_map.map_seq(line.b);
                         let (so, sp, sd) = self.wf_cache.get_raw(st);
                         let ds = self.dep_rec.on_one_sum(st, sd, here);
-                        (self.env.exprs.bulk_proj(n, line.a, st), (so, sp), ds)
+                        (mk_proj(&mut self.env.exprs, n, line.a, st), (so, sp), ds)
                     }),
                     Let if line.a < exp_id && line.c < exp_id && line.d < exp_id => {
                         self.name_map.has_u32(line.b).then(|| {
@@ -1919,7 +1929,7 @@ impl ImporterSession {
                                 self.dep_rec
                                     .on_triple_sum((ty, td), (val, vd), (body, bd), here);
                             (
-                                self.env.exprs.bulk_let(ty, val, body),
+                                mk_let(&mut self.env.exprs, 0, ty, val, body),
                                 (to.max(vo).max(bo), tp | vp | bp),
                                 ds,
                             )
@@ -1962,7 +1972,6 @@ impl ImporterSession {
         let level = |s: &Self, raw| s.resolve_level(u64::from(raw));
         let expr = |s: &Self, raw| s.resolve_expr(u64::from(raw));
         let text = |start, end| std::str::from_utf8(&bytes[start as usize..end as usize]).unwrap();
-        let pure_bulk = self.env.exprs.is_pure_bulk();
         let (eid, wf) = match kind {
             Fallback => {
                 let mut inner = None;
@@ -2025,47 +2034,28 @@ impl ImporterSession {
                     Err(kerr(format!("duplicate export level id {id}")))
                 };
             }
-            Bvar => (
-                if pure_bulk {
-                    self.env.exprs.bulk_bvar(a)
-                } else {
-                    self.env.exprs.mk_bvar(a)
-                },
-                (0, 0),
-            ),
+            Bvar => (mk_bvar(&mut self.env.exprs, a), (0, 0)),
             Sort => {
                 let u = level(self, a)?;
                 let wf = self.env.sort_wf(u);
-                let e = if pure_bulk {
-                    self.env
-                        .exprs
-                        .bulk_sort(level_has_param(&self.env.levels, u), u)
-                } else {
-                    self.env.exprs.mk_sort(&self.env.levels, u)
-                };
-                (e, wf)
+                (
+                    mk_sort_known(&mut self.env.exprs, level_has_param(&self.env.levels, u), u),
+                    wf,
+                )
             }
             App => {
                 let (arg, func) = (expr(self, a)?, expr(self, b)?);
-                let wf = self.wf_cache.node_pair(func, arg);
-                let e = if pure_bulk {
-                    self.env.exprs.bulk_app(func, arg)
-                } else {
-                    self.env.exprs.mk_app(func, arg)
-                };
-                (e, wf)
+                (
+                    mk_app(&mut self.env.exprs, func, arg),
+                    self.wf_cache.node_pair(func, arg),
+                )
             }
             Const => {
                 let n = name(self, a)?;
                 match aux {
                     0 => {
                         let wf = self.env.const_wf(n, &[]);
-                        let e = if pure_bulk {
-                            self.env.exprs.bulk_const(false, n, &[])
-                        } else {
-                            self.env.exprs.mk_const(&self.env.levels, n, &[])
-                        };
-                        (e, wf)
+                        (mk_const_known(&mut self.env.exprs, false, n, &[]), wf)
                     }
                     1..=3 => {
                         let raw3 = [b, c, d];
@@ -2077,12 +2067,7 @@ impl ImporterSession {
                             us[k] = u;
                         }
                         let wf = self.env.const_wf(n, &us[..cnt]);
-                        let e = if pure_bulk {
-                            self.env.exprs.bulk_const(hp, n, &us[..cnt])
-                        } else {
-                            self.env.exprs.mk_const(&self.env.levels, n, &us[..cnt])
-                        };
-                        (e, wf)
+                        (mk_const_known(&mut self.env.exprs, hp, n, &us[..cnt]), wf)
                     }
                     _ => {
                         let (st, len) = (b as usize, c as usize);
@@ -2095,40 +2080,23 @@ impl ImporterSession {
                             us.push(u);
                         }
                         let wf = self.env.const_wf(n, &us);
-                        let e = if pure_bulk {
-                            self.env.exprs.bulk_const(hp, n, &us)
-                        } else {
-                            self.env.exprs.mk_const(&self.env.levels, n, &us)
-                        };
+                        let e = mk_const_known(&mut self.env.exprs, hp, n, &us);
                         self.scratch_levels = us;
                         (e, wf)
                     }
                 }
             }
             Lam | Pi => {
-                let (body, n, ty) = (expr(self, a)?, name(self, b)?, expr(self, c)?);
-                let wf = self.wf_cache.node_pair(ty, body);
-                let e = if pure_bulk {
-                    let tag = if matches!(kind, Lam) {
-                        crate::expr::TAG_LAM
-                    } else {
-                        crate::expr::TAG_PI
-                    };
-                    self.env.exprs.bulk_binder(tag, ty, body)
+                let (body, _n, ty) = (expr(self, a)?, name(self, b)?, expr(self, c)?);
+                let tag = if matches!(kind, Lam) {
+                    crate::syntax::expr::TAG_LAM
                 } else {
-                    let bi = match aux {
-                        0 => BinderInfo::Default,
-                        1 => BinderInfo::Implicit,
-                        2 => BinderInfo::StrictImplicit,
-                        _ => BinderInfo::InstImplicit,
-                    };
-                    if matches!(kind, Lam) {
-                        self.env.exprs.mk_lam(n, bi, ty, body)
-                    } else {
-                        self.env.exprs.mk_pi(n, bi, ty, body)
-                    }
+                    crate::syntax::expr::TAG_PI
                 };
-                (e, wf)
+                (
+                    mk_bin(&mut self.env.exprs, tag, ty, body),
+                    self.wf_cache.node_pair(ty, body),
+                )
             }
             Let => {
                 let (body, n, ty, val) = (
@@ -2137,31 +2105,29 @@ impl ImporterSession {
                     expr(self, c)?,
                     expr(self, d)?,
                 );
-                let wf = self.wf_cache.node_triple(ty, val, body);
-                let e = if pure_bulk {
-                    self.env.exprs.bulk_let(ty, val, body)
-                } else {
-                    self.env.exprs.mk_let(n, ty, val, body)
-                };
-                (e, wf)
+                (
+                    mk_let(&mut self.env.exprs, n, ty, val, body),
+                    self.wf_cache.node_triple(ty, val, body),
+                )
             }
             Proj => {
                 let (st, n) = (expr(self, b)?, name(self, c)?);
-                let wf = self.wf_cache.node_one(st);
-                let e = if pure_bulk {
-                    self.env.exprs.bulk_proj(n, a, st)
-                } else {
-                    self.env.exprs.mk_proj(n, a, st)
-                };
-                (e, wf)
+                (
+                    mk_proj(&mut self.env.exprs, n, a, st),
+                    self.wf_cache.node_one(st),
+                )
             }
             Nat => (
-                self.env
-                    .exprs
-                    .intern_nat(NatLit::Small(u64::from(a) | (u64::from(b) << 32))),
+                intern_nat_expr(
+                    &mut self.env.exprs,
+                    NatLit::from_u64(u64::from(a) | (u64::from(b) << 32)),
+                ),
                 self.env.nat_wf(),
             ),
-            Str => (self.env.exprs.intern_str(text(a, b)), self.env.str_wf()),
+            Str => (
+                intern_str_expr(&mut self.env.exprs, text(a, b)),
+                self.env.str_wf(),
+            ),
             Decl(tag) => {
                 let tail = &words[(a as usize).min(words.len())..];
                 let mut decl = Declaration::new(
@@ -2236,7 +2202,7 @@ impl ImporterSession {
         use std::io::Read;
         use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
         if bytes_hint >= 65_536 || bytes_hint == 0 {
-            self.env.exprs.set_bulk_import(true);
+            set_bulk_import(&mut self.env.exprs, true);
         }
         let workers = if bytes_hint >= SCAN_CHUNK as u64 {
             resolve_worker_count(opts.jobs).min(6)
@@ -2426,14 +2392,14 @@ impl ImporterSession {
                 Ok(())
             }
             "bvar" => {
-                expr_built = Some(self.env.exprs.mk_bvar(c.read_u32()?));
+                expr_built = Some(mk_bvar(&mut self.env.exprs, c.read_u32()?));
                 Ok(())
             }
             "sort" => {
                 let raw_u = c.read_u64()?;
                 match self.resolve_level(raw_u) {
                     Ok(u) => {
-                        expr_built = Some(self.env.exprs.mk_sort(&self.env.levels, u));
+                        expr_built = Some(mk_sort(&mut self.env.exprs, &self.env.levels, u));
                         Ok(())
                     }
                     Err(ke) => fail_ser(c, &mut inner_err, ke),
@@ -2443,7 +2409,7 @@ impl ImporterSession {
                 let s = c.read_str()?;
                 match parse_decimal_nat(s.as_str()) {
                     Some(nl) => {
-                        expr_built = Some(self.env.exprs.intern_nat(nl));
+                        expr_built = Some(intern_nat_expr(&mut self.env.exprs, nl));
                         Ok(())
                     }
                     None => fail_ser(c, &mut inner_err, kerr("invalid natVal decimal string")),
@@ -2451,7 +2417,7 @@ impl ImporterSession {
             }
             "strVal" => {
                 let s = c.read_str()?;
-                expr_built = Some(self.env.exprs.intern_str(s.as_str()));
+                expr_built = Some(intern_str_expr(&mut self.env.exprs, s.as_str()));
                 Ok(())
             }
             "const" => match self.parse_expr_const(c) {
@@ -2617,7 +2583,7 @@ impl ImporterSession {
         })
         .map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))?;
         let n = name.ok_or_else(|| kerr("missing const.name"))?;
-        let e = self.env.exprs.mk_const(&self.env.levels, n, &us);
+        let e = mk_const(&mut self.env.exprs, &self.env.levels, n, &us);
         self.scratch_levels = us;
         Ok(e)
     }
@@ -2629,7 +2595,8 @@ impl ImporterSession {
             "fn" => func: opt_expr,
             "arg" => arg: opt_expr,
         )?;
-        Ok(self.env.exprs.mk_app(
+        Ok(mk_app(
+            &mut self.env.exprs,
             func.ok_or_else(|| kerr("missing app.fn"))?,
             arg.ok_or_else(|| kerr("missing app.arg"))?,
         ))
@@ -2654,9 +2621,9 @@ impl ImporterSession {
         let t = ty.ok_or_else(|| kerr("missing binder.type"))?;
         let b = body.ok_or_else(|| kerr("missing binder.body"))?;
         Ok(if is_pi {
-            self.env.exprs.mk_pi(n, bi, t, b)
+            mk_pi(&mut self.env.exprs, n, bi, t, b)
         } else {
-            self.env.exprs.mk_lam(n, bi, t, b)
+            mk_lam(&mut self.env.exprs, n, bi, t, b)
         })
     }
 
@@ -2674,7 +2641,8 @@ impl ImporterSession {
             "nondep" => nondep: bool,
         )?;
         let _ = nondep;
-        Ok(self.env.exprs.mk_let(
+        Ok(mk_let(
+            &mut self.env.exprs,
             name.unwrap_or(0),
             ty.ok_or_else(|| kerr("missing letE.type"))?,
             val.ok_or_else(|| kerr("missing letE.value"))?,
@@ -2691,7 +2659,8 @@ impl ImporterSession {
             "idx" => idx: opt_u32,
             "struct" => s: opt_expr,
         )?;
-        Ok(self.env.exprs.mk_proj(
+        Ok(mk_proj(
+            &mut self.env.exprs,
             sname.ok_or_else(|| kerr("missing proj.typeName"))?,
             idx.ok_or_else(|| kerr("missing proj.idx"))?,
             s.ok_or_else(|| kerr("missing proj.struct"))?,
@@ -2805,7 +2774,7 @@ impl ImporterSession {
     }
 
     fn compute_expr_dep(&mut self, eid: ExprId, here: u32) -> u32 {
-        let ent = self.env.exprs.entry(eid);
+        let ent = self.env.exprs.entries[eid as usize];
         match ent.w0 & 0xF {
             3 => self.dep_rec.on_const(&self.env, ent.w1, here),
             4..=6 => self.dep_rec.on_pair(&self.wf_cache, ent.w1, ent.w2, here),
@@ -3440,24 +3409,26 @@ fn prune_deferred_cone(env: &Environment, deferred: &mut Vec<DeferredBody>, requ
             }
         }
         while let Some(eid) = estack.pop() {
-            let ent = env.exprs.entry(eid);
+            let ent = env.exprs.entries[eid as usize];
             match (ent.w0 & 0xF) as u8 {
-                crate::expr::TAG_CONST => push_c(ent.w1, &mut seen_const, &mut cstack),
-                crate::expr::TAG_APP | crate::expr::TAG_LAM | crate::expr::TAG_PI => {
+                crate::syntax::expr::TAG_CONST => push_c(ent.w1, &mut seen_const, &mut cstack),
+                crate::syntax::expr::TAG_APP
+                | crate::syntax::expr::TAG_LAM
+                | crate::syntax::expr::TAG_PI => {
                     push_e(ent.w1, &mut seen_expr, &mut estack);
                     push_e(ent.w2, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_LET => {
+                crate::syntax::expr::TAG_LET => {
                     push_e(ent.w1, &mut seen_expr, &mut estack);
                     push_e(ent.w2, &mut seen_expr, &mut estack);
                     push_e(ent.w3, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_PROJ => {
+                crate::syntax::expr::TAG_PROJ => {
                     push_c(ent.w1, &mut seen_const, &mut cstack);
                     push_e(ent.w3, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_NAT => push_c(env.wk.nat, &mut seen_const, &mut cstack),
-                crate::expr::TAG_STR => {
+                crate::syntax::expr::TAG_NAT => push_c(env.wk.nat, &mut seen_const, &mut cstack),
+                crate::syntax::expr::TAG_STR => {
                     let w = &env.wk;
                     for nm in [
                         w.nat,
@@ -3884,7 +3855,7 @@ impl ImporterSession {
     ) -> Result<(u64, u64), KernelError> {
         use std::sync::Condvar;
         let t_start = Instant::now();
-        self.env.exprs.set_bulk_import(true);
+        set_bulk_import(&mut self.env.exprs, true);
         let num_chunks = file_len.div_ceil(SCAN_CHUNK);
         let max_ahead = (scanners * 4).max(8);
         struct Pipe {
@@ -4116,7 +4087,7 @@ pub(crate) fn load_bytes(
     let est = (records.len() / 56).clamp(64, 64_000_000);
     let mut session = ImporterSession::start(syntax, est, est * 2);
     if syntax.is_some() {
-        session.env.exprs.set_bulk_import(false);
+        set_bulk_import(&mut session.env.exprs, false);
     }
     let report = session.ingest_ndjson_mode(records, opts, syntax.is_none())?;
     session.env.ensure_expr_intern_ready();
@@ -4330,9 +4301,9 @@ mod tests {
     #[test]
     fn parallel_errors_follow_declaration_order_across_tiers() {
         let mut env = Environment::new();
-        let zero = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+        let zero = mk_sort(&mut env.exprs, &env.levels, LEVEL_ZERO);
         let succ = intern_level_succ(&mut env.levels, LEVEL_ZERO);
-        let one = env.exprs.mk_sort(&env.levels, succ);
+        let one = mk_sort(&mut env.exprs, &env.levels, succ);
         let ns = intern_name_str(&mut env.names, 0, "Errors");
         let deferred: Vec<_> = (0..420)
             .map(|i| DeferredBody {

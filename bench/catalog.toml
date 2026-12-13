@@ -57,7 +57,7 @@ description = "Lexing, parsing, DeclSigMeta-guided lowering, certifying solvers,
 
 [[operations]]
 id = "lk_resugar_lift"
-label = "Direct-on-ExprArena DAG Resugar & Lift"
+label = "Direct-on-ExprBank DAG Resugar & Lift"
 reference = "leanker"
 unit = "items"
 primary_display = "throughput"

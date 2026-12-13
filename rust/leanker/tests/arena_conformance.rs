@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Integration conformance test target.
 
+use leanker::syntax::{mk_app, mk_bvar, mk_const, mk_lam, mk_pi};
 use std::fs;
 use std::path::Path;
 
@@ -215,24 +216,24 @@ fn wasm_budget_512kib_stack_handles_50k_deep_terms() {
             let mut env = sess.env;
             let p_name = leanker::syntax::intern_dotted_name(&mut env.names, "P");
             let wrap_name = leanker::syntax::intern_dotted_name(&mut env.names, "wrap");
-            let p_const = env.exprs.mk_const(&env.levels, p_name, &[]);
-            let p_to_p = env.exprs.mk_pi(0, BinderInfo::Default, p_const, p_const);
-            let wrap_c = env.exprs.mk_const(&env.levels, wrap_name, &[]);
+            let p_const = mk_const(&mut env.exprs, &env.levels, p_name, &[]);
+            let p_to_p = mk_pi(&mut env.exprs, 0, BinderInfo::Default, p_const, p_const);
+            let wrap_c = mk_const(&mut env.exprs, &env.levels, wrap_name, &[]);
 
-            let b0 = env.exprs.mk_bvar(0);
-            let mut cur = env.exprs.mk_lam(0, BinderInfo::Default, p_const, b0);
+            let b0 = mk_bvar(&mut env.exprs, 0);
+            let mut cur = mk_lam(&mut env.exprs, 0, BinderInfo::Default, p_const, b0);
             for _ in 0..25_000 {
-                let w1 = env.exprs.mk_app(wrap_c, cur);
-                let w2 = env.exprs.mk_app(w1, b0);
-                cur = env.exprs.mk_lam(0, BinderInfo::Default, p_const, w2);
+                let w1 = mk_app(&mut env.exprs, wrap_c, cur);
+                let w2 = mk_app(&mut env.exprs, w1, b0);
+                cur = mk_lam(&mut env.exprs, 0, BinderInfo::Default, p_const, w2);
             }
 
-            let id_fn = env.exprs.mk_lam(0, BinderInfo::Default, p_const, b0);
+            let id_fn = mk_lam(&mut env.exprs, 0, BinderInfo::Default, p_const, b0);
             let mut chain_a = id_fn;
             let mut chain_b = id_fn;
             for _ in 0..25_000 {
-                chain_a = env.exprs.mk_app(wrap_c, chain_a);
-                chain_b = env.exprs.mk_app(wrap_c, chain_b);
+                chain_a = mk_app(&mut env.exprs, wrap_c, chain_a);
+                chain_b = mk_app(&mut env.exprs, wrap_c, chain_b);
             }
 
             env.seal_shared();
@@ -260,9 +261,9 @@ fn s0_syntax_nat_free_functions_preserve_canonical_karatsuba_and_alloc_bounds() 
     };
 
     assert_eq!(nat_from_u32_limbs(&[0, 0, 0, 0]), NatLit::ZERO);
-    assert_eq!(nat_from_u32_limbs(&[7, 0, 0, 0]), NatLit::Small(7));
+    assert_eq!(nat_from_u32_limbs(&[7, 0, 0, 0]), NatLit::from_u64(7));
 
-    let u64_max = NatLit::Small(u64::MAX);
+    let u64_max = NatLit::from_u64(u64::MAX);
     let two_64 = nat_succ(&u64_max);
     assert_eq!(nat_pred(&two_64), Some(u64_max.clone()));
     assert_eq!(nat_pred(&NatLit::ZERO), None);
@@ -273,36 +274,47 @@ fn s0_syntax_nat_free_functions_preserve_canonical_karatsuba_and_alloc_bounds() 
 
     // Cross the 32-limb (2,048-bit) Karatsuba threshold and verify exact Knuth-D inversion.
     let big_a = nat_add(
-        &nat_shl(&NatLit::Small(0x9E37_79B9_7F4A_7C15), &NatLit::Small(2300)).unwrap(),
+        &nat_shl(
+            &NatLit::from_u64(0x9E37_79B9_7F4A_7C15),
+            &NatLit::from_u64(2300),
+        )
+        .unwrap(),
         &parse_decimal_nat("1234567890123456789012345678901234567890123456789").unwrap(),
     );
     let big_b = nat_add(
-        &nat_shl(&NatLit::Small(0xD1B5_4A32_D192_ED03), &NatLit::Small(2117)).unwrap(),
-        &NatLit::Small(99_999_989),
+        &nat_shl(
+            &NatLit::from_u64(0xD1B5_4A32_D192_ED03),
+            &NatLit::from_u64(2117),
+        )
+        .unwrap(),
+        &NatLit::from_u64(99_999_989),
     );
     let prod = nat_mul(&big_a, &big_b);
-    let rem_seed = NatLit::Small(42_424_242);
+    let rem_seed = NatLit::from_u64(42_424_242);
     let dividend = nat_add(&prod, &rem_seed);
     let (q, r) = nat_div_rem(&dividend, &big_b);
     assert_eq!(q, big_a);
     assert_eq!(r, rem_seed);
     assert_eq!(nat_sub(&dividend, &rem_seed), prod);
-    assert_eq!(nat_sub(&NatLit::Small(5), &NatLit::Small(9)), NatLit::ZERO);
+    assert_eq!(
+        nat_sub(&NatLit::from_u64(5), &NatLit::from_u64(9)),
+        NatLit::ZERO
+    );
 
     // Bitwise & shift round-trip + Euclidean GCD + anti-OOM MAX_ALLOC_BITS guard.
     assert_eq!(
         nat_shr(
-            &nat_shl(&big_a, &NatLit::Small(73)).unwrap(),
-            &NatLit::Small(73)
+            &nat_shl(&big_a, &NatLit::from_u64(73)).unwrap(),
+            &NatLit::from_u64(73)
         ),
         big_a
     );
     let xored = nat_bitwise(&big_a, &big_b, |x, y| x ^ y);
     assert_eq!(nat_bitwise(&xored, &big_b, |x, y| x ^ y), big_a);
     assert_eq!(
-        nat_gcd(&NatLit::Small(1071), &NatLit::Small(462)),
-        NatLit::Small(21)
+        nat_gcd(&NatLit::from_u64(1071), &NatLit::from_u64(462)),
+        NatLit::from_u64(21)
     );
-    assert!(nat_pow(&NatLit::Small(2), &NatLit::Small(1 << 27)).is_none());
-    assert!(nat_shl(&NatLit::ONE, &NatLit::Small((1 << 26) + 1)).is_none());
+    assert!(nat_pow(&NatLit::from_u64(2), &NatLit::from_u64(1 << 27)).is_none());
+    assert!(nat_shl(&NatLit::ONE, &NatLit::from_u64((1 << 26) + 1)).is_none());
 }

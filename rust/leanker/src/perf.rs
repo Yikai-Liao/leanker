@@ -51,13 +51,13 @@ impl Default for FlowStats {
     }
 }
 
-/// Compile-time (`--features tc-stats`) `ValueBank` neutral interning and cache-reset ledger.
+/// Compile-time (`--features tc-stats`) `ValBank` neutral interning and cache-reset ledger.
 #[cfg(feature = "tc-stats")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BankStats {
-    /// `[closed, open]` `Val::Neu` hash-consing probes.
+    /// `[closed, open]` `ValView::Neu` hash-consing probes.
     pub neu_probes: [u64; 2],
-    /// `[closed, open]` `Val::Neu` hash-consing hits.
+    /// `[closed, open]` `ValView::Neu` hash-consing hits.
     pub neu_hits: [u64; 2],
     /// Spine `ValId` words copied on neutral allocation misses.
     pub spine_words_copied: u64,
@@ -99,7 +99,7 @@ pub struct TcCounters {
     /// Compile-time Kirchhoff flow-conserved boundary counters.
     #[cfg(feature = "tc-stats")]
     pub flow: FlowStats,
-    /// Compile-time `ValueBank` neutral interning and reset counters.
+    /// Compile-time `ValBank` neutral interning and reset counters.
     #[cfg(feature = "tc-stats")]
     pub bank: BankStats,
 }

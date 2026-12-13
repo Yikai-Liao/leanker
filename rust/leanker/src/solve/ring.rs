@@ -12,13 +12,13 @@ use std::collections::HashMap;
 
 use super::project_ring_class;
 
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
 use crate::syntax::LevelId;
 use crate::tc::ScopedTcSession;
+use crate::{BinderInfo, ExprId, OpenExprView as ExprView};
 
 type PolyId = u32;
 
@@ -1383,17 +1383,17 @@ impl RingEngine<'_, '_> {
             || sig
                 .get(slot_idx)
                 .is_some_and(|p| p.bi != BinderInfo::Default)
-            || matches!(self.tc.tc.exprs.kind(cur_ty), ExprKind::Pi(_, _, d, _) if matches!(self.tc.tc.exprs.kind(d), ExprKind::Sort(_)) || (d != self.ctx.ty && self.resolve_lemma_inst(d).is_some()))
+            || matches!(self.tc.tc.exprs.view(cur_ty), ExprView::Pi(_, _, d, _) if matches!(self.tc.tc.exprs.view(d), ExprView::Sort(_)) || (d != self.ctx.ty && self.resolve_lemma_inst(d).is_some()))
         {
             cur_ty = self.tc.whnf_open(cur_ty).ok()?;
-            let ExprKind::Pi(_, raw_bi, dom, body) = self.tc.tc.exprs.kind(cur_ty) else {
+            let ExprView::Pi(_, raw_bi, dom, body) = self.tc.tc.exprs.view(cur_ty) else {
                 break;
             };
             let bi = sig.get(slot_idx).map_or(raw_bi, |p| p.bi);
             slot_idx += 1;
             let arg = match bi {
                 BinderInfo::Implicit | BinderInfo::StrictImplicit => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
+                    if matches!(self.tc.tc.exprs.view(dom), ExprView::Sort(_)) {
                         self.ctx.ty
                     } else if exp_idx < explicit_args.len() {
                         let a = explicit_args[exp_idx];
@@ -1405,7 +1405,7 @@ impl RingEngine<'_, '_> {
                 }
                 BinderInfo::InstImplicit => self.resolve_lemma_inst(dom)?,
                 BinderInfo::Default => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
+                    if matches!(self.tc.tc.exprs.view(dom), ExprView::Sort(_)) {
                         self.ctx.ty
                     } else if dom != self.ctx.ty
                         && let Some(inst) = self.resolve_lemma_inst(dom)
@@ -1429,7 +1429,7 @@ impl RingEngine<'_, '_> {
     fn resolve_lemma_inst(&mut self, dom: ExprId) -> Option<ExprId> {
         let mut args = Vec::new();
         let head = self.tc.tc.exprs.unfold_apps(dom, &mut args);
-        let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(head) else {
+        let ExprView::Const(cid, _) = self.tc.tc.exprs.view(head) else {
             return None;
         };
         let cls = crate::syntax::format_name(&self.tc.tc.env.names, cid);

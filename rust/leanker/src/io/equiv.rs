@@ -8,10 +8,14 @@ use std::path::{Path, PathBuf};
 use flexser::JsonCursor;
 
 use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
-use crate::expr::{ExprId, ExprKind};
 use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
 use crate::lang::CompiledDecl;
 use crate::olean::decode_olean_path_decls;
+use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_level_slice, expr_nat, expr_str, expr_struct_eq, expr_view,
+    intern_nat_expr, intern_str_expr, mk_app, mk_bvar, mk_const, mk_lam, mk_let, mk_pi, mk_proj,
+    mk_sort,
+};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, LevelView, NameBank, NameId, NameView, format_name, intern_level_imax,
     intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
@@ -323,7 +327,7 @@ fn def_eq_typed(env: &mut Environment, a: ExprId, b: ExprId) -> bool {
 
 /// Checks binder-name-agnostic structural alpha-equivalence over [`ExprId`] DAGs.
 pub fn is_alpha_eq(env: &Environment, a: ExprId, b: ExprId) -> bool {
-    env.exprs.struct_eq(a, b)
+    expr_struct_eq(&env.exprs, a, b)
 }
 
 struct Xfer<'a> {
@@ -407,16 +411,19 @@ impl Xfer<'_> {
         if let Some(&c) = memo.get(&eid) {
             return Ok(c);
         }
-        let built = match self.src.exprs.kind(eid) {
-            ExprKind::BVar(i) => self.dst.exprs.mk_bvar(i),
-            ExprKind::FVar(f) => self.dst.exprs.mk_fvar(f),
-            ExprKind::Sort(u) => {
+        let built = match expr_view(&self.src.exprs, eid) {
+            ExprView::BVar(i) => mk_bvar(&mut self.dst.exprs, i),
+            ExprView::Sort(u) => {
                 let du = self.level(u, params);
-                self.dst.exprs.mk_sort(&self.dst.levels, du)
+                mk_sort(&mut self.dst.exprs, &self.dst.levels, du)
             }
-            ExprKind::NatVal(nid) => self.dst.exprs.intern_nat(self.src.exprs.nat(nid).clone()),
-            ExprKind::StrVal(sid) => self.dst.exprs.intern_str(self.src.exprs.string(sid)),
-            ExprKind::Const(cname, sl) => {
+            ExprView::NatVal(nid) => {
+                intern_nat_expr(&mut self.dst.exprs, expr_nat(&self.src.exprs, nid).clone())
+            }
+            ExprView::StrVal(sid) => {
+                intern_str_expr(&mut self.dst.exprs, expr_str(&self.src.exprs, sid))
+            }
+            ExprView::Const(cname, sl) => {
                 let dc = Self::name(&self.src.names, cname, &mut self.dst.names);
                 let di = self.dst.get(dc).cloned().ok_or_else(|| {
                     format!(
@@ -430,38 +437,32 @@ impl Xfer<'_> {
                     result?;
                     self.verified.insert(cname);
                 }
-                let lvls: Vec<LevelId> = self
-                    .src
-                    .exprs
-                    .level_slice(sl)
+                let lvls: Vec<LevelId> = expr_level_slice(&self.src.exprs, sl)
                     .iter()
                     .map(|&l| self.level(l, params))
                     .collect();
-                self.dst.exprs.mk_const(&self.dst.levels, dc, &lvls)
+                mk_const(&mut self.dst.exprs, &self.dst.levels, dc, &lvls)
             }
-            ExprKind::App(a, b) | ExprKind::Lam(_, _, a, b) | ExprKind::Pi(_, _, a, b) => {
+            ExprView::App(a, b) | ExprView::Lam(_, _, a, b) | ExprView::Pi(_, _, a, b) => {
                 let (a, b) = (self.expr(a, params, memo)?, self.expr(b, params, memo)?);
-                match self.src.exprs.kind(eid) {
-                    ExprKind::App(..) => self.dst.exprs.mk_app(a, b),
-                    ExprKind::Lam(_, bi, _, _) => self.dst.exprs.mk_lam(0, bi, a, b),
-                    _ => self
-                        .dst
-                        .exprs
-                        .mk_pi(0, crate::expr::BinderInfo::Default, a, b),
+                match expr_view(&self.src.exprs, eid) {
+                    ExprView::App(..) => mk_app(&mut self.dst.exprs, a, b),
+                    ExprView::Lam(_, bi, _, _) => mk_lam(&mut self.dst.exprs, 0, bi, a, b),
+                    _ => mk_pi(&mut self.dst.exprs, 0, BinderInfo::Default, a, b),
                 }
             }
-            ExprKind::Let(_, t, v, b) => {
+            ExprView::Let(_, t, v, b) => {
                 let (dt, dv, db) = (
                     self.expr(t, params, memo)?,
                     self.expr(v, params, memo)?,
                     self.expr(b, params, memo)?,
                 );
-                self.dst.exprs.mk_let(0, dt, dv, db)
+                mk_let(&mut self.dst.exprs, 0, dt, dv, db)
             }
-            ExprKind::Proj(sn, idx, s) => {
+            ExprView::Proj(sn, idx, s) => {
                 let dn = Self::name(&self.src.names, sn, &mut self.dst.names);
                 let ds = self.expr(s, params, memo)?;
-                self.dst.exprs.mk_proj(dn, idx, ds)
+                mk_proj(&mut self.dst.exprs, dn, idx, ds)
             }
         };
         memo.insert(eid, built);

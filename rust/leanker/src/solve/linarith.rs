@@ -12,13 +12,13 @@
 
 use std::collections::BTreeSet;
 
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_const_open, mk_eq_mp, mk_eq_refl, mk_eq_symm, open_hyps, prove_ring,
 };
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId};
 use crate::tc::ScopedTcSession;
+use crate::{BinderInfo, ExprId, OpenExprView as ExprView};
 
 const MAX_FM_ROWS: usize = 512;
 
@@ -194,8 +194,8 @@ impl<'a, 'env> LinEngine<'a, 'env> {
     }
 
     fn capture_pred_head(&mut self, kind: IneqKind, prop_e: ExprId) {
-        if let ExprKind::App(f1, _) = self.tc.tc.exprs.kind(prop_e)
-            && let ExprKind::App(pred_fn, _) = self.tc.tc.exprs.kind(f1)
+        if let ExprView::App(f1, _) = self.tc.tc.exprs.view(prop_e)
+            && let ExprView::App(pred_fn, _) = self.tc.tc.exprs.view(f1)
         {
             match kind {
                 IneqKind::Le if self.le_pred.is_none() => self.le_pred = Some(pred_fn),
@@ -1003,7 +1003,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         let lo_ty = self.tc.infer_open(lo).ok()?;
         let mut a = Vec::new();
         let h = self.tc.tc.exprs.unfold_apps(lo_ty, &mut a);
-        let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(h) else {
+        let ExprView::Const(cid, _) = self.tc.tc.exprs.view(h) else {
             return None;
         };
         let src = crate::syntax::format_name(&self.tc.tc.env.names, cid);
@@ -1093,17 +1093,17 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             || sig
                 .get(slot_idx)
                 .is_some_and(|p| p.bi != BinderInfo::Default)
-            || matches!(self.tc.tc.exprs.kind(cur_ty), ExprKind::Pi(_, _, d, _) if matches!(self.tc.tc.exprs.kind(d), ExprKind::Sort(_)) || (d != self.ctx.ty && self.resolve_order_inst_arg(d).is_some()))
+            || matches!(self.tc.tc.exprs.view(cur_ty), ExprView::Pi(_, _, d, _) if matches!(self.tc.tc.exprs.view(d), ExprView::Sort(_)) || (d != self.ctx.ty && self.resolve_order_inst_arg(d).is_some()))
         {
             cur_ty = self.tc.whnf_open(cur_ty).ok()?;
-            let ExprKind::Pi(_, raw_bi, dom, body) = self.tc.tc.exprs.kind(cur_ty) else {
+            let ExprView::Pi(_, raw_bi, dom, body) = self.tc.tc.exprs.view(cur_ty) else {
                 break;
             };
             let bi = sig.get(slot_idx).map_or(raw_bi, |p| p.bi);
             slot_idx += 1;
             let arg = match bi {
                 BinderInfo::Implicit | BinderInfo::StrictImplicit => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
+                    if matches!(self.tc.tc.exprs.view(dom), ExprView::Sort(_)) {
                         self.ctx.ty
                     } else if idx < explicit_args.len() {
                         let a = explicit_args[idx];
@@ -1115,7 +1115,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                 }
                 BinderInfo::InstImplicit => self.resolve_order_inst_arg(dom)?,
                 BinderInfo::Default => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
+                    if matches!(self.tc.tc.exprs.view(dom), ExprView::Sort(_)) {
                         self.ctx.ty
                     } else if dom != self.ctx.ty
                         && let Some(inst) = self.resolve_order_inst_arg(dom)
@@ -1139,7 +1139,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
     fn resolve_order_inst_arg(&mut self, dom: ExprId) -> Option<ExprId> {
         let mut a = Vec::new();
         let h = self.tc.tc.exprs.unfold_apps(dom, &mut a);
-        let ExprKind::Const(cid, _) = self.tc.tc.exprs.kind(h) else {
+        let ExprView::Const(cid, _) = self.tc.tc.exprs.view(h) else {
             return None;
         };
         let cls = crate::syntax::format_name(&self.tc.tc.env.names, cid);
@@ -1220,7 +1220,7 @@ fn match_ineq_raw(
 ) -> Option<(IneqKind, ExprId, ExprId, ExprId)> {
     let mut args = Vec::new();
     let head = tc.tc.exprs.unfold_apps(e, &mut args);
-    let ExprKind::Const(cname, _) = tc.tc.exprs.kind(head) else {
+    let ExprView::Const(cname, _) = tc.tc.exprs.view(head) else {
         return None;
     };
     let hstr = crate::syntax::format_name(&tc.tc.env.names, cname);
@@ -1258,7 +1258,7 @@ fn detect_carrier_from_hyps(
             return Some(ty);
         }
         if let Some((_, ty, _, _)) = as_eq_open(tc, h.ty)
-            && !matches!(tc.tc.exprs.kind(ty), ExprKind::Sort(_))
+            && !matches!(tc.tc.exprs.view(ty), ExprView::Sort(_))
         {
             return Some(ty);
         }

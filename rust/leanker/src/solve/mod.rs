@@ -14,12 +14,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::env::Environment;
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view,
     lookup_dotted_name,
 };
 use crate::tc::ScopedTcSession;
+use crate::{BinderInfo, ExprId, OpenExprView as ExprView};
 
 pub use linarith::prove_linarith;
 pub use ring::prove_ring;
@@ -121,7 +121,7 @@ fn match_eq_raw(
     if args.len() != 3 {
         return None;
     }
-    let ExprKind::Const(cname, sl) = tc.tc.exprs.kind(head) else {
+    let ExprView::Const(cname, sl) = tc.tc.exprs.view(head) else {
         return None;
     };
     if lookup_const(tc.tc.env, "Eq") != Some(cname) {
@@ -401,8 +401,8 @@ impl AlgebraicCtx {
             LevelView::Succ(inner) => inner,
             _ => LEVEL_ZERO,
         };
-        let carrier_name = match tc.tc.exprs.kind(ty) {
-            ExprKind::Const(cname, _) => Some(format_name(&tc.tc.env.names, cname)),
+        let carrier_name = match tc.tc.exprs.view(ty) {
+            ExprView::Const(cname, _) => Some(format_name(&tc.tc.env.names, cname)),
             _ => None,
         };
 
@@ -507,14 +507,14 @@ impl AlgebraicCtx {
     }
 
     pub(crate) fn classify(&mut self, tc: &mut ScopedTcSession<'_>, e: ExprId) -> AlgNode {
-        match tc.tc.exprs.kind(e) {
-            ExprKind::NatVal(nid) => {
+        match tc.tc.exprs.view(e) {
+            ExprView::NatVal(nid) => {
                 if let Some(v) = tc.tc.exprs.nat(nid).as_u64() {
                     return AlgNode::Const(v as i128);
                 }
                 return AlgNode::Atom(e);
             }
-            ExprKind::Let(_, _, val, body) => {
+            ExprView::Let(_, _, val, body) => {
                 let unfolded = if let Some(&u) = self.let_cache.get(&e) {
                     u
                 } else {
@@ -524,7 +524,7 @@ impl AlgebraicCtx {
                 };
                 return AlgNode::Let(unfolded);
             }
-            ExprKind::Const(cname, _) if format_name(&tc.tc.env.names, cname) == "Nat.zero" => {
+            ExprView::Const(cname, _) if format_name(&tc.tc.env.names, cname) == "Nat.zero" => {
                 return AlgNode::Const(0);
             }
             _ => {}
@@ -532,7 +532,7 @@ impl AlgebraicCtx {
 
         let mut args = Vec::new();
         let head = tc.tc.exprs.unfold_apps(e, &mut args);
-        let ExprKind::Const(cname, _) = tc.tc.exprs.kind(head) else {
+        let ExprView::Const(cname, _) = tc.tc.exprs.view(head) else {
             return AlgNode::Atom(e);
         };
         let hname = format_name(&tc.tc.env.names, cname);
@@ -650,11 +650,11 @@ impl AlgebraicCtx {
 }
 
 pub(crate) fn extract_nat_u64(tc: &ScopedTcSession<'_>, e: ExprId) -> Option<u64> {
-    match tc.tc.exprs.kind(e) {
-        ExprKind::NatVal(nid) => tc.tc.exprs.nat(nid).as_u64(),
-        ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == "Nat.zero" => Some(0),
-        ExprKind::App(f, a) => {
-            if let ExprKind::Const(c, _) = tc.tc.exprs.kind(f)
+    match tc.tc.exprs.view(e) {
+        ExprView::NatVal(nid) => tc.tc.exprs.nat(nid).as_u64(),
+        ExprView::Const(c, _) if format_name(&tc.tc.env.names, c) == "Nat.zero" => Some(0),
+        ExprView::App(f, a) => {
+            if let ExprView::Const(c, _) = tc.tc.exprs.view(f)
                 && format_name(&tc.tc.env.names, c) == "Nat.succ"
             {
                 return extract_nat_u64(tc, a).map(|k| k + 1);
@@ -671,7 +671,7 @@ pub(crate) fn extract_raw_or_ofnat(tc: &mut ScopedTcSession<'_>, e: ExprId) -> O
     }
     let mut args = Vec::new();
     let h = tc.tc.exprs.unfold_apps(e, &mut args);
-    if let ExprKind::Const(c, _) = tc.tc.exprs.kind(h)
+    if let ExprView::Const(c, _) = tc.tc.exprs.view(h)
         && format_name(&tc.tc.env.names, c) == "OfNat.ofNat"
         && let [_, raw_k, _] = args.as_slice()
     {
@@ -811,7 +811,7 @@ fn build_scalar_lit(
     k: u64,
 ) -> Option<ExprId> {
     if carrier_name == Some("Nat") {
-        let raw = tc.tc.exprs.intern_nat(NatLit::Small(k));
+        let raw = tc.tc.exprs.intern_nat(NatLit::from_u64(k));
         if let (Some(ofnat_id), Some(inst_id)) = (
             lookup_const(tc.tc.env, "OfNat.ofNat"),
             lookup_const(tc.tc.env, "instOfNatNat"),
@@ -833,7 +833,7 @@ fn build_scalar_lit(
     }
 
     let ofnat_id = lookup_const(tc.tc.env, "OfNat.ofNat")?;
-    let raw_k = tc.tc.exprs.intern_nat(NatLit::Small(k));
+    let raw_k = tc.tc.exprs.intern_nat(NatLit::from_u64(k));
     let ofnat = tc.tc.mk_const(ofnat_id, &[u]);
     if k == 0 {
         let z = cr

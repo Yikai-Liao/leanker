@@ -2,8 +2,8 @@
 
 //! Bidirectional expression, operator, HOAS binder, and certifying solver lowering for `lk`.
 
+use crate::env::OpenExprView;
 use crate::env::{ConstantInfo, DeclKind, Safety};
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::lang::lower::{LocalSlot, LowerCtx, lk_attr_name};
 use crate::lang::parser::{BinOp, CallArg, Expr, UnaryOp};
 use crate::lang::synth::{
@@ -14,6 +14,10 @@ use crate::solve::{
     HypEntry, linarith::prove_linarith, prove_refl, ring::prove_ring, simp::prove_simp,
 };
 use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_view, intern_nat_expr, intern_str_expr, loose_bvar_range,
+    mk_bvar, mk_proj, unfold_apps,
+};
+use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, NatLit, format_name, intern_dotted_name,
     intern_level_imax, intern_level_max, intern_level_param, intern_level_succ, intern_name_str,
     lookup_dotted_name, parse_decimal_nat,
@@ -21,12 +25,12 @@ use crate::syntax::{
 
 impl<'a> LowerCtx<'a> {
     fn try_carrier_prim(&mut self, ty: ExprId, sfx: &str, args: &[ExprId]) -> Option<ExprId> {
-        let ExprKind::Const(cid, _) = self.env.exprs.kind(ty) else {
+        let ExprView::Const(cid, _) = expr_view(&self.env.exprs, ty) else {
             return None;
         };
         let prim = format!("{}.{sfx}", format_name(&self.env.names, cid));
         let f = self.mk_const_dotted(&prim, &[]).ok()?;
-        Some(self.env.exprs.mk_app_many(f, args))
+        Some(self.mk_app_many(f, args))
     }
 
     pub(super) fn lower_level(&mut self, ast: &Expr) -> Result<LevelId, CompileError> {
@@ -94,11 +98,11 @@ impl<'a> LowerCtx<'a> {
         if let Some((self_id, _)) = self.self_ind_type
             && cid == self_id
         {
-            return self.env.exprs.mk_const(&self.env.levels, cid, &[]);
+            return self.mk_const(cid, &[]);
         }
         let n = self.env.get(cid).map_or(0, |i| i.level_params.len());
         let zeros = vec![LEVEL_ZERO; n];
-        self.env.exprs.mk_const(&self.env.levels, cid, &zeros)
+        self.mk_const(cid, &zeros)
     }
 
     pub(super) fn resolve_head_method(
@@ -108,8 +112,8 @@ impl<'a> LowerCtx<'a> {
         sp: Span,
     ) -> Result<NameId, CompileError> {
         let mut tmp = Vec::new();
-        let syn_head = self.env.exprs.unfold_apps(base_ty_bvar, &mut tmp);
-        if let ExprKind::Const(hcid, _) = self.env.exprs.kind(syn_head) {
+        let syn_head = unfold_apps(&self.env.exprs, base_ty_bvar, &mut tmp);
+        if let ExprView::Const(hcid, _) = expr_view(&self.env.exprs, syn_head) {
             let cand = intern_name_str(&mut self.env.names, hcid, attr);
             if self.env.contains(cand) {
                 return Ok(cand);
@@ -120,7 +124,7 @@ impl<'a> LowerCtx<'a> {
             let w = sess.whnf_open(open).ok()?;
             let mut a = Vec::new();
             let h = sess.tc.exprs.unfold_apps(w, &mut a);
-            if let ExprKind::Const(hcid, _) = sess.tc.exprs.kind(h) {
+            if let OpenExprView::Const(hcid, _) = sess.tc.exprs.view(h) {
                 Some(hcid)
             } else {
                 None
@@ -151,22 +155,22 @@ impl<'a> LowerCtx<'a> {
             }
             Expr::IntLit(dec, sp) => {
                 if let Some(exp) = expected_ty
-                    && !matches!(self.env.exprs.kind(exp), ExprKind::Sort(_))
+                    && !matches!(expr_view(&self.env.exprs, exp), ExprView::Sort(_))
                 {
                     let nat_opt = lookup_dotted_name(&self.env.names, "Nat");
-                    if !matches!(self.env.exprs.kind(exp), ExprKind::Const(c, _) if Some(c) == nat_opt)
+                    if !matches!(expr_view(&self.env.exprs, exp), ExprView::Const(c, _) if Some(c) == nat_opt)
                     {
                         return self.build_ofnat_for_type(exp, dec, *sp);
                     }
                 }
                 self.build_nat_ofnat(dec, *sp)
             }
-            Expr::StrLit(s, _) => Ok(self.env.exprs.intern_str(s)),
+            Expr::StrLit(s, _) => Ok(intern_str_expr(&mut self.env.exprs, s)),
             Expr::Attr { base, attr, span } => {
                 if let Some(tag) = lk_attr_name(ast) {
                     return match tag {
-                        "prop" | "Prop" => Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO)),
-                        "Type" | "type_" => Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ONE)),
+                        "prop" | "Prop" => Ok(self.mk_sort(LEVEL_ZERO)),
+                        "Type" | "type_" => Ok(self.mk_sort(LEVEL_ONE)),
                         "nat" | "Nat" => self.mk_const_dotted("Nat", &[]),
                         "int" | "Int" | "int_" => self.mk_const_dotted("Int", &[]),
                         other => Err(CompileError::new(
@@ -181,12 +185,12 @@ impl<'a> LowerCtx<'a> {
                 let base_e = self.lower_expr_expected(base, None)?;
                 let base_ty = self.infer_type_bvar(base_e, *span)?;
                 let mut targs = Vec::new();
-                let syn_head = self.env.exprs.unfold_apps(base_ty, &mut targs);
-                if let ExprKind::Const(scid, _) = self.env.exprs.kind(syn_head)
+                let syn_head = unfold_apps(&self.env.exprs, base_ty, &mut targs);
+                if let ExprView::Const(scid, _) = expr_view(&self.env.exprs, syn_head)
                     && let Some((_, _, fnames)) = self.mstate.ind_reg.structs.get(&scid)
                     && let Some(fidx) = fnames.iter().position(|n| n == attr)
                 {
-                    return Ok(self.env.exprs.mk_proj(scid, fidx as u32, base_e));
+                    return Ok(mk_proj(&mut self.env.exprs, scid, fidx as u32, base_e));
                 }
                 let mcid = self.resolve_head_method(base_ty, attr, *span)?;
                 self.apply_const_callable(mcid, None, &[base_e], &[], *span)
@@ -203,12 +207,12 @@ impl<'a> LowerCtx<'a> {
                         for idx in indices {
                             lvls.push(self.lower_level(idx)?);
                         }
-                        return Ok(self.env.exprs.mk_const(&self.env.levels, cid, &lvls));
+                        return Ok(self.mk_const(cid, &lvls));
                     }
                     let mut c = self.const_default_levels(cid);
                     for idx in indices {
                         let a = self.lower_expr_expected(idx, None)?;
-                        c = self.env.exprs.mk_app(c, a);
+                        c = self.mk_app(c, a);
                     }
                     return Ok(c);
                 }
@@ -232,7 +236,7 @@ impl<'a> LowerCtx<'a> {
                     self.push_binder(params[0].clone(), nid, BinderInfo::Default, dom);
                     let b_e = self.lower_expr_expected(body, Some(cod))?;
                     self.pop_binder(saved);
-                    return Ok(self.env.exprs.mk_lam(nid, BinderInfo::Default, dom, b_e));
+                    return Ok(self.mk_lam(nid, BinderInfo::Default, dom, b_e));
                 }
                 Err(CompileError::new(
                     Some(*span),
@@ -254,7 +258,7 @@ impl<'a> LowerCtx<'a> {
                     def_depth,
                 } if bname == name => {
                     let idx = self.depth - 1 - *def_depth;
-                    return Ok(self.env.exprs.mk_bvar(idx));
+                    return Ok(mk_bvar(&mut self.env.exprs, idx));
                 }
                 LocalSlot::DagAlias {
                     name: aname,
@@ -264,8 +268,8 @@ impl<'a> LowerCtx<'a> {
                     let e = *expr;
                     let dd = *def_depth;
                     return Ok(
-                        if self.depth > dd && self.env.exprs.loose_bvar_range(e) > 0 {
-                            self.env.exprs.lift_loose_bvars(e, 0, self.depth - dd)
+                        if self.depth > dd && loose_bvar_range(&self.env.exprs, e) > 0 {
+                            self.lift_bvars(e, 0, self.depth - dd)
                         } else {
                             e
                         },
@@ -277,7 +281,7 @@ impl<'a> LowerCtx<'a> {
         if let Some((self_id, _)) = self.self_ind_type
             && format_name(&self.env.names, self_id) == name
         {
-            return Ok(self.env.exprs.mk_const(&self.env.levels, self_id, &[]));
+            return Ok(self.mk_const(self_id, &[]));
         }
         match name {
             "bool" => return self.mk_const_dotted("Bool", &[]),
@@ -309,13 +313,13 @@ impl<'a> LowerCtx<'a> {
             if let Some((self_id, _)) = self.self_ind_type
                 && cid == self_id
             {
-                let mut cur = self.env.exprs.mk_const(&self.env.levels, cid, &[]);
+                let mut cur = self.mk_const(cid, &[]);
                 for a in args {
                     let CallArg::Pos(ae) = a else {
                         return Err(CompileError::new(Some(sp), "unexpected keyword arg"));
                     };
                     let v = self.lower_expr_expected(ae, None)?;
-                    cur = self.env.exprs.mk_app(cur, v);
+                    cur = self.mk_app(cur, v);
                 }
                 return Ok(cur);
             }
@@ -350,7 +354,10 @@ impl<'a> LowerCtx<'a> {
             // 2. Check scalar carrier conversion `T(n)` via `@Nat.cast`.
             if let [CallArg::Pos(arg_ast)] = args
                 && let Some(info) = self.env.get(cid).cloned()
-                && !matches!(self.env.exprs.kind(info.ty), ExprKind::Pi(_, _, _, _))
+                && !matches!(
+                    expr_view(&self.env.exprs, info.ty),
+                    ExprView::Pi(_, _, _, _)
+                )
                 && info.level_params.is_empty()
             {
                 let ty_e = self.const_default_levels(cid);
@@ -364,7 +371,7 @@ impl<'a> LowerCtx<'a> {
                     let u_ty = pred_level(&self.env.levels, u_sort);
                     let ncast = self.resolve_named_class_bvar("NatCast", ty_e, u_ty, sp)?;
                     let cast_fn = self.mk_const_dotted("Nat.cast", &[u_ty])?;
-                    return Ok(self.env.exprs.mk_app_many(cast_fn, &[ty_e, ncast, val_e]));
+                    return Ok(self.mk_app_many(cast_fn, &[ty_e, ncast, val_e]));
                 }
             }
 
@@ -424,7 +431,7 @@ impl<'a> LowerCtx<'a> {
             let cur_ty = self.infer_type_bvar(cur, sp)?;
             let dom_opt = self.extract_pi_domain_bvar(cur_ty, sp).ok();
             let a_e = self.lower_expr_expected(a_ast, dom_opt)?;
-            cur = self.env.exprs.mk_app(cur, a_e);
+            cur = self.mk_app(cur, a_e);
         }
         Ok(cur)
     }
@@ -452,7 +459,7 @@ impl<'a> LowerCtx<'a> {
         let frames = self.binder_frames.clone();
         let using = self.using_dicts.clone();
         let cur_depth = self.depth;
-        self.env.with_scoped_tc(|sess| {
+        self.env.with_scoped_expr(|sess| {
             let mut hyps_bvar: Vec<HypEntry> = Vec::new();
             for (idx, frame) in frames.iter().enumerate() {
                 let dom_open = sess.open_bvars(frame.ty);
@@ -525,9 +532,9 @@ impl<'a> LowerCtx<'a> {
         if !self.env.contains(todo_id) {
             let u_nm = intern_name_str(&mut self.env.names, 0, "u");
             let u_lvl = intern_level_param(&mut self.env.levels, u_nm);
-            let sort_u = self.env.exprs.mk_sort(&self.env.levels, u_lvl);
-            let b0 = self.env.exprs.mk_bvar(0);
-            let ty = self.env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, b0);
+            let sort_u = self.mk_sort(u_lvl);
+            let b0 = mk_bvar(&mut self.env.exprs, 0);
+            let ty = self.mk_pi(0, BinderInfo::Implicit, sort_u, b0);
             self.env
                 .insert(ConstantInfo {
                     name: todo_id,
@@ -541,11 +548,8 @@ impl<'a> LowerCtx<'a> {
             self.const_masks.insert(todo_id, TODO_HOLE_BIT);
         }
         self.mstate.has_todo_holes = true;
-        let c = self
-            .env
-            .exprs
-            .mk_const(&self.env.levels, todo_id, &[u_sort]);
-        Ok(self.env.exprs.mk_app(c, goal_ty))
+        let c = self.mk_const(todo_id, &[u_sort]);
+        Ok(self.mk_app(c, goal_ty))
     }
 
     fn lower_lk_call(
@@ -578,20 +582,12 @@ impl<'a> LowerCtx<'a> {
                 let idx = s
                     .parse::<u32>()
                     .map_err(|_| CompileError::new(Some(sp), "bvar overflow"))?;
-                Ok(self.env.exprs.mk_bvar(idx))
+                Ok(mk_bvar(&mut self.env.exprs, idx))
             }
-            "fvar" => {
-                let [Expr::IntLit(s, _)] = pos.as_slice() else {
-                    return Err(CompileError::new(
-                        Some(sp),
-                        "`lk._raw.fvar(id)` expects int",
-                    ));
-                };
-                let id = s
-                    .parse::<u32>()
-                    .map_err(|_| CompileError::new(Some(sp), "fvar overflow"))?;
-                Ok(self.env.exprs.mk_fvar(id))
-            }
+            "fvar" => Err(CompileError::new(
+                Some(sp),
+                "`lk._raw.fvar` is forbidden in closed De Bruijn syntax",
+            )),
             "sort" => {
                 let [lvl_ast] = pos.as_slice() else {
                     return Err(CompileError::new(
@@ -600,7 +596,7 @@ impl<'a> LowerCtx<'a> {
                     ));
                 };
                 let lid = self.lower_level(lvl_ast)?;
-                Ok(self.env.exprs.mk_sort(&self.env.levels, lid))
+                Ok(self.mk_sort(lid))
             }
             "nat_lit" => {
                 let dec = match pos.as_slice() {
@@ -609,13 +605,13 @@ impl<'a> LowerCtx<'a> {
                 };
                 let nl = parse_decimal_nat(dec)
                     .ok_or_else(|| CompileError::new(Some(sp), "invalid decimal nat_lit"))?;
-                Ok(self.env.exprs.intern_nat(nl))
+                Ok(intern_nat_expr(&mut self.env.exprs, nl))
             }
             "str_lit" => {
                 let [Expr::StrLit(s, _)] = pos.as_slice() else {
                     return Err(CompileError::new(Some(sp), "bad `str_lit` arg"));
                 };
-                Ok(self.env.exprs.intern_str(s))
+                Ok(intern_str_expr(&mut self.env.exprs, s))
             }
             "const" => {
                 let (cname, lvls_ast) = match pos.as_slice() {
@@ -641,7 +637,7 @@ impl<'a> LowerCtx<'a> {
                         lvec.push(self.lower_level(l_ast)?);
                     }
                 }
-                Ok(self.env.exprs.mk_const(&self.env.levels, nid, &lvec))
+                Ok(self.mk_const(nid, &lvec))
             }
             "app" | "apply" => {
                 if pos.len() < 2 {
@@ -653,7 +649,7 @@ impl<'a> LowerCtx<'a> {
                 let mut cur = self.lower_expr_expected(pos[0], None)?;
                 for a_ast in &pos[1..] {
                     let a = self.lower_expr_expected(a_ast, None)?;
-                    cur = self.env.exprs.mk_app(cur, a);
+                    cur = self.mk_app(cur, a);
                 }
                 Ok(cur)
             }
@@ -666,7 +662,7 @@ impl<'a> LowerCtx<'a> {
                     .map_err(|_| CompileError::new(Some(sp), "proj idx overflow"))?;
                 let nid = intern_dotted_name(&mut self.env.names, sname);
                 let se = self.lower_expr_expected(s_ast, None)?;
-                Ok(self.env.exprs.mk_proj(nid, idx, se))
+                Ok(mk_proj(&mut self.env.exprs, nid, idx, se))
             }
             "raw_lam" | "raw_pi" => {
                 let is_pi = method == "raw_pi";
@@ -688,9 +684,9 @@ impl<'a> LowerCtx<'a> {
                 let dom = self.lower_expr_expected(dom_ast, None)?;
                 let body = self.lower_expr_expected(body_ast, None)?;
                 Ok(if is_pi {
-                    self.env.exprs.mk_pi(nid, bi, dom, body)
+                    self.mk_pi(nid, bi, dom, body)
                 } else {
-                    self.env.exprs.mk_lam(nid, bi, dom, body)
+                    self.mk_lam(nid, bi, dom, body)
                 })
             }
             "raw_let" => {
@@ -705,7 +701,7 @@ impl<'a> LowerCtx<'a> {
                 let ty = self.lower_expr_expected(ty_ast, None)?;
                 let val = self.lower_expr_expected(val_ast, None)?;
                 let body = self.lower_expr_expected(body_ast, None)?;
-                Ok(self.env.exprs.mk_let(nid, ty, val, body))
+                Ok(self.mk_let(nid, ty, val, body))
             }
             "forall" | "forall_implicit" | "forall_inst" => {
                 let mut bi = match method {
@@ -773,7 +769,7 @@ impl<'a> LowerCtx<'a> {
                 self.push_binder(pname.clone(), nid, BinderInfo::Default, ty);
                 let b_e = self.lower_expr_expected(body, None)?;
                 self.pop_binder(saved);
-                Ok(self.env.exprs.mk_let(nid, ty, val, b_e))
+                Ok(self.mk_let(nid, ty, val, b_e))
             }
             "implies" => {
                 let [p_ast, q_ast] = pos.as_slice() else {
@@ -784,8 +780,8 @@ impl<'a> LowerCtx<'a> {
                 };
                 let p = self.lower_expr_expected(p_ast, None)?;
                 let q = self.lower_expr_expected(q_ast, None)?;
-                let q_lifted = self.env.exprs.lift_loose_bvars(q, 0, 1);
-                Ok(self.env.exprs.mk_pi(0, BinderInfo::Default, p, q_lifted))
+                let q_lifted = self.lift_bvars(q, 0, 1);
+                Ok(self.mk_pi(0, BinderInfo::Default, p, q_lifted))
             }
             "exists" => {
                 let [dom_ast, lam_ast] = pos.as_slice() else {
@@ -799,7 +795,7 @@ impl<'a> LowerCtx<'a> {
                 let pred =
                     self.lower_hoas_binder(false, BinderInfo::Default, None, dom_ast, lam_ast, sp)?;
                 let ex_c = self.mk_const_dotted("Exists", &[u])?;
-                Ok(self.env.exprs.mk_app_many(ex_c, &[dom, pred]))
+                Ok(self.mk_app_many(ex_c, &[dom, pred]))
             }
             "nat" => {
                 let [arg] = pos.as_slice() else {
@@ -851,24 +847,24 @@ impl<'a> LowerCtx<'a> {
         let body_e = self.lower_expr_expected(body, None)?;
         self.pop_binder(saved);
         Ok(if is_pi {
-            self.env.exprs.mk_pi(nid, bi, dom, body_e)
+            self.mk_pi(nid, bi, dom, body_e)
         } else {
-            self.env.exprs.mk_lam(nid, bi, dom, body_e)
+            self.mk_lam(nid, bi, dom, body_e)
         })
     }
 
     fn build_nat_ofnat(&mut self, dec: &str, sp: Span) -> Result<ExprId, CompileError> {
         let nl = parse_decimal_nat(dec)
             .ok_or_else(|| CompileError::new(Some(sp), "invalid integer literal"))?;
-        let raw_lit = self.env.exprs.intern_nat(nl);
+        let raw_lit = intern_nat_expr(&mut self.env.exprs, nl);
         if let Some(inst_id) = lookup_dotted_name(&self.env.names, "instOfNatNat")
             && self.env.contains(inst_id)
         {
             let nat_ty = self.mk_const_dotted("Nat", &[])?;
-            let inst_fn = self.env.exprs.mk_const(&self.env.levels, inst_id, &[]);
-            let inst = self.env.exprs.mk_app(inst_fn, raw_lit);
+            let inst_fn = self.mk_const(inst_id, &[]);
+            let inst = self.mk_app(inst_fn, raw_lit);
             let ofnat = self.mk_const_dotted("OfNat.ofNat", &[LEVEL_ZERO])?;
-            Ok(self.env.exprs.mk_app_many(ofnat, &[nat_ty, raw_lit, inst]))
+            Ok(self.mk_app_many(ofnat, &[nat_ty, raw_lit, inst]))
         } else {
             Ok(raw_lit)
         }
@@ -885,34 +881,32 @@ impl<'a> LowerCtx<'a> {
             .map_err(|_| CompileError::new(Some(sp), "OfNat literal overflow"))?;
         let u_sort = self.infer_sort_bvar(ty_bvar, sp)?;
         let u_ty = pred_level(&self.env.levels, u_sort);
-        let raw_k = self.env.exprs.intern_nat(NatLit::Small(k));
+        let raw_k = intern_nat_expr(&mut self.env.exprs, NatLit::from_u64(k));
         let ofnat = self.mk_const_dotted("OfNat.ofNat", &[u_ty])?;
         let inst = match k {
             0 => {
                 let z = self.resolve_named_class_bvar("Zero", ty_bvar, u_ty, sp)?;
                 let to0 = self.mk_const_dotted("Zero.toOfNat0", &[u_ty])?;
-                self.env.exprs.mk_app_many(to0, &[ty_bvar, z])
+                self.mk_app_many(to0, &[ty_bvar, z])
             }
             1 => {
                 let o = self.resolve_named_class_bvar("One", ty_bvar, u_ty, sp)?;
                 let to1 = self.mk_const_dotted("One.toOfNat1", &[u_ty])?;
-                self.env.exprs.mk_app_many(to1, &[ty_bvar, o])
+                self.mk_app_many(to1, &[ty_bvar, o])
             }
             _ => {
                 let km1 = self.build_nat_ofnat(&(k - 1).to_string(), sp)?;
                 let km2 = self.build_nat_ofnat(&(k - 2).to_string(), sp)?;
                 let nz_succ = self.mk_const_dotted("Nat.instNeZeroSucc", &[])?;
-                let nz_pf = self.env.exprs.mk_app(nz_succ, km2);
+                let nz_pf = self.mk_app(nz_succ, km2);
                 let alt_hadd = self.mk_const_dotted("Nat.instAtLeastTwoHAddOfNat", &[])?;
-                let alt_pf = self.env.exprs.mk_app_many(alt_hadd, &[km1, nz_pf]);
+                let alt_pf = self.mk_app_many(alt_hadd, &[km1, nz_pf]);
                 let ncast = self.resolve_named_class_bvar("NatCast", ty_bvar, u_ty, sp)?;
                 let inst_alt = self.mk_const_dotted("instOfNatAtLeastTwo", &[u_ty])?;
-                self.env
-                    .exprs
-                    .mk_app_many(inst_alt, &[ty_bvar, raw_k, ncast, alt_pf])
+                self.mk_app_many(inst_alt, &[ty_bvar, raw_k, ncast, alt_pf])
             }
         };
-        Ok(self.env.exprs.mk_app_many(ofnat, &[ty_bvar, raw_k, inst]))
+        Ok(self.mk_app_many(ofnat, &[ty_bvar, raw_k, inst]))
     }
 
     pub(super) fn resolve_named_class_bvar(
@@ -923,8 +917,8 @@ impl<'a> LowerCtx<'a> {
         sp: Span,
     ) -> Result<ExprId, CompileError> {
         let cls_c = self.mk_const_dotted(class_name, &[u_ty])?;
-        let target_bvar = self.env.exprs.mk_app(cls_c, carrier_ty_bvar);
-        self.run_in_open_tc(|sess, using_dicts, cur_depth| {
+        let target_bvar = self.mk_app(cls_c, carrier_ty_bvar);
+        self.run_in_open_tc_expr(|sess, using_dicts, cur_depth| {
             let target_open = sess.open_bvars(target_bvar);
             let inst_open = resolve_instance_open(sess, using_dicts, cur_depth, target_open, sp)?;
             Ok(sess.close_to_bvars(inst_open))
@@ -941,22 +935,22 @@ impl<'a> LowerCtx<'a> {
         match op {
             UnaryOp::Pos => self.lower_expr_expected(operand_ast, expected_ty),
             UnaryOp::Not => {
-                let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                let prop_sort = self.mk_sort(LEVEL_ZERO);
                 let e = self.lower_expr_expected(operand_ast, Some(prop_sort))?;
                 let not_c = self.mk_const_dotted("Not", &[])?;
-                Ok(self.env.exprs.mk_app(not_c, e))
+                Ok(self.mk_app(not_c, e))
             }
             UnaryOp::Neg => {
                 let e = self.lower_expr_expected(operand_ast, expected_ty)?;
                 let ty = match expected_ty {
-                    Some(t) if !matches!(self.env.exprs.kind(t), ExprKind::Sort(_)) => t,
+                    Some(t) if !matches!(expr_view(&self.env.exprs, t), ExprView::Sort(_)) => t,
                     _ => self.infer_type_bvar(e, sp)?,
                 };
                 let u_sort = self.infer_sort_bvar(ty, sp)?;
                 let u_ty = pred_level(&self.env.levels, u_sort);
                 let inst = self.resolve_named_class_bvar("Neg", ty, u_ty, sp)?;
                 let neg_fn = self.mk_const_dotted("Neg.neg", &[u_ty])?;
-                Ok(self.env.exprs.mk_app_many(neg_fn, &[ty, inst, e]))
+                Ok(self.mk_app_many(neg_fn, &[ty, inst, e]))
             }
         }
     }
@@ -981,8 +975,8 @@ impl<'a> LowerCtx<'a> {
             let lhs = self.lower_expr_expected(lhs_ast, Some(ty))?;
             Ok((lhs, rhs, ty))
         } else {
-            let hint =
-                expected_ty.filter(|&t| !matches!(self.env.exprs.kind(t), ExprKind::Sort(_)));
+            let hint = expected_ty
+                .filter(|&t| !matches!(expr_view(&self.env.exprs, t), ExprView::Sort(_)));
             let lhs = self.lower_expr_expected(lhs_ast, hint)?;
             let ty = match hint {
                 Some(t) => t,
@@ -1003,12 +997,12 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<ExprId, CompileError> {
         match op {
             BinOp::Or | BinOp::And => {
-                let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                let prop_sort = self.mk_sort(LEVEL_ZERO);
                 let lhs = self.lower_expr_expected(lhs_ast, Some(prop_sort))?;
                 let rhs = self.lower_expr_expected(rhs_ast, Some(prop_sort))?;
                 let cname = if op == BinOp::Or { "Or" } else { "And" };
                 let c = self.mk_const_dotted(cname, &[])?;
-                Ok(self.env.exprs.mk_app_many(c, &[lhs, rhs]))
+                Ok(self.mk_app_many(c, &[lhs, rhs]))
             }
             BinOp::Eq | BinOp::Ne => {
                 let (lhs, rhs, ty) =
@@ -1016,12 +1010,12 @@ impl<'a> LowerCtx<'a> {
                 let u = self.infer_sort_bvar(ty, sp)?;
                 let head = if op == BinOp::Eq { "Eq" } else { "Ne" };
                 if let Ok(c) = self.mk_const_dotted(head, &[u]) {
-                    Ok(self.env.exprs.mk_app_many(c, &[ty, lhs, rhs]))
+                    Ok(self.mk_app_many(c, &[ty, lhs, rhs]))
                 } else {
                     let eq_c = self.mk_const_dotted("Eq", &[u])?;
-                    let eq_e = self.env.exprs.mk_app_many(eq_c, &[ty, lhs, rhs]);
+                    let eq_e = self.mk_app_many(eq_c, &[ty, lhs, rhs]);
                     let not_c = self.mk_const_dotted("Not", &[])?;
-                    Ok(self.env.exprs.mk_app(not_c, eq_e))
+                    Ok(self.mk_app(not_c, eq_e))
                 }
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
@@ -1045,7 +1039,7 @@ impl<'a> LowerCtx<'a> {
                     self.mk_const_dotted(op_nm, &[u_ty]),
                     self.resolve_named_class_bvar(cls, ty, u_ty, sp),
                 ) {
-                    return Ok(self.env.exprs.mk_app_many(f, &[ty, inst, l, r]));
+                    return Ok(self.mk_app_many(f, &[ty, inst, l, r]));
                 }
                 if let Some(app) = self.try_carrier_prim(ty, prim_sfx, &[l, r]) {
                     return Ok(app);
@@ -1072,11 +1066,8 @@ impl<'a> LowerCtx<'a> {
                     self.mk_const_dotted(h_inst_nm, &[u_ty]),
                     self.resolve_named_class_bvar(base_cls, ty, u_ty, sp),
                 ) {
-                    let hinst = self.env.exprs.mk_app_many(ih, &[ty, binst]);
-                    return Ok(self
-                        .env
-                        .exprs
-                        .mk_app_many(hop, &[ty, ty, ty, hinst, lhs, rhs]));
+                    let hinst = self.mk_app_many(ih, &[ty, binst]);
+                    return Ok(self.mk_app_many(hop, &[ty, ty, ty, hinst, lhs, rhs]));
                 }
                 if let Some(app) = self.try_carrier_prim(ty, prim_sfx, &[lhs, rhs]) {
                     return Ok(app);
@@ -1087,8 +1078,8 @@ impl<'a> LowerCtx<'a> {
                 ))
             }
             BinOp::Pow => {
-                let hint =
-                    expected_ty.filter(|&t| !matches!(self.env.exprs.kind(t), ExprKind::Sort(_)));
+                let hint = expected_ty
+                    .filter(|&t| !matches!(expr_view(&self.env.exprs, t), ExprView::Sort(_)));
                 let lhs = self.lower_expr_expected(lhs_ast, hint)?;
                 let ty = match hint {
                     Some(t) => t,
@@ -1099,20 +1090,17 @@ impl<'a> LowerCtx<'a> {
                 let u_sort = self.infer_sort_bvar(ty, sp)?;
                 let u_ty = pred_level(&self.env.levels, u_sort);
                 let pow_cls = self.mk_const_dotted("Pow", &[u_ty, LEVEL_ZERO])?;
-                let pow_target = self.env.exprs.mk_app_many(pow_cls, &[ty, nat_ty]);
+                let pow_target = self.mk_app_many(pow_cls, &[ty, nat_ty]);
                 if let (Ok(hpow), Ok(ih)) = (
                     self.mk_const_dotted("HPow.hPow", &[u_ty, LEVEL_ZERO, u_ty]),
                     self.mk_const_dotted("instHPow", &[u_ty, LEVEL_ZERO]),
-                ) && let Ok(pinst) = self.run_in_open_tc(|sess, using_dicts, cur_depth| {
+                ) && let Ok(pinst) = self.run_in_open_tc_expr(|sess, using_dicts, cur_depth| {
                     let t_open = sess.open_bvars(pow_target);
                     let io = resolve_instance_open(sess, using_dicts, cur_depth, t_open, sp)?;
                     Ok::<_, CompileError>(sess.close_to_bvars(io))
                 }) {
-                    let hinst = self.env.exprs.mk_app_many(ih, &[ty, nat_ty, pinst]);
-                    return Ok(self
-                        .env
-                        .exprs
-                        .mk_app_many(hpow, &[ty, nat_ty, ty, hinst, lhs, rhs]));
+                    let hinst = self.mk_app_many(ih, &[ty, nat_ty, pinst]);
+                    return Ok(self.mk_app_many(hpow, &[ty, nat_ty, ty, hinst, lhs, rhs]));
                 }
                 if let Some(app) = self.try_carrier_prim(ty, "pow", &[lhs, rhs]) {
                     return Ok(app);

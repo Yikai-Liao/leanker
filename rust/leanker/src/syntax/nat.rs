@@ -4,13 +4,14 @@
 //!
 //! Stratum: `S0 syntax` (Soundness TCB).
 //! Authority & invariants:
-//! - Canonical value uniqueness: values `< 2^64` are always `NatLit::Small(u64)`; values `>= 2^64`
-//!   are `NatLit::Big(Box<[u64]>)` with `len >= 2` and non-zero most-significant limb, making
-//!   derived `PartialEq` and `Hash` bijective with mathematical equality for `stria` interning.
+//! - Canonical value uniqueness: [`NatLit`] seals its private representation so values `< 2^64`
+//!   are always `NatRepr::Small(u64)` and values `>= 2^64` are `NatRepr::Big(Box<[u64]>)` with
+//!   `len >= 2` and non-zero most-significant limb, making derived `PartialEq` and `Hash`
+//!   provably bijective with mathematical equality across the entire crate.
 //! - Allocation totality: `nat_pow` and `nat_shl` enforce `MAX_ALLOC_BITS` (`2^26` bits = 8 MiB)
 //!   and return `None` when exceeded so adversarial `2 ^ (2 ^ 60)` terms remain unreduced neutrals.
 //! - Pure Paradigm P3: zero `thread_local!`, zero `Cell`, zero `Arc`; `NatLit` carries only
-//!   `const fn` scalar projections while all operations are stateless free functions.
+//!   `const fn` constructors and scalar projections while all operations are stateless functions.
 
 use std::cmp::Ordering;
 
@@ -18,35 +19,43 @@ use std::cmp::Ordering;
 // reduction to 8 MiB (2^26 bits), matching Lean 4's anti-OOM kernel reduction guard.
 const MAX_ALLOC_BITS: u64 = 1 << 26;
 
-/// Canonical arbitrary-precision natural number literal in `S0 syntax`.
-///
-/// INVARIANT: `Big(limbs)` always satisfies `limbs.len() >= 2` and `*limbs.last() != Some(&0)`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum NatLit {
-    /// Unboxed single-limb natural (`0..=u64::MAX`).
+enum NatRepr {
     Small(u64),
-    /// Canonical little-endian multi-limb natural (`>= 2^64`).
     Big(Box<[u64]>),
 }
 
+/// Canonical arbitrary-precision natural number literal in `S0 syntax`.
+///
+/// INVARIANT: `NatRepr::Big(limbs)` is sealed private and always satisfies `limbs.len() >= 2`
+/// and `*limbs.last() != Some(&0)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NatLit(NatRepr);
+
 impl NatLit {
     /// Additive identity (`0`).
-    pub const ZERO: Self = Self::Small(0);
+    pub const ZERO: Self = Self::from_u64(0);
     /// Multiplicative identity (`1`).
-    pub const ONE: Self = Self::Small(1);
+    pub const ONE: Self = Self::from_u64(1);
+
+    /// Constructs a canonical single-limb natural number literal (`0..=u64::MAX`).
+    #[inline]
+    pub const fn from_u64(v: u64) -> Self {
+        Self(NatRepr::Small(v))
+    }
 
     /// Returns `true` iff this literal equals `0`.
     #[inline]
     pub const fn is_zero(&self) -> bool {
-        matches!(self, Self::Small(0))
+        matches!(self.0, NatRepr::Small(0))
     }
 
     /// Projects this literal to `u64` when `< 2^64`.
     #[inline]
     pub const fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Small(v) => Some(*v),
-            Self::Big(_) => None,
+        match self.0 {
+            NatRepr::Small(v) => Some(v),
+            NatRepr::Big(_) => None,
         }
     }
 }
@@ -92,30 +101,30 @@ fn canon_limbs(mut limbs: Vec<u64>) -> NatLit {
         limbs.pop();
     }
     match limbs.len() {
-        0 => NatLit::Small(0),
-        1 => NatLit::Small(limbs[0]),
-        _ => NatLit::Big(limbs.into_boxed_slice()),
+        0 => NatLit::ZERO,
+        1 => NatLit::from_u64(limbs[0]),
+        _ => NatLit(NatRepr::Big(limbs.into_boxed_slice())),
     }
 }
 
 #[inline]
 fn view_limbs<'a>(n: &'a NatLit, scratch: &'a mut [u64; 1]) -> &'a [u64] {
-    match n {
-        NatLit::Small(0) => &[],
-        NatLit::Small(v) => {
+    match &n.0 {
+        NatRepr::Small(0) => &[],
+        NatRepr::Small(v) => {
             scratch[0] = *v;
             scratch
         }
-        NatLit::Big(b) => b,
+        NatRepr::Big(b) => b,
     }
 }
 
 #[inline]
 fn bit_len(n: &NatLit) -> u64 {
-    match n {
-        NatLit::Small(0) => 0,
-        NatLit::Small(v) => 64 - u64::from(v.leading_zeros()),
-        NatLit::Big(b) => {
+    match &n.0 {
+        NatRepr::Small(0) => 0,
+        NatRepr::Small(v) => 64 - u64::from(v.leading_zeros()),
+        NatRepr::Big(b) => {
             ((b.len() - 1) as u64) * 64 + 64 - u64::from(b[b.len() - 1].leading_zeros())
         }
     }
@@ -137,7 +146,7 @@ pub fn parse_decimal_nat(s: &str) -> Option<NatLit> {
         return None;
     }
     if let Ok(v) = s.parse::<u64>() {
-        return Some(NatLit::Small(v));
+        return Some(NatLit::from_u64(v));
     }
     let mut limbs = Vec::with_capacity(s.len() / 19 + 2);
     for chunk in s.as_bytes().chunks(19) {
@@ -159,11 +168,11 @@ pub fn parse_decimal_nat(s: &str) -> Option<NatLit> {
 /// Compares two canonical natural literals in total mathematical order.
 #[inline]
 pub fn nat_cmp(lhs: &NatLit, rhs: &NatLit) -> Ordering {
-    match (lhs, rhs) {
-        (NatLit::Small(a), NatLit::Small(b)) => a.cmp(b),
-        (NatLit::Small(_), NatLit::Big(_)) => Ordering::Less,
-        (NatLit::Big(_), NatLit::Small(_)) => Ordering::Greater,
-        (NatLit::Big(a), NatLit::Big(b)) => a
+    match (&lhs.0, &rhs.0) {
+        (NatRepr::Small(a), NatRepr::Small(b)) => a.cmp(b),
+        (NatRepr::Small(_), NatRepr::Big(_)) => Ordering::Less,
+        (NatRepr::Big(_), NatRepr::Small(_)) => Ordering::Greater,
+        (NatRepr::Big(a), NatRepr::Big(b)) => a
             .len()
             .cmp(&b.len())
             .then_with(|| a.iter().rev().cmp(b.iter().rev())),
@@ -173,8 +182,8 @@ pub fn nat_cmp(lhs: &NatLit, rhs: &NatLit) -> Ordering {
 /// Computes `n + 1`.
 #[inline]
 pub fn nat_succ(n: &NatLit) -> NatLit {
-    match n {
-        NatLit::Small(v) if *v < u64::MAX => NatLit::Small(*v + 1),
+    match n.0 {
+        NatRepr::Small(v) if v < u64::MAX => NatLit::from_u64(v + 1),
         _ => nat_add(n, &NatLit::ONE),
     }
 }
@@ -182,21 +191,21 @@ pub fn nat_succ(n: &NatLit) -> NatLit {
 /// Computes exact `n - 1` when `n > 0`, or returns `None` at `0` (for `Nat.succ` pattern inversion).
 #[inline]
 pub fn nat_pred(n: &NatLit) -> Option<NatLit> {
-    match n {
-        NatLit::Small(0) => None,
-        NatLit::Small(v) => Some(NatLit::Small(*v - 1)),
-        NatLit::Big(_) => Some(nat_sub(n, &NatLit::ONE)),
+    match n.0 {
+        NatRepr::Small(0) => None,
+        NatRepr::Small(v) => Some(NatLit::from_u64(v - 1)),
+        NatRepr::Big(_) => Some(nat_sub(n, &NatLit::ONE)),
     }
 }
 
 /// Computes `lhs + rhs`.
 pub fn nat_add(lhs: &NatLit, rhs: &NatLit) -> NatLit {
-    if let (NatLit::Small(a), NatLit::Small(b)) = (lhs, rhs) {
+    if let (NatRepr::Small(a), NatRepr::Small(b)) = (&lhs.0, &rhs.0) {
         let s = u128::from(*a) + u128::from(*b);
         return if s <= u128::from(u64::MAX) {
-            NatLit::Small(s as u64)
+            NatLit::from_u64(s as u64)
         } else {
-            NatLit::Big(Box::new([s as u64, 1]))
+            NatLit(NatRepr::Big(Box::new([s as u64, 1])))
         };
     }
     let (mut sa, mut sb) = ([0], [0]);
@@ -220,8 +229,8 @@ pub fn nat_sub(lhs: &NatLit, rhs: &NatLit) -> NatLit {
     if nat_cmp(lhs, rhs) != Ordering::Greater {
         return NatLit::ZERO;
     }
-    if let (NatLit::Small(a), NatLit::Small(b)) = (lhs, rhs) {
-        return NatLit::Small(a - b);
+    if let (NatRepr::Small(a), NatRepr::Small(b)) = (&lhs.0, &rhs.0) {
+        return NatLit::from_u64(a - b);
     }
     let (mut sa, mut sb) = ([0], [0]);
     let (mut out, b) = (view_limbs(lhs, &mut sa).to_vec(), view_limbs(rhs, &mut sb));
@@ -249,12 +258,12 @@ pub fn nat_mul(lhs: &NatLit, rhs: &NatLit) -> NatLit {
     if *rhs == NatLit::ONE {
         return lhs.clone();
     }
-    if let (NatLit::Small(a), NatLit::Small(b)) = (lhs, rhs) {
+    if let (NatRepr::Small(a), NatRepr::Small(b)) = (&lhs.0, &rhs.0) {
         let p = u128::from(*a) * u128::from(*b);
         return if p <= u128::from(u64::MAX) {
-            NatLit::Small(p as u64)
+            NatLit::from_u64(p as u64)
         } else {
-            NatLit::Big(Box::new([p as u64, (p >> 64) as u64]))
+            NatLit(NatRepr::Big(Box::new([p as u64, (p >> 64) as u64])))
         };
     }
     let (mut sa, mut sb) = ([0], [0]);
@@ -329,21 +338,21 @@ pub fn nat_div_rem(lhs: &NatLit, rhs: &NatLit) -> (NatLit, NatLit) {
     if rhs.is_zero() {
         return (NatLit::ZERO, lhs.clone());
     }
-    if let (NatLit::Small(a), NatLit::Small(b)) = (lhs, rhs) {
-        return (NatLit::Small(a / b), NatLit::Small(a % b));
+    if let (NatRepr::Small(a), NatRepr::Small(b)) = (&lhs.0, &rhs.0) {
+        return (NatLit::from_u64(a / b), NatLit::from_u64(a % b));
     }
     match nat_cmp(lhs, rhs) {
         Ordering::Less => return (NatLit::ZERO, lhs.clone()),
         Ordering::Equal => return (NatLit::ONE, NatLit::ZERO),
         Ordering::Greater => {}
     }
-    if let (NatLit::Big(u), NatLit::Small(d)) = (lhs, rhs) {
+    if let (NatRepr::Big(u), NatRepr::Small(d)) = (&lhs.0, &rhs.0) {
         let (d128, mut q, mut rem) = (u128::from(*d), vec![0u64; u.len()], 0u128);
         for i in (0..u.len()).rev() {
             let cur = (rem << 64) | u128::from(u[i]);
             (q[i], rem) = ((cur / d128) as u64, cur % d128);
         }
-        return (canon_limbs(q), NatLit::Small(rem as u64));
+        return (canon_limbs(q), NatLit::from_u64(rem as u64));
     }
     // Knuth TAOCP Vol. 2 §4.3.1 Algorithm D over normalized base-2^32 digits.
     let (mut sa, mut sb) = ([0], [0]);
@@ -443,11 +452,11 @@ pub fn nat_shl(lhs: &NatLit, rhs: &NatLit) -> Option<NatLit> {
     if shift == 0 {
         return Some(lhs.clone());
     }
-    if let NatLit::Small(v) = lhs
+    if let NatRepr::Small(v) = lhs.0
         && shift < 64
-        && (*v >> (64 - shift)) == 0
+        && (v >> (64 - shift)) == 0
     {
-        return Some(NatLit::Small(*v << shift));
+        return Some(NatLit::from_u64(v << shift));
     }
     let mut sa = [0];
     let a = view_limbs(lhs, &mut sa);
@@ -470,8 +479,8 @@ pub fn nat_shr_u64(lhs: &NatLit, shift: u64) -> u64 {
     if lhs.is_zero() || shift >= bit_len(lhs) {
         return 0;
     }
-    if let NatLit::Small(v) = lhs {
-        return *v >> shift;
+    if let NatRepr::Small(v) = lhs.0 {
+        return v >> shift;
     }
     let mut sa = [0];
     let a = view_limbs(lhs, &mut sa);
@@ -491,8 +500,8 @@ pub fn nat_shr(lhs: &NatLit, rhs: &NatLit) -> NatLit {
     if lhs.is_zero() || shift >= bit_len(lhs) {
         return NatLit::ZERO;
     }
-    if let NatLit::Small(v) = lhs {
-        return NatLit::Small(*v >> shift);
+    if let NatRepr::Small(v) = lhs.0 {
+        return NatLit::from_u64(v >> shift);
     }
     let mut sa = [0];
     let a = view_limbs(lhs, &mut sa);
@@ -545,8 +554,8 @@ pub fn nat_gcd(lhs: &NatLit, rhs: &NatLit) -> NatLit {
 /// Applies a limb-wise bitwise boolean operator (`land`, `lor`, `xor`).
 #[inline]
 pub fn nat_bitwise(lhs: &NatLit, rhs: &NatLit, op: impl Fn(u64, u64) -> u64) -> NatLit {
-    if let (NatLit::Small(a), NatLit::Small(b)) = (lhs, rhs) {
-        return NatLit::Small(op(*a, *b));
+    if let (NatRepr::Small(a), NatRepr::Small(b)) = (&lhs.0, &rhs.0) {
+        return NatLit::from_u64(op(*a, *b));
     }
     let (mut sa, mut sb) = ([0], [0]);
     let (a, b) = (view_limbs(lhs, &mut sa), view_limbs(rhs, &mut sb));
@@ -591,7 +600,9 @@ pub fn eval_nat_binop(lhs: &NatLit, op: NatOp, rhs: &NatLit) -> Option<Result<Na
 #[inline]
 pub fn eval_nat_pool_succ(x: Result<u64, u32>, pool: &[NatLit]) -> Result<u64, NatLit> {
     match x {
-        Ok(n) => n.checked_add(1).ok_or_else(|| nat_succ(&NatLit::Small(n))),
+        Ok(n) => n
+            .checked_add(1)
+            .ok_or_else(|| nat_succ(&NatLit::from_u64(n))),
         Err(ni) => Err(nat_succ(&pool[ni as usize])),
     }
 }
@@ -619,8 +630,8 @@ pub fn eval_nat_pool_bin(
     pool: &[NatLit],
 ) -> Option<Result<NatLit, bool>> {
     let (sl, sr) = (
-        NatLit::Small(lhs.unwrap_or(0)),
-        NatLit::Small(rhs.unwrap_or(0)),
+        NatLit::from_u64(lhs.unwrap_or(0)),
+        NatLit::from_u64(rhs.unwrap_or(0)),
     );
     let ll = lhs.map_or_else(|ni| &pool[ni as usize], |_| &sl);
     let rl = rhs.map_or_else(|ni| &pool[ni as usize], |_| &sr);

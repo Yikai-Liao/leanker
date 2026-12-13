@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Direct-on-`ExprArena` single-pass DAG resugarer and `# pyright: strict` `.pyi` stub generator.
+//! Direct-on-`ExprBank` single-pass DAG resugarer and `# pyright: strict` `.pyi` stub generator.
 //!
-//! Operates directly over [`Environment`] and [`DeclSigMeta`] without constructing a secondary IR:
+//! Operates directly over [`Environment`] and [`crate::env::DeclSigMeta`] without constructing a secondary IR:
 //! - Small structured declarations peel outer `(Pi, Lam)` telescopes using `DeclSigMeta` binder
 //!   names and emit idiomatic Python 3.12+ `lk` (`def`, `lk.param`, `lk.requires`, `==`, `~`, `&`,
 //!   `|`, `lk.implies`, `lk.forall`, `lambda`).
@@ -14,9 +14,11 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::env::{DeclKind, Environment, ParamMeta, Reducibility};
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
+use crate::syntax::{
+    BinderInfo, ExprId, ExprView, expr_level_slice, expr_nat, expr_str, expr_view, loose_bvar_range,
+};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view, lookup_dotted_name,
     nat_div_rem,
@@ -70,7 +72,7 @@ fn collect_stub_params(env: &Environment, nid: NameId, mut ty: ExprId) -> Vec<St
     let mut used = HashSet::new();
     let mut out = Vec::new();
     let mut idx = 0usize;
-    while let ExprKind::Pi(p_name, p_bi, _dom, body) = env.exprs.kind(ty) {
+    while let ExprView::Pi(p_name, p_bi, _dom, body) = expr_view(&env.exprs, ty) {
         let (nm_id, bi) = meta
             .and_then(|m| m.params.get(idx).copied())
             .map_or((p_name, p_bi), |pm| (pm.name, pm.bi));
@@ -125,8 +127,8 @@ fn try_resugar_structured_decl(
     let mut scope_names: Vec<String> = Vec::new();
     let mut param_stmts: Vec<String> = Vec::new();
     let mut idx = 0usize;
-    while let (ExprKind::Pi(pn, pbi, pdom, pbody), ExprKind::Lam(ln, lbi, ldom, lbody)) =
-        (env.exprs.kind(ty), env.exprs.kind(val))
+    while let (ExprView::Pi(pn, pbi, pdom, pbody), ExprView::Lam(ln, lbi, ldom, lbody)) =
+        (expr_view(&env.exprs, ty), expr_view(&env.exprs, val))
     {
         if pdom != ldom {
             break;
@@ -189,8 +191,8 @@ fn render_clean_expr(
     scope: &[String],
     used: &mut HashSet<String>,
 ) -> Option<String> {
-    match env.exprs.kind(u) {
-        ExprKind::BVar(idx) => {
+    match expr_view(&env.exprs, u) {
+        ExprView::BVar(idx) => {
             let d = scope.len();
             if (idx as usize) < d {
                 Some(scope[d - 1 - (idx as usize)].clone())
@@ -198,20 +200,19 @@ fn render_clean_expr(
                 None
             }
         }
-        ExprKind::FVar(_) => None,
-        ExprKind::Sort(LEVEL_ZERO) => Some("lk.Prop".to_owned()),
-        ExprKind::Sort(l) => Some(format!("lk._raw.sort({})", fmt_level(env, l))),
-        ExprKind::NatVal(nid) => Some(format!(
+        ExprView::Sort(LEVEL_ZERO) => Some("lk.Prop".to_owned()),
+        ExprView::Sort(l) => Some(format!("lk._raw.sort({})", fmt_level(env, l))),
+        ExprView::NatVal(nid) => Some(format!(
             "lk._raw.nat_lit({})",
-            fmt_nat_arg(env.exprs.nat(nid))
+            fmt_nat_arg(expr_nat(&env.exprs, nid))
         )),
-        ExprKind::StrVal(sid) => Some(format!(
+        ExprView::StrVal(sid) => Some(format!(
             "lk._raw.str_lit({})",
-            py_escape_str(env.exprs.string(sid))
+            py_escape_str(expr_str(&env.exprs, sid))
         )),
-        ExprKind::Const(name, sl) => {
+        ExprView::Const(name, sl) => {
             let nstr = py_escape_str(&format_name(&env.names, name));
-            let lvls = env.exprs.level_slice(sl);
+            let lvls = expr_level_slice(&env.exprs, sl);
             if lvls.is_empty() {
                 Some(format!("lk._raw.const({nstr})"))
             } else {
@@ -219,14 +220,14 @@ fn render_clean_expr(
                 Some(format!("lk._raw.const({nstr}, [{}])", ls.join(", ")))
             }
         }
-        ExprKind::Proj(sname, idx, s) => {
+        ExprView::Proj(sname, idx, s) => {
             let ss = render_clean_expr(env, s, scope, used)?;
             Some(format!(
                 "lk._raw.proj({}, {idx}, {ss})",
                 py_escape_str(&format_name(&env.names, sname))
             ))
         }
-        ExprKind::App(_, _) => {
+        ExprView::App(_, _) => {
             let mut args = Vec::new();
             let head = unfold_app_chain(env, u, &mut args);
             if let Some(op_s) = try_render_logical_app(env, head, &args, scope, used) {
@@ -240,9 +241,9 @@ fn render_clean_expr(
             }
             Some(format!("lk._raw.app({})", out_args.join(", ")))
         }
-        ExprKind::Pi(nm, bi, dom, body) => {
+        ExprView::Pi(nm, bi, dom, body) => {
             let ds = render_clean_expr(env, dom, scope, used)?;
-            if bi == BinderInfo::Default && env.exprs.loose_bvar_range(body) == 0 {
+            if bi == BinderInfo::Default && loose_bvar_range(&env.exprs, body) == 0 {
                 let bs = render_clean_expr(env, body, scope, used)?;
                 return Some(format!("lk.implies({ds}, {bs})"));
             }
@@ -269,7 +270,7 @@ fn render_clean_expr(
                 )),
             }
         }
-        ExprKind::Lam(nm, bi, dom, body) => {
+        ExprView::Lam(nm, bi, dom, body) => {
             let ds = render_clean_expr(env, dom, scope, used)?;
             let raw = if nm != 0 {
                 format_name(&env.names, nm)
@@ -286,7 +287,7 @@ fn render_clean_expr(
                 bi_tag(bi)
             ))
         }
-        ExprKind::Let(nm, ty, val, body) => {
+        ExprView::Let(nm, ty, val, body) => {
             let ts = render_clean_expr(env, ty, scope, used)?;
             let vs = render_clean_expr(env, val, scope, used)?;
             let raw = if nm != 0 {
@@ -313,10 +314,10 @@ fn try_render_logical_app(
     scope: &[String],
     used: &mut HashSet<String>,
 ) -> Option<String> {
-    let ExprKind::Const(cname, sl) = env.exprs.kind(head) else {
+    let ExprView::Const(cname, sl) = expr_view(&env.exprs, head) else {
         return None;
     };
-    let lvls = env.exprs.level_slice(sl);
+    let lvls = expr_level_slice(&env.exprs, sl);
     match (format_name(&env.names, cname).as_str(), args) {
         ("Not", [p]) if lvls.is_empty() => {
             Some(format!("(~{})", render_clean_expr(env, *p, scope, used)?))
@@ -346,7 +347,10 @@ fn try_render_logical_app(
 }
 
 fn is_bare_lit(env: &Environment, e: ExprId) -> bool {
-    matches!(env.exprs.kind(e), ExprKind::NatVal(_) | ExprKind::StrVal(_))
+    matches!(
+        expr_view(&env.exprs, e),
+        ExprView::NatVal(_) | ExprView::StrVal(_)
+    )
 }
 
 fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
@@ -427,10 +431,10 @@ fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
         if spine_mid.contains(&u) {
             continue;
         }
-        if let ExprKind::App(mut cur_f, _) = env.exprs.kind(u) {
+        if let ExprView::App(mut cur_f, _) = expr_view(&env.exprs, u) {
             let mut n = 1usize;
             while ref_counts.get(&cur_f).copied().unwrap_or(0) == 1
-                && let ExprKind::App(nf, _) = env.exprs.kind(cur_f)
+                && let ExprView::App(nf, _) = expr_view(&env.exprs, cur_f)
                 && n < 16
             {
                 spine_mid.insert(cur_f);
@@ -449,9 +453,9 @@ fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
         let refs = ref_counts.get(&u).copied().unwrap_or(1);
         let (py, d) = render_dag_node(env, u, &spine_mid, &table);
         let trivial = matches!(
-            env.exprs.kind(u),
-            ExprKind::BVar(_) | ExprKind::Sort(LEVEL_ZERO) | ExprKind::NatVal(_)
-        ) || matches!(env.exprs.kind(u), ExprKind::Const(_, sl) if env.exprs.level_slice(sl).is_empty());
+            expr_view(&env.exprs, u),
+            ExprView::BVar(_) | ExprView::Sort(LEVEL_ZERO) | ExprView::NatVal(_)
+        ) || matches!(expr_view(&env.exprs, u), ExprView::Const(_, sl) if expr_level_slice(&env.exprs, sl).is_empty());
         if !trivial && (refs >= 2 || d >= 6) {
             let var = format!("_t{tmp_idx}");
             tmp_idx += 1;
@@ -476,14 +480,13 @@ fn render_dag_node(
     spine_mid: &HashSet<ExprId>,
     table: &HashMap<ExprId, (String, u32)>,
 ) -> (String, u32) {
-    match env.exprs.kind(u) {
-        ExprKind::BVar(i) => (format!("lk._raw.bvar({i})"), 1),
-        ExprKind::FVar(i) => (format!("lk._raw.fvar({i})"), 1),
-        ExprKind::Sort(LEVEL_ZERO) => ("lk.Prop".to_owned(), 1),
-        ExprKind::Sort(l) => (format!("lk._raw.sort({})", fmt_level(env, l)), 2),
-        ExprKind::Const(name, sl) => {
+    match expr_view(&env.exprs, u) {
+        ExprView::BVar(i) => (format!("lk._raw.bvar({i})"), 1),
+        ExprView::Sort(LEVEL_ZERO) => ("lk.Prop".to_owned(), 1),
+        ExprView::Sort(l) => (format!("lk._raw.sort({})", fmt_level(env, l)), 2),
+        ExprView::Const(name, sl) => {
             let nstr = py_escape_str(&format_name(&env.names, name));
-            let lvls = env.exprs.level_slice(sl);
+            let lvls = expr_level_slice(&env.exprs, sl);
             if lvls.is_empty() {
                 (format!("lk._raw.const({nstr})"), 1)
             } else {
@@ -491,26 +494,32 @@ fn render_dag_node(
                 (format!("lk._raw.const({nstr}, [{}])", ls.join(", ")), 2)
             }
         }
-        ExprKind::NatVal(nid) => (
-            format!("lk._raw.nat_lit({})", fmt_nat_arg(env.exprs.nat(nid))),
+        ExprView::NatVal(nid) => (
+            format!(
+                "lk._raw.nat_lit({})",
+                fmt_nat_arg(expr_nat(&env.exprs, nid))
+            ),
             1,
         ),
-        ExprKind::StrVal(sid) => (
-            format!("lk._raw.str_lit({})", py_escape_str(env.exprs.string(sid))),
+        ExprView::StrVal(sid) => (
+            format!(
+                "lk._raw.str_lit({})",
+                py_escape_str(expr_str(&env.exprs, sid))
+            ),
             1,
         ),
-        ExprKind::App(f0, a0) => {
+        ExprView::App(f0, a0) => {
             let mut rev_args = vec![a0];
             let mut cur_f = f0;
             while spine_mid.contains(&cur_f)
-                && let ExprKind::App(nf, na) = env.exprs.kind(cur_f)
+                && let ExprView::App(nf, na) = expr_view(&env.exprs, cur_f)
             {
                 rev_args.push(na);
                 cur_f = nf;
             }
             rev_args.reverse();
-            if let ExprKind::Const(cname, sl) = env.exprs.kind(cur_f)
-                && env.exprs.level_slice(sl).is_empty()
+            if let ExprView::Const(cname, sl) = expr_view(&env.exprs, cur_f)
+                && expr_level_slice(&env.exprs, sl).is_empty()
             {
                 match (format_name(&env.names, cname).as_str(), rev_args.as_slice()) {
                     ("Not", [p]) => {
@@ -540,7 +549,7 @@ fn render_dag_node(
             }
             (format!("lk._raw.app({})", parts.join(", ")), max_d + 1)
         }
-        ExprKind::Lam(nm, bi, dom, body) => {
+        ExprView::Lam(nm, bi, dom, body) => {
             let (ds, dd) = &table[&dom];
             let (bs, bd) = &table[&body];
             (
@@ -552,7 +561,7 @@ fn render_dag_node(
                 (*dd).max(*bd) + 1,
             )
         }
-        ExprKind::Pi(nm, bi, dom, body) => {
+        ExprView::Pi(nm, bi, dom, body) => {
             let (ds, dd) = &table[&dom];
             let (bs, bd) = &table[&body];
             (
@@ -564,7 +573,7 @@ fn render_dag_node(
                 (*dd).max(*bd) + 1,
             )
         }
-        ExprKind::Let(nm, ty, val, body) => {
+        ExprView::Let(nm, ty, val, body) => {
             let (ts, td) = &table[&ty];
             let (vs, vd) = &table[&val];
             let (bs, bd) = &table[&body];
@@ -576,7 +585,7 @@ fn render_dag_node(
                 (*td).max(*vd).max(*bd) + 1,
             )
         }
-        ExprKind::Proj(sname, idx, s) => {
+        ExprView::Proj(sname, idx, s) => {
             let (ss, sd) = &table[&s];
             (
                 format!(
@@ -590,7 +599,7 @@ fn render_dag_node(
 }
 
 fn unfold_app_chain(env: &Environment, mut e: ExprId, args: &mut Vec<ExprId>) -> ExprId {
-    while let ExprKind::App(f, a) = env.exprs.kind(e) {
+    while let ExprView::App(f, a) = expr_view(&env.exprs, e) {
         args.push(a);
         e = f;
     }
@@ -614,10 +623,10 @@ fn count_dag_nodes_bounded(env: &Environment, roots: &[ExprId], limit: usize) ->
 }
 
 fn raw_children(env: &Environment, u: ExprId) -> Vec<ExprId> {
-    match env.exprs.kind(u) {
-        ExprKind::App(f, a) | ExprKind::Lam(_, _, f, a) | ExprKind::Pi(_, _, f, a) => vec![f, a],
-        ExprKind::Let(_, t, v, b) => vec![t, v, b],
-        ExprKind::Proj(_, _, s) => vec![s],
+    match expr_view(&env.exprs, u) {
+        ExprView::App(f, a) | ExprView::Lam(_, _, f, a) | ExprView::Pi(_, _, f, a) => vec![f, a],
+        ExprView::Let(_, t, v, b) => vec![t, v, b],
+        ExprView::Proj(_, _, s) => vec![s],
         _ => Vec::new(),
     }
 }
@@ -677,7 +686,7 @@ fn fmt_nat_lit(n: &NatLit) -> String {
     if let Some(v) = n.as_u64() {
         return v.to_string();
     }
-    let rad = NatLit::Small(1_000_000_000);
+    let rad = NatLit::from_u64(1_000_000_000);
     let mut cur = n.clone();
     let mut chunks = Vec::new();
     while !cur.is_zero() {

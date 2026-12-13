@@ -3,7 +3,7 @@
 //! Allocation-free byte scanners for canonical `lean4export` NDJSON `"ie"` lines
 //! during Pass-1 dependency extraction and Pass-2 cone materialization.
 
-use crate::level::NameId;
+use crate::syntax::NameId;
 
 pub(super) const LET_EXTRA_TAG: u32 = 0x8000_0000;
 pub(super) const CONST_REF_TAG: u32 = 0x4000_0000;

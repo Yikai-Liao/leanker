@@ -24,15 +24,20 @@ use crate::induct::{
     DeferredInductive, RawCtor, RawIndType, RawRec, check_and_add_quot, has_dup_names,
     try_admit_inductive_deferred, verify_inductive_deferred,
 };
-use crate::level::{LevelArena, LevelId, NameId};
 use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
 };
 use crate::syntax::{
-    NameView, NatLit, format_name, intern_name_num, intern_name_str, lookup_dotted_name,
-    lookup_name_str, lookup_policy_name, name_view, parse_decimal_nat,
+    LEVEL_ZERO, LevelId, NameId, NameView, NatLit, format_name, intern_level_imax,
+    intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
+    level_has_param, lookup_dotted_name, lookup_name_str, lookup_policy_name, name_view,
+    parse_decimal_nat,
 };
 use crate::tc::WorkerTcSession;
+
+fn kerr(msg: impl Into<String>) -> KernelError {
+    KernelError::new(None, msg)
+}
 
 /// Binary magic header for `.leanker` columnar environment frames.
 pub const LEANKER_MAGIC: [u8; 4] = *b"LNKR";
@@ -161,7 +166,7 @@ macro_rules! read_object {
                 _ => return Err(SerError::new(ErrorCode::InvalidSyntax, c.position())),
             }
             Ok(())
-        }).map_err(|se| err.unwrap_or_else(|| KernelError::new(None, se.to_string())))
+        }).map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))
     }};
 }
 
@@ -1075,10 +1080,7 @@ impl ScannedChunk {
                 Ok(n) => got += n,
                 Err(er) if er.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(er) => {
-                    return Err(KernelError::new(
-                        None,
-                        format!("failed reading NDJSON: {er}"),
-                    ));
+                    return Err(kerr(format!("failed reading NDJSON: {er}")));
                 }
             }
         }
@@ -1117,10 +1119,7 @@ impl ScannedChunk {
                     Ok(n) => g2 += n,
                     Err(er) if er.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(er) => {
-                        return Err(KernelError::new(
-                            None,
-                            format!("failed reading NDJSON: {er}"),
-                        ));
+                        return Err(kerr(format!("failed reading NDJSON: {er}")));
                     }
                 }
             }
@@ -1559,7 +1558,7 @@ impl ImporterSession {
         };
         let _ = name_map.insert(0, 0);
         let mut level_map = ExportIdTable::default();
-        let _ = level_map.insert(0, LevelArena::ZERO);
+        let _ = level_map.insert(0, LEVEL_ZERO);
         let expr_map = ExportIdTable::default();
         let mut wf_cache = WfCache::new();
         let decl_cap = if export_id_cap > 65_536 {
@@ -1626,21 +1625,21 @@ impl ImporterSession {
     fn resolve_name(&self, raw: u64) -> Result<NameId, KernelError> {
         self.name_map
             .get(raw)
-            .ok_or_else(|| KernelError::new(None, format!("unknown export name id {raw}")))
+            .ok_or_else(|| kerr(format!("unknown export name id {raw}")))
     }
 
     #[inline(always)]
     fn resolve_level(&self, raw: u64) -> Result<LevelId, KernelError> {
         self.level_map
             .get(raw)
-            .ok_or_else(|| KernelError::new(None, format!("unknown export level id {raw}")))
+            .ok_or_else(|| kerr(format!("unknown export level id {raw}")))
     }
 
     #[inline(always)]
     fn resolve_expr(&self, raw: u64) -> Result<ExprId, KernelError> {
         self.expr_map
             .get(raw)
-            .ok_or_else(|| KernelError::new(None, format!("unknown export expr id {raw}")))
+            .ok_or_else(|| kerr(format!("unknown export expr id {raw}")))
     }
 
     /// Releases export ID lookup tables and well-formedness cache memory after ingestion.
@@ -1870,7 +1869,7 @@ impl ImporterSession {
                                 let (mut us, mut hp, mut ok) = ([0u32; 3], false, true);
                                 for k in 0..cnt {
                                     if let Some(u) = self.level_map.get_u32(raw3[k]) {
-                                        hp |= self.env.levels.has_param(u);
+                                        hp |= level_has_param(&self.env.levels, u);
                                         us[k] = u;
                                     } else {
                                         ok = false;
@@ -1893,7 +1892,9 @@ impl ImporterSession {
                     Sort => self.level_map.get_u32(line.a).map(|u| {
                         let wf = self.env.sort_wf(u);
                         (
-                            self.env.exprs.bulk_sort(self.env.levels.has_param(u), u),
+                            self.env
+                                .exprs
+                                .bulk_sort(level_has_param(&self.env.levels, u), u),
                             wf,
                             0,
                         )
@@ -1973,17 +1974,12 @@ impl ImporterSession {
                         })
                     });
                 return result.map(|_| ()).map_err(|e| {
-                    inner.unwrap_or_else(|| {
-                        KernelError::new(None, format!("malformed NDJSON export: {e}"))
-                    })
+                    inner.unwrap_or_else(|| kerr(format!("malformed NDJSON export: {e}")))
                 });
             }
             NameStr | NameNum => {
                 if id == 0 {
-                    return Err(KernelError::new(
-                        None,
-                        "cannot redefine anonymous name id 0",
-                    ));
+                    return Err(kerr("cannot redefine anonymous name id 0"));
                 }
                 let pre = name(self, a)?;
                 let n64 = u64::from(b) | (u64::from(c) << 32);
@@ -1995,44 +1991,38 @@ impl ImporterSession {
                 return if self.name_map.insert(u64::from(id), nid) {
                     Ok(())
                 } else {
-                    Err(KernelError::new(
-                        None,
-                        format!("duplicate export name id {id}"),
-                    ))
+                    Err(kerr(format!("duplicate export name id {id}")))
                 };
             }
             Succ | Max | IMax | Param => {
                 if id == 0 {
-                    return Err(KernelError::new(None, "cannot redefine zero level id 0"));
+                    return Err(kerr("cannot redefine zero level id 0"));
                 }
                 let lid = match kind {
                     Succ => {
                         let u = level(self, a)?;
-                        self.env.levels.mk_succ(u)
+                        intern_level_succ(&mut self.env.levels, u)
                     }
                     Param => {
                         let n = name(self, a)?;
                         if n == 0 {
-                            return Err(KernelError::new(None, "anonymous universe parameter"));
+                            return Err(kerr("anonymous universe parameter"));
                         }
-                        self.env.levels.mk_param(n)
+                        intern_level_param(&mut self.env.levels, n)
                     }
                     _ => {
                         let (x, y) = (level(self, a)?, level(self, b)?);
                         if matches!(kind, Max) {
-                            self.env.levels.mk_max(x, y)
+                            intern_level_max(&mut self.env.levels, x, y)
                         } else {
-                            self.env.levels.mk_imax(x, y)
+                            intern_level_imax(&mut self.env.levels, x, y)
                         }
                     }
                 };
                 return if self.level_map.insert(u64::from(id), lid) {
                     Ok(())
                 } else {
-                    Err(KernelError::new(
-                        None,
-                        format!("duplicate export level id {id}"),
-                    ))
+                    Err(kerr(format!("duplicate export level id {id}")))
                 };
             }
             Bvar => (
@@ -2047,7 +2037,9 @@ impl ImporterSession {
                 let u = level(self, a)?;
                 let wf = self.env.sort_wf(u);
                 let e = if pure_bulk {
-                    self.env.exprs.bulk_sort(self.env.levels.has_param(u), u)
+                    self.env
+                        .exprs
+                        .bulk_sort(level_has_param(&self.env.levels, u), u)
                 } else {
                     self.env.exprs.mk_sort(&self.env.levels, u)
                 };
@@ -2081,7 +2073,7 @@ impl ImporterSession {
                         let (cnt, mut hp) = (aux as usize, false);
                         for k in 0..cnt {
                             let u = level(self, raw3[k])?;
-                            hp |= self.env.levels.has_param(u);
+                            hp |= level_has_param(&self.env.levels, u);
                             us[k] = u;
                         }
                         let wf = self.env.const_wf(n, &us[..cnt]);
@@ -2099,7 +2091,7 @@ impl ImporterSession {
                         let mut hp = false;
                         for &raw in &words[st..st + len] {
                             let u = level(self, raw)?;
-                            hp |= self.env.levels.has_param(u);
+                            hp |= level_has_param(&self.env.levels, u);
                             us.push(u);
                         }
                         let wf = self.env.const_wf(n, &us);
@@ -2214,10 +2206,7 @@ impl ImporterSession {
             self.dep_rec.on_root(&self.wf_cache, eid, here);
         }
         if !self.expr_map.insert(u64::from(id), eid) {
-            return Err(KernelError::new(
-                None,
-                format!("duplicate export expr id {id}"),
-            ));
+            return Err(kerr(format!("duplicate export expr id {id}")));
         }
         Ok(())
     }
@@ -2301,9 +2290,7 @@ impl ImporterSession {
                                     Ok(0)
                                 }
                             })
-                            .map_err(|e| {
-                                KernelError::new(None, format!("failed reading NDJSON stream: {e}"))
-                            })?;
+                            .map_err(|e| kerr(format!("failed reading NDJSON stream: {e}")))?;
                         io_ns += t.elapsed().as_nanos() as u64;
 
                         eof = chunk.bytes.is_empty();
@@ -2459,11 +2446,7 @@ impl ImporterSession {
                         expr_built = Some(self.env.exprs.intern_nat(nl));
                         Ok(())
                     }
-                    None => fail_ser(
-                        c,
-                        &mut inner_err,
-                        KernelError::new(None, "invalid natVal decimal string"),
-                    ),
+                    None => fail_ser(c, &mut inner_err, kerr("invalid natVal decimal string")),
                 }
             }
             "strVal" => {
@@ -2536,15 +2519,12 @@ impl ImporterSession {
             return Err(ke);
         }
         if let Err(se) = ser_res {
-            return Err(KernelError::new(None, format!("JSON syntax error: {se}")));
+            return Err(kerr(format!("JSON syntax error: {se}")));
         }
 
         if let Some(id) = rec_in {
             if id == 0 {
-                return Err(KernelError::new(
-                    None,
-                    "cannot redefine anonymous name id 0",
-                ));
+                return Err(kerr("cannot redefine anonymous name id 0"));
             }
             let nid = if let Some(built) = name_built {
                 built
@@ -2552,46 +2532,40 @@ impl ImporterSession {
                 let pre = self.resolve_name(pre_raw)?;
                 intern_name_num(&mut self.env.names, pre, num)
             } else {
-                return Err(KernelError::new(None, "incomplete `in` record"));
+                return Err(kerr("incomplete `in` record"));
             };
             if !self.name_map.insert(id, nid) {
-                return Err(KernelError::new(
-                    None,
-                    format!("duplicate export name id {id}"),
-                ));
+                return Err(kerr(format!("duplicate export name id {id}")));
             }
         } else if let Some(id) = rec_il {
             if id == 0 {
-                return Err(KernelError::new(None, "cannot redefine zero level id 0"));
+                return Err(kerr("cannot redefine zero level id 0"));
             }
             let lid = if let Some(u_raw) = lvl_succ {
                 let u = self.resolve_level(u_raw)?;
-                self.env.levels.mk_succ(u)
+                intern_level_succ(&mut self.env.levels, u)
             } else if let Some(p_raw) = lvl_param {
                 let p = self.resolve_name(p_raw)?;
                 if p == 0 {
-                    return Err(KernelError::new(None, "anonymous universe parameter"));
+                    return Err(kerr("anonymous universe parameter"));
                 }
-                self.env.levels.mk_param(p)
+                intern_level_param(&mut self.env.levels, p)
             } else if let Some((a_raw, b_raw)) = lvl_max {
                 let a = self.resolve_level(a_raw)?;
                 let b = self.resolve_level(b_raw)?;
-                self.env.levels.mk_max(a, b)
+                intern_level_max(&mut self.env.levels, a, b)
             } else if let Some((a_raw, b_raw)) = lvl_imax {
                 let a = self.resolve_level(a_raw)?;
                 let b = self.resolve_level(b_raw)?;
-                self.env.levels.mk_imax(a, b)
+                intern_level_imax(&mut self.env.levels, a, b)
             } else {
-                return Err(KernelError::new(None, "incomplete `il` record"));
+                return Err(kerr("incomplete `il` record"));
             };
             if !self.level_map.insert(id, lid) {
-                return Err(KernelError::new(
-                    None,
-                    format!("duplicate export level id {id}"),
-                ));
+                return Err(kerr(format!("duplicate export level id {id}")));
             }
         } else if let Some(id) = rec_ie {
-            let eid = expr_built.ok_or_else(|| KernelError::new(None, "incomplete `ie` record"))?;
+            let eid = expr_built.ok_or_else(|| kerr("incomplete `ie` record"))?;
             self.env.record_expr_wf(&mut self.wf_cache, eid);
             let here = deferred.len() as u32;
             if eid >= self.dep_rec.expr_start {
@@ -2602,10 +2576,7 @@ impl ImporterSession {
                 self.dep_rec.on_root(&self.wf_cache, eid, here);
             }
             if !self.expr_map.insert(id, eid) {
-                return Err(KernelError::new(
-                    None,
-                    format!("duplicate export expr id {id}"),
-                ));
+                return Err(kerr(format!("duplicate export expr id {id}")));
             }
         }
         Ok(())
@@ -2644,8 +2615,8 @@ impl ImporterSession {
             }),
             _ => Err(SerError::new(ErrorCode::InvalidSyntax, c2.position())),
         })
-        .map_err(|se| err.unwrap_or_else(|| KernelError::new(None, se.to_string())))?;
-        let n = name.ok_or_else(|| KernelError::new(None, "missing const.name"))?;
+        .map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))?;
+        let n = name.ok_or_else(|| kerr("missing const.name"))?;
         let e = self.env.exprs.mk_const(&self.env.levels, n, &us);
         self.scratch_levels = us;
         Ok(e)
@@ -2659,8 +2630,8 @@ impl ImporterSession {
             "arg" => arg: opt_expr,
         )?;
         Ok(self.env.exprs.mk_app(
-            func.ok_or_else(|| KernelError::new(None, "missing app.fn"))?,
-            arg.ok_or_else(|| KernelError::new(None, "missing app.arg"))?,
+            func.ok_or_else(|| kerr("missing app.fn"))?,
+            arg.ok_or_else(|| kerr("missing app.arg"))?,
         ))
     }
 
@@ -2680,8 +2651,8 @@ impl ImporterSession {
             "binderInfo" => bi: binder,
         )?;
         let n = name.unwrap_or(0);
-        let t = ty.ok_or_else(|| KernelError::new(None, "missing binder.type"))?;
-        let b = body.ok_or_else(|| KernelError::new(None, "missing binder.body"))?;
+        let t = ty.ok_or_else(|| kerr("missing binder.type"))?;
+        let b = body.ok_or_else(|| kerr("missing binder.body"))?;
         Ok(if is_pi {
             self.env.exprs.mk_pi(n, bi, t, b)
         } else {
@@ -2705,9 +2676,9 @@ impl ImporterSession {
         let _ = nondep;
         Ok(self.env.exprs.mk_let(
             name.unwrap_or(0),
-            ty.ok_or_else(|| KernelError::new(None, "missing letE.type"))?,
-            val.ok_or_else(|| KernelError::new(None, "missing letE.value"))?,
-            body.ok_or_else(|| KernelError::new(None, "missing letE.body"))?,
+            ty.ok_or_else(|| kerr("missing letE.type"))?,
+            val.ok_or_else(|| kerr("missing letE.value"))?,
+            body.ok_or_else(|| kerr("missing letE.body"))?,
         ))
     }
 
@@ -2721,9 +2692,9 @@ impl ImporterSession {
             "struct" => s: opt_expr,
         )?;
         Ok(self.env.exprs.mk_proj(
-            sname.ok_or_else(|| KernelError::new(None, "missing proj.typeName"))?,
-            idx.ok_or_else(|| KernelError::new(None, "missing proj.idx"))?,
-            s.ok_or_else(|| KernelError::new(None, "missing proj.struct"))?,
+            sname.ok_or_else(|| kerr("missing proj.typeName"))?,
+            idx.ok_or_else(|| kerr("missing proj.idx"))?,
+            s.ok_or_else(|| kerr("missing proj.struct"))?,
         ))
     }
 
@@ -2755,7 +2726,7 @@ impl ImporterSession {
 
     fn validate_decl_header(&self, name: NameId, lparams: &[NameId]) -> Result<(), KernelError> {
         if name == 0 {
-            return Err(KernelError::new(None, "anonymous declaration name"));
+            return Err(kerr("anonymous declaration name"));
         }
         if lparams.contains(&0) || has_dup_names(lparams) {
             return Err(KernelError::new(
@@ -2829,7 +2800,7 @@ impl ImporterSession {
             }
             Ok(())
         })
-        .map_err(|se| err.unwrap_or_else(|| KernelError::new(None, se.to_string())))?;
+        .map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))?;
         self.admit_decl(d, deferred)
     }
 
@@ -2852,7 +2823,7 @@ impl ImporterSession {
         d: Declaration,
         deferred: &mut Vec<DeferredBody>,
     ) -> Result<(), KernelError> {
-        let missing = |field| KernelError::new(None, format!("missing {}.{field}", d.tag.label()));
+        let missing = |field| kerr(format!("missing {}.{field}", d.tag.label()));
         let n = d.name.ok_or_else(|| missing("name"))?;
         let t = d.ty.ok_or_else(|| missing("type"))?;
         let v = if d.tag == DeclTag::Axiom {
@@ -2962,11 +2933,11 @@ impl ImporterSession {
             }
             _ => Err(SerError::new(ErrorCode::InvalidSyntax, c2.position())),
         })
-        .map_err(|se| err.unwrap_or_else(|| KernelError::new(None, se.to_string())))?;
+        .map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))?;
 
-        let n = name.ok_or_else(|| KernelError::new(None, "missing quot.name"))?;
-        let t = ty.ok_or_else(|| KernelError::new(None, "missing quot.type"))?;
-        let ks = kind_str.ok_or_else(|| KernelError::new(None, "missing quot.kind"))?;
+        let n = name.ok_or_else(|| kerr("missing quot.name"))?;
+        let t = ty.ok_or_else(|| kerr("missing quot.type"))?;
+        let ks = kind_str.ok_or_else(|| kerr("missing quot.kind"))?;
         self.validate_decl_header(n, &lparams)?;
         let prev_c = self.env.len();
         check_and_add_quot(&mut self.env, n, lparams, t, &ks)?;
@@ -3015,7 +2986,7 @@ impl ImporterSession {
             }),
             _ => Err(SerError::new(ErrorCode::InvalidSyntax, c2.position())),
         })
-        .map_err(|se| err.unwrap_or_else(|| KernelError::new(None, se.to_string())))?;
+        .map_err(|se| err.unwrap_or_else(|| kerr(se.to_string())))?;
 
         let t0 = if self.track_profile {
             Some(Instant::now())
@@ -3097,8 +3068,8 @@ impl ImporterSession {
             "isUnsafe" => unsafe_decl: bool,
         )?;
 
-        let n = name.ok_or_else(|| KernelError::new(None, "missing indType.name"))?;
-        let t = ty.ok_or_else(|| KernelError::new(None, "missing indType.type"))?;
+        let n = name.ok_or_else(|| kerr("missing indType.name"))?;
+        let t = ty.ok_or_else(|| kerr("missing indType.type"))?;
         self.validate_decl_header(n, &lparams)?;
         Ok(RawIndType {
             name: n,
@@ -3135,9 +3106,9 @@ impl ImporterSession {
             "isUnsafe" => unsafe_decl: bool,
         )?;
 
-        let n = name.ok_or_else(|| KernelError::new(None, "missing ctor.name"))?;
-        let t = ty.ok_or_else(|| KernelError::new(None, "missing ctor.type"))?;
-        let ind = induct.ok_or_else(|| KernelError::new(None, "missing ctor.induct"))?;
+        let n = name.ok_or_else(|| kerr("missing ctor.name"))?;
+        let t = ty.ok_or_else(|| kerr("missing ctor.type"))?;
+        let ind = induct.ok_or_else(|| kerr("missing ctor.induct"))?;
         self.validate_decl_header(n, &lparams)?;
         Ok(RawCtor {
             name: n,
@@ -3177,8 +3148,8 @@ impl ImporterSession {
             "isUnsafe" => unsafe_decl: bool,
         )?;
 
-        let n = name.ok_or_else(|| KernelError::new(None, "missing rec.name"))?;
-        let t = ty.ok_or_else(|| KernelError::new(None, "missing rec.type"))?;
+        let n = name.ok_or_else(|| kerr("missing rec.name"))?;
+        let t = ty.ok_or_else(|| kerr("missing rec.type"))?;
         self.validate_decl_header(n, &lparams)?;
         Ok(RawRec {
             name: n,
@@ -3205,9 +3176,9 @@ impl ImporterSession {
             "rhs" => rhs: opt_expr,
         )?;
         Ok(RecRule {
-            ctor: ctor.ok_or_else(|| KernelError::new(None, "missing rule.ctor"))?,
+            ctor: ctor.ok_or_else(|| kerr("missing rule.ctor"))?,
             nfields,
-            rhs: rhs.ok_or_else(|| KernelError::new(None, "missing rule.rhs"))?,
+            rhs: rhs.ok_or_else(|| kerr("missing rule.rhs"))?,
         })
     }
 }
@@ -3757,7 +3728,7 @@ fn run_deferred_checks_opts(
                 std::thread::Builder::new()
                     .stack_size(16 * 1024 * 1024)
                     .spawn_scoped(sc, || run_one_worker(true))
-                    .map_err(|e| KernelError::new(None, format!("worker spawn failed: {e}")))?;
+                    .map_err(|e| kerr(format!("worker spawn failed: {e}")))?;
             }
             Ok(())
         })?;
@@ -3865,7 +3836,7 @@ pub fn pack_ndjson_to_leanker(ndjson: &[u8], opts: &CheckOptions) -> Result<Vec<
     let total_bytes: usize = chunk_parts.iter().map(|(b, _)| b.len()).sum();
     let total_recs: usize = chunk_parts.iter().map(|(_, l)| l.len()).sum();
     let _ = u32::try_from(total_bytes)
-        .map_err(|_| KernelError::new(None, "leanker frame exceeds 4 GiB section limit"))?;
+        .map_err(|_| kerr("leanker frame exceeds 4 GiB section limit"))?;
     let mut payload = Vec::with_capacity(total_bytes);
     let mut offsets = Vec::with_capacity(total_recs + 1);
     for (b, lens) in chunk_parts {
@@ -4084,19 +4055,19 @@ pub fn check_ndjson_reader_sized(
 /// Verifies a zero-copy `.leanker` binary columnar frame (`LNKR` v1).
 fn frame_payload(frame: &[u8]) -> Result<&[u8], KernelError> {
     let reader = ColumnFrameReader::open(frame, LEANKER_MAGIC)
-        .map_err(|e| KernelError::new(None, format!("invalid .leanker columnar frame: {e}")))?;
+        .map_err(|e| kerr(format!("invalid .leanker columnar frame: {e}")))?;
     if reader.version() != LEANKER_VERSION {
-        return Err(KernelError::new(
-            None,
-            format!("unsupported .leanker version {}", reader.version()),
-        ));
+        return Err(kerr(format!(
+            "unsupported .leanker version {}",
+            reader.version()
+        )));
     }
     let payload = reader
         .section_by_tag(SEC_PAYLOAD)
-        .map_err(|e| KernelError::new(None, format!("missing .leanker payload section: {e}")))?;
+        .map_err(|e| kerr(format!("missing .leanker payload section: {e}")))?;
     let offsets = reader
         .section_by_tag(SEC_RECORD_OFFSETS)
-        .map_err(|e| KernelError::new(None, format!("missing .leanker offsets section: {e}")))?;
+        .map_err(|e| kerr(format!("missing .leanker offsets section: {e}")))?;
     let count = payload.count as usize;
     let entries = offsets.count as usize;
     if reader.section_count() != 2
@@ -4104,26 +4075,23 @@ fn frame_payload(frame: &[u8]) -> Result<&[u8], KernelError> {
         || !matches!(entries.checked_sub(count), Some(0 | 1))
         || payload.bytes.len() > u32::MAX as usize
     {
-        return Err(KernelError::new(None, "invalid .leanker record directory"));
+        return Err(kerr("invalid .leanker record directory"));
     }
     let mut lines = payload.bytes.split_inclusive(|&byte| byte == b'\n');
     let mut start = 0u32;
     for index in 0..count {
         if offsets.read_u32(index) != Ok(start) {
-            return Err(KernelError::new(None, "invalid .leanker record offset"));
+            return Err(kerr("invalid .leanker record offset"));
         }
         let line = lines
             .next()
-            .ok_or_else(|| KernelError::new(None, "missing .leanker record"))?;
+            .ok_or_else(|| kerr("missing .leanker record"))?;
         start += line.len() as u32;
     }
     if start as usize != payload.bytes.len()
         || (entries > count && offsets.read_u32(count) != Ok(start))
     {
-        return Err(KernelError::new(
-            None,
-            "incomplete .leanker record directory",
-        ));
+        return Err(kerr("incomplete .leanker record directory"));
     }
     Ok(payload.bytes)
 }
@@ -4362,8 +4330,8 @@ mod tests {
     #[test]
     fn parallel_errors_follow_declaration_order_across_tiers() {
         let mut env = Environment::new();
-        let zero = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
-        let succ = env.levels.mk_succ(LevelArena::ZERO);
+        let zero = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+        let succ = intern_level_succ(&mut env.levels, LEVEL_ZERO);
         let one = env.exprs.mk_sort(&env.levels, succ);
         let ns = intern_name_str(&mut env.names, 0, "Errors");
         let deferred: Vec<_> = (0..420)

@@ -10,9 +10,7 @@ static DRIVER_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
 use leanker::lang::{CompileMode, TODO_HOLE_BIT, compile_module, compile_module_in_session};
-use leanker::{
-    BinderInfo, ConstantInfo, DeclKind, DeclSigMeta, Environment, LevelArena, ParamMeta, Safety,
-};
+use leanker::{BinderInfo, ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Safety};
 
 fn add_axiom_with_sig(
     env: &mut Environment,
@@ -47,8 +45,8 @@ fn add_axiom_with_sig(
 /// `CommRing` algebraic laws, and `Nat` linear order laws) with zero trusted shortcuts.
 fn build_algebraic_test_env() -> Environment {
     let mut env = Environment::new();
-    let prop = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
-    let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+    let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
+    let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
 
     // 1. False, True, Not, Or
     let false_id = leanker::syntax::intern_dotted_name(&mut env.names, "False");
@@ -172,7 +170,7 @@ fn build_algebraic_test_env() -> Environment {
 
     // 3. Eq.{u} : {α : Sort u} -> α -> α -> Prop
     let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
-    let u_lvl = env.levels.mk_param(u_nm);
+    let u_lvl = leanker::syntax::intern_level_param(&mut env.levels, u_nm);
     let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
     let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
     let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
@@ -276,7 +274,7 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
     let rec1 = env.exprs.mk_const(
         &env.levels,
         leanker::syntax::intern_dotted_name(&mut env.names, "Nat.rec"),
-        &[LevelArena::ONE],
+        &[leanker::syntax::LEVEL_ONE],
     );
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
@@ -997,7 +995,7 @@ def temp_thm(x: lk.Nat) -> lk.Prop:
     assert!(has_const(&env, "TempOpt"));
     assert!(has_const(&env, "TempThm"));
 
-    // Roll back single-owner `Environment` + `NameBank` + `ExprArena` + `LevelArena`.
+    // Roll back single-owner `Environment` + `NameBank` + `ExprArena` + `LevelBank`.
     env.rollback(&mark);
     assert!(!has_const(&env, "TempPair"));
     assert!(!has_const(&env, "TempPair.mk"));
@@ -1199,4 +1197,94 @@ fn cat5_nested_dirty_checkpoint_traps_deterministically() {
         "import leanker as lk\n@lk.axiom(export_name=\"DirtyAx\")\ndef d() -> lk.Prop: ...\n";
     compile_module(&mut env, dirty_src).expect("compile dirty overlay decl");
     let _m1 = env.checkpoint();
+}
+
+#[test]
+#[should_panic(expected = "dirty LevelScratch")]
+fn cat6_dirty_level_scratch_imax_split_monotonic_bank_growth_traps() {
+    use leanker::syntax::{
+        ANON_NAME, LEVEL_ONE, LevelBank, LevelScratch, NameBank, intern_level_imax,
+        intern_level_param, intern_name_str, level_leq,
+    };
+    let mut names = NameBank::new();
+    let name_p = intern_name_str(&mut names, ANON_NAME, "p");
+    let name_q = intern_name_str(&mut names, ANON_NAME, "q");
+    let mut bank = LevelBank::new();
+    let p = intern_level_param(&mut bank, name_p);
+    let im = intern_level_imax(&mut bank, LEVEL_ONE, p);
+    let mut scratch = LevelScratch::new(&bank);
+    let _ = level_leq(&bank, &mut scratch, im, p);
+    let q = intern_level_param(&mut bank, name_q);
+    // Must trap rather than letting scratch overlay Succ(p) shadow permanent Param(q)!
+    let _ = level_leq(&bank, &mut scratch, LEVEL_ONE, q);
+}
+
+#[test]
+#[should_panic(expected = "dirty LevelScratch")]
+fn cat6_dirty_level_scratch_param_bit_growth_merge_traps() {
+    use leanker::syntax::{
+        ANON_NAME, LevelBank, LevelMut, LevelScratch, NameBank, intern_level_param,
+        intern_name_str, merge_level_scratch,
+    };
+    let mut names = NameBank::new();
+    let name_p = intern_name_str(&mut names, ANON_NAME, "p");
+    let name_q = intern_name_str(&mut names, ANON_NAME, "q");
+    let mut bank = LevelBank::new();
+    let mut scratch = LevelScratch::new(&bank);
+    let _ = intern_level_param(&mut (&bank, &mut scratch), name_p);
+    // Mutating bank's parameter table alone (without adding a node) still invalidates base_mark.
+    let _ = bank.bit_for_param(name_q);
+    merge_level_scratch(&mut bank, &mut scratch);
+}
+
+#[test]
+#[should_panic(expected = "subst_level arity mismatch")]
+fn cat6_subst_level_arity_mismatch_traps() {
+    use leanker::syntax::{
+        ANON_NAME, LEVEL_ZERO, LevelBank, NameBank, intern_name_str, subst_level,
+    };
+    let mut names = NameBank::new();
+    let p = intern_name_str(&mut names, ANON_NAME, "p");
+    let mut bank = LevelBank::new();
+    let _ = subst_level(&mut bank, LEVEL_ZERO, &[p], &[]);
+}
+
+#[test]
+fn cat6_level_scratch_sync_monotonic_growth_and_unnormalized_imax_zero() {
+    use leanker::syntax::{
+        ANON_NAME, LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelMut, LevelScratch, LevelView, NameBank,
+        intern_level_imax, intern_level_max, intern_level_param, intern_level_succ,
+        intern_name_str, level_eq, level_leq, level_view, subst_level, sync_level_scratch_base,
+    };
+    let mut names = NameBank::new();
+    let name_p = intern_name_str(&mut names, ANON_NAME, "p");
+    let name_q = intern_name_str(&mut names, ANON_NAME, "q");
+    let mut bank = LevelBank::new();
+    // Empty scratch survives monotonic LevelBank growth across read, subst, intern, and leq.
+    let mut empty_sc = LevelScratch::new(&bank);
+    let p = intern_level_param(&mut bank, name_p);
+    let sp = intern_level_succ(&mut bank, p);
+    assert_eq!(level_view(&(&bank, &empty_sc), p), LevelView::Param(name_p));
+    assert!(level_leq(&bank, &mut empty_sc, p, sp));
+    assert_eq!(
+        subst_level(&mut (&bank, &mut empty_sc), sp, &[name_p], &[LEVEL_ZERO]),
+        LEVEL_ONE
+    );
+    let _ = intern_level_max(&mut (&bank, &mut empty_sc), p, LEVEL_ONE);
+
+    // Dirty scratch after imax-split resets cleanly via sync_level_scratch_base and rejects 1 <= q.
+    let im = intern_level_imax(&mut bank, LEVEL_ONE, p);
+    let mut dirty_sc = LevelScratch::new(&bank);
+    assert!(level_leq(&bank, &mut dirty_sc, im, p));
+    assert!(!dirty_sc.is_empty());
+    let q = intern_level_param(&mut bank, name_q);
+    assert!(sync_level_scratch_base(&bank, &mut dirty_sc));
+    assert!(!level_leq(&bank, &mut dirty_sc, LEVEL_ONE, q));
+
+    // Unnormalized Max(0, 0) and IMax(1, 0) via LevelMut::intern_view remain equal to 0.
+    let raw_m00 = bank.intern_view(LevelView::Max(LEVEL_ZERO, LEVEL_ZERO));
+    let raw_im10 = bank.intern_view(LevelView::IMax(LEVEL_ONE, LEVEL_ZERO));
+    let mut sc = LevelScratch::new(&bank);
+    assert!(level_eq(&bank, &mut sc, raw_m00, raw_im10));
+    assert!(level_eq(&bank, &mut sc, raw_im10, LEVEL_ZERO));
 }

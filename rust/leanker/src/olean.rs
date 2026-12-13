@@ -28,11 +28,12 @@ use crate::import::{CheckOptions, CheckReport, VerifiedExport};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
-use crate::level::{LevelArena, LevelId, NameId};
 use crate::perf::{ArenaStats, PerfReport, StageTimings, TcCounters};
 use crate::syntax::{
-    ANON_NAME, NameBank, NameView, NatLit, format_name, intern_dotted_name, intern_name_num,
-    intern_name_str, lookup_name_num, lookup_name_str, name_view, nat_from_u32_limbs,
+    ANON_NAME, LEVEL_ZERO, LevelBank, LevelId, LevelMut, LevelScratch, NameBank, NameId, NameView,
+    NatLit, format_name, intern_dotted_name, intern_level_imax, intern_level_max,
+    intern_level_param, intern_level_succ, intern_name_num, intern_name_str, lookup_name_num,
+    lookup_name_str, name_view, nat_from_u32_limbs,
 };
 use crate::tc::TypeChecker;
 
@@ -87,7 +88,6 @@ enum DepSummary {
 }
 
 impl DepSummary {
-    #[inline]
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Empty, x) | (x, Self::Empty) => x,
@@ -130,27 +130,21 @@ enum ModuleUnit {
         recs: Vec<(NameId, OleanConstEntry)>,
     },
 }
-
-#[inline]
-fn ser_err(label: &str, err: flexser::Error) -> KernelError {
-    KernelError::new(None, format!("malformed .olean `{label}`: {err}"))
+fn kerr(msg: impl Into<String>) -> KernelError {
+    KernelError::new(None, msg)
 }
-
-#[inline]
+fn ser_err(label: &str, err: flexser::Error) -> KernelError {
+    kerr(format!("malformed .olean `{label}`: {err}"))
+}
 fn decode_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
     match raw {
         0 => Ok(BinderInfo::Default),
         1 => Ok(BinderInfo::Implicit),
         2 => Ok(BinderInfo::StrictImplicit),
         3 => Ok(BinderInfo::InstImplicit),
-        other => Err(KernelError::new(
-            None,
-            format!("invalid .olean BinderInfo tag {other}"),
-        )),
+        other => Err(kerr(format!("invalid .olean BinderInfo tag {other}"))),
     }
 }
-
-#[inline]
 fn olean_nat_to_lit(n: OleanNat) -> NatLit {
     match n {
         OleanNat::Small(v) => NatLit::Small(v),
@@ -195,18 +189,15 @@ fn intern_name_mut(
                 cur_ptr = pre;
             }
             OleanNameStep::Num(pre, n) => {
-                let v = n.to_u64().ok_or_else(|| {
-                    KernelError::new(None, format!("oversized >64-bit Name.num in `{label}`"))
-                })?;
+                let v = n
+                    .to_u64()
+                    .ok_or_else(|| kerr(format!("oversized >64-bit Name.num in `{label}`")))?;
                 chain.push((key, Seg::Num(v)));
                 cur_ptr = pre;
             }
         }
         if chain.len() > 4096 {
-            return Err(KernelError::new(
-                None,
-                format!("cyclic Name chain in `{label}`"),
-            ));
+            return Err(kerr(format!("cyclic Name chain in `{label}`")));
         }
     }
     for (key, seg) in chain.into_iter().rev() {
@@ -266,10 +257,7 @@ fn lookup_name_readonly(
             }
         }
         if chain.len() > 4096 {
-            return Err(KernelError::new(
-                None,
-                format!("cyclic Name chain in `{label}`"),
-            ));
+            return Err(kerr(format!("cyclic Name chain in `{label}`")));
         }
     }
     for (key, seg) in chain.into_iter().rev() {
@@ -283,9 +271,12 @@ fn lookup_name_readonly(
 }
 
 trait OleanDecodeBackend {
+    type Levels<'a>: LevelMut
+    where
+        Self: 'a;
     fn label(&self) -> &str;
     fn arch(&self) -> &OleanArchive<'_>;
-    fn arenas_mut(&mut self) -> (&mut LevelArena, &mut ExprArena);
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena);
     fn level_cached(&self, key: u64) -> Option<LevelId>;
     fn cache_level(&mut self, key: u64, id: LevelId);
     fn expr_cached(&self, key: u64) -> Option<ExprId>;
@@ -313,14 +304,14 @@ fn decode_level_dag(
             .map_err(|e| ser_err(b.label(), e))?;
         if !post {
             match step {
-                OleanLevelStep::Zero => b.cache_level(key, LevelArena::ZERO),
+                OleanLevelStep::Zero => b.cache_level(key, LEVEL_ZERO),
                 OleanLevelStep::Param(np) => {
                     let pid = b.resolve_level_param(np)?;
-                    let lid = b.arenas_mut().0.mk_param(pid);
+                    let lid = intern_level_param(&mut b.arenas_mut().0, pid);
                     b.cache_level(key, lid);
                 }
                 OleanLevelStep::MVar(_) => {
-                    return Err(KernelError::new(None, "universe metavariable in .olean"));
+                    return Err(kerr("universe metavariable in .olean"));
                 }
                 OleanLevelStep::Succ(u) => {
                     stack.push((lp, true));
@@ -337,7 +328,7 @@ fn decode_level_dag(
                 OleanLevelStep::Succ(u) => {
                     let uk = b.arch().node_key(u).map_err(|e| ser_err(b.label(), e))?;
                     let cu = b.level_cached(uk).expect("level child");
-                    b.arenas_mut().0.mk_succ(cu)
+                    intern_level_succ(&mut b.arenas_mut().0, cu)
                 }
                 OleanLevelStep::Max(u, v) => {
                     let uk = b.arch().node_key(u).map_err(|e| ser_err(b.label(), e))?;
@@ -346,7 +337,7 @@ fn decode_level_dag(
                         b.level_cached(uk).expect("lhs"),
                         b.level_cached(vk).expect("rhs"),
                     );
-                    b.arenas_mut().0.mk_max(cu, cv)
+                    intern_level_max(&mut b.arenas_mut().0, cu, cv)
                 }
                 OleanLevelStep::IMax(u, v) => {
                     let uk = b.arch().node_key(u).map_err(|e| ser_err(b.label(), e))?;
@@ -355,7 +346,7 @@ fn decode_level_dag(
                         b.level_cached(uk).expect("lhs"),
                         b.level_cached(vk).expect("rhs"),
                     );
-                    b.arenas_mut().0.mk_imax(cu, cv)
+                    intern_level_imax(&mut b.arenas_mut().0, cu, cv)
                 }
                 _ => unreachable!(),
             };
@@ -383,23 +374,17 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
         if !post {
             match step {
                 OleanExprStep::BVar(n) => {
-                    let idx = n.to_u32().map_err(|_| {
-                        KernelError::new(None, "de Bruijn index exceeds u32 in .olean")
-                    })?;
+                    let idx = n
+                        .to_u32()
+                        .map_err(|_| kerr("de Bruijn index exceeds u32 in .olean"))?;
                     let eid = b.arenas_mut().1.mk_bvar(idx);
                     b.cache_expr(key, eid);
                 }
                 OleanExprStep::FVar(_) => {
-                    return Err(KernelError::new(
-                        None,
-                        "unexpected FVar in .olean expression",
-                    ));
+                    return Err(kerr("unexpected FVar in .olean expression"));
                 }
                 OleanExprStep::MVar(_) => {
-                    return Err(KernelError::new(
-                        None,
-                        "unexpected MVar in .olean expression",
-                    ));
+                    return Err(kerr("unexpected MVar in .olean expression"));
                 }
                 OleanExprStep::NatVal(n) => {
                     b.check_nat_lit()?;
@@ -414,8 +399,10 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                 }
                 OleanExprStep::Sort(lp) => {
                     let u = decode_level_dag(b, lp)?;
-                    let (levels, exprs) = b.arenas_mut();
-                    let eid = exprs.mk_sort(levels, u);
+                    let eid = {
+                        let (levels, exprs) = b.arenas_mut();
+                        exprs.mk_sort(&levels, u)
+                    };
                     b.cache_expr(key, eid);
                 }
                 OleanExprStep::Const(np, us_ptr) => {
@@ -431,8 +418,10 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                         us.push(decode_level_dag(b, lp)?);
                     }
                     let cname = b.resolve_const(np, us.len())?;
-                    let (levels, exprs) = b.arenas_mut();
-                    let eid = exprs.mk_const(levels, cname, &us);
+                    let eid = {
+                        let (levels, exprs) = b.arenas_mut();
+                        exprs.mk_const(&levels, cname, &us)
+                    };
                     b.cache_expr(key, eid);
                 }
                 OleanExprStep::MData(inner) | OleanExprStep::Proj(_, _, inner) => {
@@ -466,7 +455,7 @@ fn decode_expr_dag(b: &mut impl OleanDecodeBackend, root_ptr: u64) -> Result<Exp
                     let sname = b.resolve_proj_struct(sn_ptr)?;
                     let idx = idx_nat
                         .to_u32()
-                        .map_err(|_| KernelError::new(None, "projection index exceeds u32"))?;
+                        .map_err(|_| kerr("projection index exceeds u32"))?;
                     let ik = b
                         .arch()
                         .node_key(inner)
@@ -534,7 +523,6 @@ struct ModBackend<'a, 'm> {
 }
 
 impl<'a, 'm> ModBackend<'a, 'm> {
-    #[inline]
     fn name(&mut self, ptr: u64) -> Result<NameId, KernelError> {
         intern_name_mut(
             self.label,
@@ -555,21 +543,23 @@ impl<'a, 'm> ModBackend<'a, 'm> {
             .map_err(|e| ser_err(self.label, e))?;
         ptrs.into_iter().map(|np| self.name(np)).collect()
     }
-
-    #[inline]
     fn expr(&mut self, ptr: u64) -> Result<ExprId, KernelError> {
         decode_expr_dag(self, ptr)
     }
 }
 
 impl OleanDecodeBackend for ModBackend<'_, '_> {
+    type Levels<'a>
+        = &'a mut LevelBank
+    where
+        Self: 'a;
     fn label(&self) -> &str {
         self.label
     }
     fn arch(&self) -> &OleanArchive<'_> {
         self.arch
     }
-    fn arenas_mut(&mut self) -> (&mut LevelArena, &mut ExprArena) {
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena) {
         (&mut self.env.levels, &mut self.env.exprs)
     }
     fn level_cached(&self, key: u64) -> Option<LevelId> {
@@ -587,10 +577,7 @@ impl OleanDecodeBackend for ModBackend<'_, '_> {
     fn resolve_level_param(&mut self, name_ptr: u64) -> Result<NameId, KernelError> {
         let pid = self.name(name_ptr)?;
         if pid == ANON_NAME {
-            return Err(KernelError::new(
-                None,
-                "anonymous universe parameter in .olean",
-            ));
+            return Err(kerr("anonymous universe parameter in .olean"));
         }
         Ok(pid)
     }
@@ -622,14 +609,19 @@ struct WorkerWfBackend<'a, 'env, 'm> {
 }
 
 impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
+    type Levels<'a>
+        = (&'a LevelBank, &'a mut LevelScratch)
+    where
+        Self: 'a;
     fn label(&self) -> &str {
         self.label
     }
     fn arch(&self) -> &OleanArchive<'_> {
         self.arch
     }
-    fn arenas_mut(&mut self) -> (&mut LevelArena, &mut ExprArena) {
-        (&mut self.tc.levels, &mut self.tc.exprs)
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena) {
+        let (exprs, levels) = self.tc.arenas_mut();
+        (levels, exprs)
     }
     fn level_cached(&self, key: u64) -> Option<LevelId> {
         self.scratch.levels.get(&key).copied()
@@ -653,34 +645,22 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
             name_ptr,
         )?
         else {
-            return Err(KernelError::new(
-                None,
-                "undeclared universe parameter in .olean body",
-            ));
+            return Err(kerr("undeclared universe parameter in .olean body"));
         };
         if pid == ANON_NAME || !self.level_params.contains(&pid) {
-            return Err(KernelError::new(
-                None,
-                "undeclared universe parameter in .olean body",
-            ));
+            return Err(kerr("undeclared universe parameter in .olean body"));
         }
         Ok(pid)
     }
     fn check_nat_lit(&self) -> Result<(), KernelError> {
         if !self.env.nat_verified {
-            return Err(KernelError::new(
-                None,
-                "Nat literal used before valid Nat type",
-            ));
+            return Err(kerr("Nat literal used before valid Nat type"));
         }
         Ok(())
     }
     fn check_str_lit(&self) -> Result<(), KernelError> {
         if !self.env.nat_verified || !self.env.contains(self.env.wk.string_ty) {
-            return Err(KernelError::new(
-                None,
-                "String literal used before String/Nat types",
-            ));
+            return Err(kerr("String literal used before String/Nat types"));
         }
         Ok(())
     }
@@ -698,9 +678,9 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
                 .arch
                 .format_name(name_ptr)
                 .unwrap_or_else(|_| "<unknown>".to_owned());
-            return Err(KernelError::new(None, format!("unknown constant `{raw}`")));
+            return Err(kerr(format!("unknown constant `{raw}`")));
         };
-        let fail_c = |msg: String| Err(KernelError::new(None, msg));
+        let fail_c = |msg: String| Err(kerr(msg));
         let Some(info) = self.env.get(cname) else {
             return fail_c(format!(
                 "unknown constant `{}`",
@@ -748,7 +728,7 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
                 .arch
                 .format_name(name_ptr)
                 .unwrap_or_else(|_| "<unknown>".to_owned());
-            KernelError::new(None, format!("unknown projection structure `{raw}`"))
+            kerr(format!("unknown projection structure `{raw}`"))
         })
     }
 }
@@ -959,10 +939,7 @@ fn validate_header_names(
     lparams: &[NameId],
 ) -> Result<String, KernelError> {
     if name == ANON_NAME {
-        return Err(KernelError::new(
-            None,
-            "anonymous declaration name in .olean",
-        ));
+        return Err(kerr("anonymous declaration name in .olean"));
     }
     let dname = format_name(&env.names, name);
     if env.contains(name) {
@@ -1248,10 +1225,7 @@ fn ingest_olean_module(
             let mut pending = Vec::with_capacity(comp.len());
             for &ui in &comp {
                 let ModuleUnit::Single { name, entry } = &units[ui] else {
-                    return Err(KernelError::new(
-                        None,
-                        format!("cyclic inductive dependency in `{label}`"),
-                    ));
+                    return Err(kerr(format!("cyclic inductive dependency in `{label}`")));
                 };
                 let (value_ptr, is_def, safety) = match entry.kind {
                     OleanConstKind::Def {
@@ -1838,7 +1812,7 @@ fn verify_loaded_modules_with_env(
             .num_threads(workers.max(1))
             .stack_size(16 * 1024 * 1024)
             .build()
-            .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
+            .map_err(|e| kerr(format!("rayon pool failed: {e}")))?;
         let order = tessera_order::argsort_by_key(&deferred, |d| {
             (
                 d.mod_idx,
@@ -1970,28 +1944,21 @@ fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
 }
 
 fn read_olean_bundle(base_olean: &Path) -> Result<Vec<Vec<u8>>, KernelError> {
-    let b0 = fs::read(base_olean).map_err(|e| {
-        KernelError::new(
-            None,
-            format!("failed reading `{}`: {e}", base_olean.display()),
-        )
-    })?;
+    let b0 = fs::read(base_olean)
+        .map_err(|e| kerr(format!("failed reading `{}`: {e}", base_olean.display())))?;
     let (srv, prv) = (
         sibling_part(base_olean, ".server"),
         sibling_part(base_olean, ".private"),
     );
     if srv.is_file() && prv.is_file() {
-        let b1 = fs::read(&srv).map_err(|e| {
-            KernelError::new(None, format!("failed reading `{}`: {e}", srv.display()))
-        })?;
-        let b2 = fs::read(&prv).map_err(|e| {
-            KernelError::new(None, format!("failed reading `{}`: {e}", prv.display()))
-        })?;
+        let b1 =
+            fs::read(&srv).map_err(|e| kerr(format!("failed reading `{}`: {e}", srv.display())))?;
+        let b2 =
+            fs::read(&prv).map_err(|e| kerr(format!("failed reading `{}`: {e}", prv.display())))?;
         Ok(vec![b0, b1, b2])
     } else if srv.is_file() {
-        let b1 = fs::read(&srv).map_err(|e| {
-            KernelError::new(None, format!("failed reading `{}`: {e}", srv.display()))
-        })?;
+        let b1 =
+            fs::read(&srv).map_err(|e| kerr(format!("failed reading `{}`: {e}", srv.display())))?;
         Ok(vec![b0, b1])
     } else {
         Ok(vec![b0])
@@ -2072,7 +2039,7 @@ fn module_rel_path(
             OleanNameStep::Anon => {
                 segs.reverse();
                 if segs.is_empty() {
-                    return Err(KernelError::new(None, "anonymous import module name"));
+                    return Err(kerr("anonymous import module name"));
                 }
                 let mod_name = segs.join(".");
                 let mut rel = PathBuf::new();
@@ -2092,13 +2059,13 @@ fn module_rel_path(
             OleanNameStep::Num(pre, n) => {
                 let v = n
                     .to_u64()
-                    .ok_or_else(|| KernelError::new(None, "oversized module Name.num"))?;
+                    .ok_or_else(|| kerr("oversized module Name.num"))?;
                 segs.push(v.to_string());
                 raw = pre;
             }
         }
     }
-    Err(KernelError::new(None, "cyclic import module Name"))
+    Err(kerr("cyclic import module Name"))
 }
 
 fn infer_module_name_from_roots(canon_base: &Path, roots: &[PathBuf]) -> Option<String> {
@@ -2142,13 +2109,10 @@ fn dfs_load_module(
         return Ok(());
     }
     if !in_stack.insert(canon.clone()) {
-        return Err(KernelError::new(
-            None,
-            format!(
-                "cyclic .olean module import involving `{}`",
-                canon.display()
-            ),
-        ));
+        return Err(kerr(format!(
+            "cyclic .olean module import involving `{}`",
+            canon.display()
+        )));
     }
     let label = opt_mod_name
         .or_else(|| infer_module_name_from_roots(&canon, roots))
@@ -2176,13 +2140,10 @@ fn dfs_load_module(
             .map(|r| r.join(&rel_path))
             .find(|cand| cand.is_file())
         else {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "cannot locate imported module `{imp_name}` (`{}`) required by `{label}`; pass --olean-root <DIR> or set LEAN_PATH",
-                    rel_path.display()
-                ),
-            ));
+            return Err(kerr(format!(
+                "cannot locate imported module `{imp_name}` (`{}`) required by `{label}`; pass --olean-root <DIR> or set LEAN_PATH",
+                rel_path.display()
+            )));
         };
         dfs_load_module(
             &found,
@@ -2217,9 +2178,8 @@ struct PublicModSummary {
 }
 
 fn extract_public_summary(label: &str, canon: &Path) -> Result<PublicModSummary, KernelError> {
-    let b0 = fs::read(canon).map_err(|e| {
-        KernelError::new(None, format!("failed reading `{}`: {e}", canon.display()))
-    })?;
+    let b0 =
+        fs::read(canon).map_err(|e| kerr(format!("failed reading `{}`: {e}", canon.display())))?;
     let arch = OleanArchive::open_single(&b0).map_err(|e| ser_err(label, e))?;
     let n_imp = arch.imports_len().map_err(|e| ser_err(label, e))?;
     let mut imports = Vec::with_capacity(n_imp);
@@ -2259,18 +2219,15 @@ fn extract_public_summary(label: &str, canon: &Path) -> Result<PublicModSummary,
                     cur_ptr = pre;
                 }
                 OleanNameStep::Num(pre, n) => {
-                    let v = n.to_u64().ok_or_else(|| {
-                        KernelError::new(None, format!("oversized >64-bit Name.num in `{label}`"))
-                    })?;
+                    let v = n
+                        .to_u64()
+                        .ok_or_else(|| kerr(format!("oversized >64-bit Name.num in `{label}`")))?;
                     chain.push((key, Err(v)));
                     cur_ptr = pre;
                 }
             }
             if chain.len() > 4096 {
-                return Err(KernelError::new(
-                    None,
-                    format!("cyclic Name chain in `{label}`"),
-                ));
+                return Err(kerr(format!("cyclic Name chain in `{label}`")));
             }
         }
         for &(key, seg) in chain.iter().rev() {
@@ -2370,19 +2327,14 @@ impl ConeBuilder {
             .map(|r| r.join(rel_path))
             .find(|cand| cand.is_file())
         else {
-            return Err(KernelError::new(
-                None,
-                format!(
-                    "cannot locate imported module `{imp_name}` (`{}`) required by `{req_by}`; pass --olean-root <DIR> or set LEAN_PATH",
-                    rel_path.display()
-                ),
-            ));
+            return Err(kerr(format!(
+                "cannot locate imported module `{imp_name}` (`{}`) required by `{req_by}`; pass --olean-root <DIR> or set LEAN_PATH",
+                rel_path.display()
+            )));
         };
         let canon = fs::canonicalize(&found).unwrap_or(found);
         Ok(self.register_slot(canon, Some(imp_name)))
     }
-
-    #[inline]
     fn record_provider(&mut self, nid: NameId, mid: u32) {
         if let Some(&first) = self.first_provider.get(&nid) {
             if first != mid {
@@ -2862,13 +2814,10 @@ fn topo_collect_active(
         return Ok(());
     }
     if !in_stack.insert(mid) {
-        return Err(KernelError::new(
-            None,
-            format!(
-                "cyclic .olean module import involving `{}`",
-                slots[mid].label
-            ),
-        ));
+        return Err(kerr(format!(
+            "cyclic .olean module import involving `{}`",
+            slots[mid].label
+        )));
     }
     for &imp in &slots[mid].imports {
         topo_collect_active(imp, slots, in_stack, visited, out_order)?;
@@ -2895,7 +2844,7 @@ fn verify_olean_cone(
         .num_threads(workers.max(1))
         .stack_size(16 * 1024 * 1024)
         .build()
-        .map_err(|e| KernelError::new(None, format!("rayon pool failed: {e}")))?;
+        .map_err(|e| kerr(format!("rayon pool failed: {e}")))?;
     let mut cb = ConeBuilder {
         env: Environment::new(),
         roots: roots.to_vec(),
@@ -2917,9 +2866,8 @@ fn verify_olean_cone(
 
     let mut root_mids = Vec::with_capacity(norm_paths.len());
     for p in norm_paths {
-        let canon = fs::canonicalize(p).map_err(|e| {
-            KernelError::new(None, format!("failed opening `{}`: {e}", p.display()))
-        })?;
+        let canon = fs::canonicalize(p)
+            .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
         let inferred = infer_module_name_from_roots(&canon, roots);
         root_mids.push(cb.register_slot(canon, inferred));
     }
@@ -3093,7 +3041,7 @@ pub(crate) fn load_olean_paths(
     syntax: Option<&Environment>,
 ) -> Result<VerifiedExport, KernelError> {
     if paths.is_empty() {
-        return Err(KernelError::new(None, "no .olean files provided"));
+        return Err(kerr("no .olean files provided"));
     }
     let norm_paths: Vec<PathBuf> = paths.iter().map(|p| normalize_base_olean(p)).collect();
     let roots = discover_olean_roots(&norm_paths, extra_roots);
@@ -3102,9 +3050,8 @@ pub(crate) fn load_olean_paths(
     let mut any_imports = false;
     let mut standalone_loaded = Vec::with_capacity(norm_paths.len());
     for p in &norm_paths {
-        let canon = fs::canonicalize(p).map_err(|e| {
-            KernelError::new(None, format!("failed opening `{}`: {e}", p.display()))
-        })?;
+        let canon = fs::canonicalize(p)
+            .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
         let label = infer_module_name_from_roots(&canon, &roots)
             .unwrap_or_else(|| canon.display().to_string());
         let parts = read_olean_bundle(&canon)?;
@@ -3169,8 +3116,8 @@ pub(crate) fn load_path(
     if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
         return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
     }
-    let bytes = fs::read(path)
-        .map_err(|e| KernelError::new(None, format!("failed reading `{}`: {e}", path.display())))?;
+    let bytes =
+        fs::read(path).map_err(|e| kerr(format!("failed reading `{}`: {e}", path.display())))?;
     crate::import::load_bytes(&bytes, opts, syntax)
 }
 
@@ -3189,16 +3136,15 @@ pub fn check_path_auto(
         && meta.is_file()
         && meta.len() <= 8 * 1024 * 1024
     {
-        let bytes = fs::read(path).map_err(|e| {
-            KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
-        })?;
+        let bytes = fs::read(path)
+            .map_err(|e| kerr(format!("failed reading `{}`: {e}", path.display())))?;
         if flexser::is_olean_bytes(&bytes) {
             return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
         }
         return crate::import::check_bytes_auto(&bytes, opts);
     }
     let mut probe = fs::File::open(path)
-        .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
+        .map_err(|e| kerr(format!("failed opening `{}`: {e}", path.display())))?;
     let mut head_buf = [0u8; 96];
     let mut filled = 0usize;
     while filled < head_buf.len() {
@@ -3207,10 +3153,7 @@ pub fn check_path_auto(
             Ok(n) => filled += n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                return Err(KernelError::new(
-                    None,
-                    format!("failed reading `{}`: {e}", path.display()),
-                ));
+                return Err(kerr(format!("failed reading `{}`: {e}", path.display())));
             }
         }
     }
@@ -3220,13 +3163,12 @@ pub fn check_path_auto(
         return check_olean_paths(&[path.to_path_buf()], extra_roots, opts);
     }
     if head.starts_with(&crate::import::LEANKER_MAGIC) {
-        let bytes = fs::read(path).map_err(|e| {
-            KernelError::new(None, format!("failed reading `{}`: {e}", path.display()))
-        })?;
+        let bytes = fs::read(path)
+            .map_err(|e| kerr(format!("failed reading `{}`: {e}", path.display())))?;
         return crate::import::check_leanker_frame(&bytes, opts);
     }
     let file = fs::File::open(path)
-        .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", path.display())))?;
+        .map_err(|e| kerr(format!("failed opening `{}`: {e}", path.display())))?;
     let file_len = file.metadata().map_or(0, |m| m.len());
     crate::import::check_ndjson_file(file, file_len, opts)
 }
@@ -3239,7 +3181,7 @@ pub fn decode_olean_path_decls(
 ) -> Result<Vec<(ConstantInfo, Option<ExprId>)>, KernelError> {
     let base = normalize_base_olean(path);
     let canon = fs::canonicalize(&base)
-        .map_err(|e| KernelError::new(None, format!("failed opening `{}`: {e}", base.display())))?;
+        .map_err(|e| kerr(format!("failed opening `{}`: {e}", base.display())))?;
     let label = canon.display().to_string();
     let parts = read_olean_bundle(&canon)?;
     let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();

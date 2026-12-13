@@ -10,8 +10,9 @@ use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::{RawCtor, RawIndType, declare_inductive};
 use crate::lang::parser::{Expr, StructDef, TypeUnionDef};
 use crate::lang::{CompileError, CompiledDecl, Span};
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::{format_name, intern_dotted_name, intern_name_str};
+use crate::syntax::{
+    LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
+};
 
 /// Per-module metadata for lowered `lk.Struct` records and closed inductive unions.
 #[derive(Clone, Debug, Default)]
@@ -104,7 +105,7 @@ where
         ));
     }
     let mk_id = intern_name_str(&mut env.names, s_id, "mk");
-    let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
     let num_params = sdef.type_params.len();
 
     // Build `S : (T_0 : Type 0) -> ... -> Type 0`.
@@ -266,7 +267,7 @@ where
         ));
     }
 
-    let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
     let num_params = udef.type_params.len();
     let mut u_ty = type0;
     let mut u_sig_params = Vec::with_capacity(num_params);
@@ -468,7 +469,7 @@ pub(crate) fn prepare_rec_match_plan(
         rec_lvls.push(motive_sort);
         rec_lvls.extend_from_slice(&ind_lvls);
     } else if rec_info.level_params.len() == ind_lvls.len() {
-        if motive_sort != LevelArena::ZERO {
+        if motive_sort != LEVEL_ZERO {
             return Err(CompileError::new(
                 Some(sp),
                 format!(

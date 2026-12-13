@@ -9,8 +9,10 @@ use crate::env::{
     ConstantInfo, DeclKind, Environment, KernelError, QuotKind, RecRule, Safety, WfCache,
 };
 use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::{format_name, intern_dotted_name, intern_name_str};
+use crate::syntax::{
+    LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_level_param,
+    intern_name_str, level_eq, level_is_always_nonzero, level_is_zero, level_leq,
+};
 use crate::tc::{TypeChecker, WorkerTcSession};
 
 /// Raw inductive type record parsed from an export stream.
@@ -126,9 +128,9 @@ pub fn check_and_add_quot(
         return Err(derr(&dname, "quotient primitive before Quot type"));
     }
 
-    let u = env.levels.mk_param(lparams[0]);
+    let u = intern_level_param(&mut env.levels, lparams[0]);
     let sort_u = env.exprs.mk_sort(&env.levels, u);
-    let prop = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
+    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
     let b2 = env.exprs.mk_bvar(2);
@@ -157,7 +159,7 @@ pub fn check_and_add_quot(
             if eq.safety != Safety::Safe || eq.level_params.len() != 1 {
                 return Err(derr(&dname, "invalid Eq for Quot.lift"));
             }
-            let v = env.levels.mk_param(lparams[1]);
+            let v = intern_level_param(&mut env.levels, lparams[1]);
             let sort_v = env.exprs.mk_sort(&env.levels, v);
             let f_ty = mk_pis(&mut env.exprs, &[(D, b2)], b1);
             let rab = env.exprs.mk_app_many(b4, &[b1, b0]);
@@ -520,16 +522,10 @@ fn add_inductive_impl(
         }
         let (recs, detected_rec, detected_refl) = core_res?;
         if let Some(mut w) = worker {
-            let (mut exprs, levels) = w.with_tc(env, d.order_ceiling, None, false, |tc| {
-                (
-                    std::mem::replace(&mut tc.exprs, crate::expr::ExprArena::empty_placeholder()),
-                    std::mem::replace(&mut tc.levels, LevelArena::empty_placeholder()),
-                )
-            });
-            exprs.set_bulk_import(prev_bulk);
             discard_block(env, &d, flags);
+            let mut exprs = w.take_exprs_and_merge_levels(&mut env.levels);
+            exprs.set_bulk_import(prev_bulk);
             env.exprs = exprs;
-            env.levels = levels;
         } else {
             discard_block(env, &d, flags);
         }
@@ -817,7 +813,7 @@ fn compare_recursors(tc: &mut TypeChecker<'_>, d: &DeferredInductive, synth: &[R
             er.level_params[sr.level_params.len() - d.lparams.len()..] == d.lparams,
             "recursor trailing universe parameters do not match inductive levelParams",
         )?;
-        let us = universes(&mut tc.levels, &er.level_params);
+        let us = universes(tc, &er.level_params);
         let mut pairs = vec![(er.ty, sr.ty)];
         for (e, s) in er.rules.iter().zip(&sr.rules) {
             require(
@@ -831,8 +827,7 @@ fn compare_recursors(tc: &mut TypeChecker<'_>, d: &DeferredInductive, synth: &[R
             let expected = if same_lvls {
                 expected
             } else {
-                tc.exprs
-                    .subst_levels(&mut tc.levels, expected, &sr.level_params, &us)
+                tc.subst_expr_levels(expected, &sr.level_params, &us)
             };
             if tc.exprs.struct_eq(actual, expected) {
                 continue;
@@ -854,8 +849,11 @@ fn unfold(exprs: &ExprArena, e: ExprId) -> (ExprKind, Vec<ExprId>) {
     let head = exprs.unfold_apps(e, &mut args);
     (exprs.kind(head), args)
 }
-fn universes(levels: &mut LevelArena, names: &[NameId]) -> Vec<LevelId> {
-    names.iter().map(|&p| levels.mk_param(p)).collect()
+fn universes(tc: &mut TypeChecker<'_>, names: &[NameId]) -> Vec<LevelId> {
+    names
+        .iter()
+        .map(|&p| intern_level_param(&mut tc.levels_mut(), p))
+        .collect()
 }
 fn strip_gadget(env: &Environment, tc: &mut TypeChecker<'_>, dom: ExprId) -> Check<ExprId> {
     let (head, args) = unfold(&tc.exprs, dom);
@@ -1032,7 +1030,7 @@ fn check_ind_headers_in_tc(
     np: usize,
 ) -> Check<(Vec<LocalVar>, LevelId)> {
     let mut params: Vec<LocalVar> = Vec::with_capacity(np);
-    let mut level = LevelArena::ZERO;
+    let mut level = LEVEL_ZERO;
     for (i, t) in types.iter_mut().enumerate() {
         tc.ensure_type_sort(t.ty)?;
         let (opened, cur) = open_binders(tc, t.ty, &params, np)?;
@@ -1045,11 +1043,12 @@ fn check_ind_headers_in_tc(
         if i == 0 {
             level = l;
         }
+        let (b, sc) = tc.levels_mut();
         require(
-            tc.levels.eq_level(level, l),
+            level_eq(b, sc, level, l),
             "mutual inductive resultant Sort mismatch",
         )?;
-        let sort = tc.exprs.mk_sort(&tc.levels, l);
+        let sort = tc.mk_sort(l);
         let tail = close_binders(tc, &indices, sort, true);
         t.ty = close_binders(tc, &params, tail, true);
     }
@@ -1075,7 +1074,7 @@ fn synth_recursors_in_tc(
         .chain(exp.aux.iter().map(|a| a.aux_rec))
         .collect();
     let fresh_elim_param = d.fresh_elim_param;
-    let ind_us = universes(&mut tc.levels, lparams);
+    let ind_us = universes(tc, lparams);
     let mut params = Vec::with_capacity(num_params);
     let mut all_indices: Vec<Vec<LocalVar>> = Vec::with_capacity(exp_types.len());
 
@@ -1085,7 +1084,8 @@ fn synth_recursors_in_tc(
         all_indices.push(open_binders(tc, cur, &[], t.num_indices as usize)?.0);
     }
 
-    let is_prop_ind = tc.levels.is_zero(result_level);
+    let (b, sc) = tc.levels_mut();
+    let is_prop_ind = level_is_zero(b, sc, result_level);
     let mut shapes: Vec<CtorShape> = Vec::with_capacity(exp_ctors.len());
     let mut any_rec = false;
     let mut any_refl = false;
@@ -1111,7 +1111,8 @@ fn synth_recursors_in_tc(
             while let ExprKind::Pi(_, _, raw_dom, body) = tc.exprs.kind(cur) {
                 let dom = tc.exprs.instantiate_rev(raw_dom, &pending_f);
                 let field_sort = tc.infer_sort_unchecked(dom)?;
-                if !is_prop_ind && !tc.levels.leq(field_sort, result_level) {
+                let (b, sc) = tc.levels_mut();
+                if !is_prop_ind && !level_leq(b, sc, field_sort, result_level) {
                     return cerr(
                         tc,
                         "constructor field universe exceeds inductive resultant Sort",
@@ -1161,7 +1162,7 @@ fn synth_recursors_in_tc(
         }
     }
 
-    let definitely_nonzero = tc.levels.is_always_nonzero(result_level);
+    let definitely_nonzero = level_is_always_nonzero(&tc.levels(), result_level);
     let large_elim = if definitely_nonzero {
         true
     } else if exp_types.len() > 1 {
@@ -1175,7 +1176,8 @@ fn synth_recursors_in_tc(
         let mut ok = true;
         for fld in &s0.fields {
             let fs = tc.infer_sort_unchecked(fld.ty)?;
-            if !tc.levels.is_zero(fs) && !s0.indices.contains(&fld.expr) {
+            let (b, sc) = tc.levels_mut();
+            if !level_is_zero(b, sc, fs) && !s0.indices.contains(&fld.expr) {
                 ok = false;
                 break;
             }
@@ -1189,17 +1191,17 @@ fn synth_recursors_in_tc(
     let mut rec_lparams = lparams.to_vec();
     let motive_lvl = if large_elim {
         rec_lparams.insert(0, fresh_elim_param);
-        tc.levels.mk_param(fresh_elim_param)
+        intern_level_param(&mut tc.levels_mut(), fresh_elim_param)
     } else {
-        LevelArena::ZERO
+        LEVEL_ZERO
     };
-    let motive_sort = tc.exprs.mk_sort(&tc.levels, motive_lvl);
-    let rec_us = universes(&mut tc.levels, &rec_lparams);
+    let motive_sort = tc.mk_sort(motive_lvl);
+    let rec_us = universes(tc, &rec_lparams);
 
     let mut motives = Vec::with_capacity(exp_types.len());
     let mut majors = Vec::with_capacity(exp_types.len());
     for (ti, t) in exp_types.iter().enumerate() {
-        let ind_c = tc.exprs.mk_const(&tc.levels, t.name, &ind_us);
+        let ind_c = tc.mk_const(t.name, &ind_us);
         let mut ind_app = app_vars(tc, ind_c, &params);
         ind_app = app_vars(tc, ind_app, &all_indices[ti]);
         let major = push_var(tc, ind_app);
@@ -1212,7 +1214,7 @@ fn synth_recursors_in_tc(
 
     let mut minors = Vec::with_capacity(shapes.len());
     for shape in &shapes {
-        let ctor_c = tc.exprs.mk_const(&tc.levels, shape.ctor.name, &ind_us);
+        let ctor_c = tc.mk_const(shape.ctor.name, &ind_us);
         let mut ctor_app = app_vars(tc, ctor_c, &params);
         ctor_app = app_vars(tc, ctor_app, &shape.fields);
         let mut concl = tc
@@ -1268,9 +1270,7 @@ fn synth_recursors_in_tc(
             let mut ih_terms = Vec::new();
             for (fld, rec) in shape.fields.iter().zip(&shape.rec_fields) {
                 if let Some((xs, target_owner, target_indices)) = rec {
-                    let rec_c =
-                        tc.exprs
-                            .mk_const(&tc.levels, rec_names_pre[*target_owner], &rec_us);
+                    let rec_c = tc.mk_const(rec_names_pre[*target_owner], &rec_us);
                     let mut call = tc.exprs.mk_app_many(rec_c, &prefix_exprs);
                     call = tc.exprs.mk_app_many(call, target_indices);
                     let applied_fld = app_vars(tc, fld.expr, xs);
@@ -1454,7 +1454,7 @@ impl Expansion<'_> {
         let np = self.types[0].num_params as usize;
         let (_, body) = open_binders(tc, ty, params, np)?;
         let all: Vec<_> = self.types.iter().map(|t| t.name).collect();
-        let us = universes(&mut tc.levels, self.lparams);
+        let us = universes(tc, self.lparams);
         let rewritten = self.rewrite(tc, body, params, &all, &us)?;
         if rewritten == body {
             Ok(ty)
@@ -1504,7 +1504,7 @@ impl Expansion<'_> {
                     )?;
 
                     let c_us: Vec<LevelId> = tc.exprs.level_slice(sl).to_vec();
-                    let container_head = tc.exprs.mk_const(&tc.levels, cname, &c_us);
+                    let container_head = tc.mk_const(cname, &c_us);
                     let container_app = tc.exprs.mk_app_many(container_head, c_params);
                     let fvars: Vec<_> = p_vars.iter().map(|p| p.fvar).collect();
                     let container_app = tc.exprs.abstract_fvars(container_app, &fvars);
@@ -1542,12 +1542,8 @@ impl Expansion<'_> {
                             let slot = self.slots[self.next_slot].clone();
                             self.next_slot += 1;
 
-                            let m_ty_sub = tc.exprs.subst_levels(
-                                &mut tc.levels,
-                                m_info.ty,
-                                &m_info.level_params,
-                                &c_us,
-                            );
+                            let m_ty_sub =
+                                tc.subst_expr_levels(m_info.ty, &m_info.level_params, &c_us);
                             let m_ty_spec = instantiate_pi_params(tc, m_ty_sub, c_params)?;
                             let aux_ty = close_binders(tc, p_vars, m_ty_spec, true);
 
@@ -1564,12 +1560,8 @@ impl Expansion<'_> {
                                 else {
                                     return Err(err("invalid nested container constructor"));
                                 };
-                                let cty_sub = tc.exprs.subst_levels(
-                                    &mut tc.levels,
-                                    oc_info.ty,
-                                    &oc_info.level_params,
-                                    &c_us,
-                                );
+                                let cty_sub =
+                                    tc.subst_expr_levels(oc_info.ty, &oc_info.level_params, &c_us);
                                 let cty_spec = instantiate_pi_params(tc, cty_sub, c_params)?;
                                 let aux_cty = close_binders(tc, p_vars, cty_spec, true);
                                 let aux_cname = slot.ctor_names[ci];
@@ -1597,7 +1589,7 @@ impl Expansion<'_> {
                                 ..RawIndType::default()
                             });
 
-                            let member_head = tc.exprs.mk_const(&tc.levels, member, &c_us);
+                            let member_head = tc.mk_const(member, &c_us);
                             let member_app = tc.exprs.mk_app_many(member_head, c_params);
                             let member_app = tc.exprs.abstract_fvars(member_app, &fvars);
                             self.aux.push(NestedAux {
@@ -1620,7 +1612,7 @@ impl Expansion<'_> {
                         .iter()
                         .map(|&arg| self.rewrite(tc, arg, p_vars, active_inds, u_level_args))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let aux_c = tc.exprs.mk_const(&tc.levels, aux_ind, u_level_args);
+                    let aux_c = tc.mk_const(aux_ind, u_level_args);
                     let mut repl = app_vars(tc, aux_c, p_vars);
                     repl = tc.exprs.mk_app_many(repl, &rewritten_rest);
                     return Ok(repl);
@@ -1669,11 +1661,9 @@ fn restore_nested_rec(
             .map(|arg| restore_nested_rec(tc, arg, exp, memo))
             .collect::<Check<Vec<_>>>()?;
         let (base, tail) = if name == aux.aux_rec {
-            (tc.exprs.mk_const(&tc.levels, aux.user_rec, &us), &args[..])
+            (tc.mk_const(aux.user_rec, &us), &args[..])
         } else {
-            let app = tc
-                .exprs
-                .subst_levels(&mut tc.levels, aux.container_app, exp.lparams, &us);
+            let app = tc.subst_expr_levels(aux.container_app, exp.lparams, &us);
             // Instantiate the abstracted parameters simultaneously to prevent capture.
             let app = tc.exprs.instantiate_rev(app, &args[..np]);
             let base = if let Some(original) = ctor {
@@ -1681,7 +1671,7 @@ fn restore_nested_rec(
                     return Err(err("invalid nested container restoration"));
                 };
                 let us = tc.exprs.level_slice(levels).to_vec();
-                let head = tc.exprs.mk_const(&tc.levels, original, &us);
+                let head = tc.mk_const(original, &us);
                 tc.exprs.mk_app_many(head, &params)
             } else {
                 app

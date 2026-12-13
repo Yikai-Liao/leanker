@@ -16,9 +16,15 @@ use crate::lang::inductive::{
 };
 use crate::lang::parser::{CallArg, Decorator, Expr, FnDef, Item, MatchArm, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::{format_name, intern_dotted_name, intern_name_str, lookup_dotted_name};
+use crate::syntax::{
+    LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
+    lookup_dotted_name,
+};
 use crate::tc::ScopedTcSession;
+
+fn span_err(sp: Span, msg: impl Into<String>) -> CompileError {
+    CompileError::new(Some(sp), msg)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FnDeclKind {
@@ -200,7 +206,7 @@ fn lower_ind_field_ty(
     (self_id, tparams, prev_fields): (NameId, &[String], &[(String, ExprId)]),
     ty_ast: &Expr,
 ) -> Result<ExprId, CompileError> {
-    let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+    let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);
     let mut ctx = LowerCtx {
         env,
         const_masks,
@@ -292,8 +298,8 @@ fn lower_fn_def(
                 )?;
             }
             other => {
-                return Err(CompileError::new(
-                    Some(fdef.span),
+                return Err(span_err(
+                    fdef.span,
                     format!("unsupported decorator `@{other}`"),
                 ));
             }
@@ -309,8 +315,8 @@ fn lower_fn_def(
     };
     let export_str = format_name(&env.names, decl_name_id);
     if env.contains(decl_name_id) {
-        return Err(CompileError::new(
-            Some(fdef.span),
+        return Err(span_err(
+            fdef.span,
             format!("duplicate declaration name `{export_str}`"),
         ));
     }
@@ -385,8 +391,8 @@ fn lower_fn_def(
 
     if decl_kind == FnDeclKind::Axiom {
         if acc.final_val.is_some() {
-            return Err(CompileError::new(
-                Some(fdef.span),
+            return Err(span_err(
+                fdef.span,
                 "`@lk.axiom` must have `...` or `pass` body, not a `return` value",
             ));
         }
@@ -404,8 +410,8 @@ fn lower_fn_def(
                 rt
             }
         } else {
-            return Err(CompileError::new(
-                Some(fdef.span),
+            return Err(span_err(
+                fdef.span,
                 format!("`@lk.axiom {export_str}` requires a return type annotation"),
             ));
         };
@@ -417,10 +423,10 @@ fn lower_fn_def(
         }
         ctx.env
             .check_expr_wf(ax_ty, &lparam_ids, Safety::Safe)
-            .map_err(|e| CompileError::new(Some(fdef.span), format!("axiom WF error: {e}")))?;
+            .map_err(|e| span_err(fdef.span, format!("axiom WF error: {e}")))?;
         ctx.env
             .with_tc(|tc| tc.ensure_type_sort(ax_ty))
-            .map_err(|e| CompileError::new(Some(fdef.span), format!("axiom sort error: {e}")))?;
+            .map_err(|e| span_err(fdef.span, format!("axiom sort error: {e}")))?;
         let ax_bit = if ctx.axiom_names.len() < 28 {
             let b = 1u32 << ctx.axiom_names.len();
             ctx.axiom_names.push(export_str.clone());
@@ -438,7 +444,7 @@ fn lower_fn_def(
                 order_id: 0,
                 kind: DeclKind::Axiom,
             })
-            .map_err(|e| CompileError::new(Some(fdef.span), e.to_string()))?;
+            .map_err(|e| span_err(fdef.span, e.to_string()))?;
         ctx.env.set_sig_meta(
             decl_name_id,
             DeclSigMeta {
@@ -458,8 +464,8 @@ fn lower_fn_def(
     }
 
     let mut body_val = acc.final_val.ok_or_else(|| {
-        CompileError::new(
-            Some(fdef.span),
+        span_err(
+            fdef.span,
             format!(
                 "`{}` lacks a concluding `return`, `match`, or `assert`",
                 fdef.name
@@ -478,7 +484,7 @@ fn lower_fn_def(
                     .exprs
                     .mk_pi(frame.name_id, frame.bi, frame.ty, body_val);
             }
-            let prop_sort = ctx.env.exprs.mk_sort(&ctx.env.levels, LevelArena::ZERO);
+            let prop_sort = ctx.env.exprs.mk_sort(&ctx.env.levels, LEVEL_ZERO);
             let meta = DeclSigMeta {
                 params: Vec::new(),
                 val_binders: outer_sig,
@@ -517,8 +523,8 @@ fn lower_fn_def(
                 } else if !is_thm {
                     ctx.infer_type_bvar(body_val, fdef.span)?
                 } else {
-                    return Err(CompileError::new(
-                        Some(fdef.span),
+                    return Err(span_err(
+                        fdef.span,
                         format!(
                             "theorem `{}` requires `implements=...`, a return type annotation, or `assert`",
                             fdef.name
@@ -549,25 +555,15 @@ fn lower_fn_def(
     // Mandatory Layer 0 Kernel TCB Gate (`check_expr_wf` + `TypeChecker::check_decl_body`).
     ctx.env
         .check_expr_wf(body_ty, &lparam_ids, Safety::Safe)
-        .map_err(|e| {
-            CompileError::new(
-                Some(fdef.span),
-                format!("type WF error in `{export_str}`: {e}"),
-            )
-        })?;
+        .map_err(|e| span_err(fdef.span, format!("type WF error in `{export_str}`: {e}")))?;
     ctx.env
         .check_expr_wf(body_val, &lparam_ids, Safety::Safe)
-        .map_err(|e| {
-            CompileError::new(
-                Some(fdef.span),
-                format!("body WF error in `{export_str}`: {e}"),
-            )
-        })?;
+        .map_err(|e| span_err(fdef.span, format!("body WF error in `{export_str}`: {e}")))?;
     ctx.env
         .with_tc(|tc| tc.check_decl_body(body_ty, body_val, is_theorem))
         .map_err(|e| {
-            CompileError::new(
-                Some(fdef.span),
+            span_err(
+                fdef.span,
                 format!("kernel typecheck failed for `{export_str}`: {e}"),
             )
         })?;
@@ -594,7 +590,7 @@ fn lower_fn_def(
             order_id: 0,
             kind,
         })
-        .map_err(|e| CompileError::new(Some(fdef.span), e.to_string()))?;
+        .map_err(|e| span_err(fdef.span, e.to_string()))?;
     ctx.env.set_sig_meta(decl_name_id, sig_meta);
     ctx.const_masks.insert(decl_name_id, mask);
 
@@ -738,8 +734,8 @@ fn parse_param_call_args(args: &[CallArg], sp: Span) -> Result<(&Expr, BinderInf
         match a {
             CallArg::Pos(e) => {
                 if ty_ast.is_some() {
-                    return Err(CompileError::new(
-                        Some(sp),
+                    return Err(span_err(
+                        sp,
                         "`lk.param` takes exactly 1 positional type argument",
                     ));
                 }
@@ -751,15 +747,15 @@ fn parse_param_call_args(args: &[CallArg], sp: Span) -> Result<(&Expr, BinderInf
                 ("strict_implicit", Expr::BoolLit(true, _)) => bi = BinderInfo::StrictImplicit,
                 ("inst" | "implicit" | "strict_implicit", Expr::BoolLit(false, _)) => {}
                 _ => {
-                    return Err(CompileError::new(
-                        Some(sp),
+                    return Err(span_err(
+                        sp,
                         format!("unsupported `lk.param` keyword `{name}`"),
                     ));
                 }
             },
         }
     }
-    let ty = ty_ast.ok_or_else(|| CompileError::new(Some(sp), "`lk.param` missing type"))?;
+    let ty = ty_ast.ok_or_else(|| span_err(sp, "`lk.param` missing type"))?;
     Ok((ty, bi))
 }
 
@@ -797,7 +793,7 @@ impl<'a> LowerCtx<'a> {
         sp: Span,
     ) -> Option<ExprId> {
         if decl_kind == FnDeclKind::Prop {
-            return Some(self.env.exprs.mk_sort(&self.env.levels, LevelArena::ZERO));
+            return Some(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO));
         }
         if let Some(g) = in_body_goal_ty {
             return Some(g);
@@ -832,10 +828,10 @@ impl<'a> LowerCtx<'a> {
                     };
                     cur_open = sess
                         .whnf_open(cur_open)
-                        .map_err(|e| CompileError::new(Some(sp), format!("WHNF error: {e}")))?;
+                        .map_err(|e| span_err(sp, format!("WHNF error: {e}")))?;
                     let ExprKind::Pi(_, _, _, body) = sess.tc.exprs.kind(cur_open) else {
-                        return Err(CompileError::new(
-                            Some(sp),
+                        return Err(span_err(
+                            sp,
                             "too many telescope binders for `implements=...` target type",
                         ));
                     };
@@ -868,8 +864,8 @@ impl<'a> LowerCtx<'a> {
                             };
                             for arg in args {
                                 let CallArg::Pos(d_ast) = arg else {
-                                    return Err(CompileError::new(
-                                        Some(*span),
+                                    return Err(span_err(
+                                        *span,
                                         "`lk.using(...)` accepts only positional dictionaries",
                                     ));
                                 };
@@ -880,8 +876,8 @@ impl<'a> LowerCtx<'a> {
                                 });
                             }
                         } else {
-                            return Err(CompileError::new(
-                                Some(*span),
+                            return Err(span_err(
+                                *span,
                                 "only `with lk.using(...):` is supported in `lk`",
                             ));
                         }
@@ -911,8 +907,7 @@ impl<'a> LowerCtx<'a> {
                                 CallArg::Pos(e) => ("_h".to_owned(), e),
                                 CallArg::Kw { name, value } => (name.clone(), value),
                             };
-                            let prop_sort =
-                                self.env.exprs.mk_sort(&self.env.levels, LevelArena::ZERO);
+                            let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
                             let dom = self.lower_expr_expected(hexpr, Some(prop_sort))?;
                             let h_id = intern_name_str(&mut self.env.names, 0, &hname);
                             self.push_binder(hname, h_id, BinderInfo::Default, dom);
@@ -922,8 +917,8 @@ impl<'a> LowerCtx<'a> {
                             unreachable!()
                         };
                         let [CallArg::Pos(g_ast)] = args.as_slice() else {
-                            return Err(CompileError::new(
-                                Some(*span),
+                            return Err(span_err(
+                                *span,
                                 "`lk.goal_type` expects 1 positional type expression",
                             ));
                         };
@@ -978,11 +973,11 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 Stmt::Assert { test, proof, span } => {
-                    let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LevelArena::ZERO);
+                    let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
                     let p_ty = self.lower_expr_expected(test, Some(prop_sort))?;
                     let Some(pr_ast) = proof else {
-                        return Err(CompileError::new(
-                            Some(*span),
+                        return Err(span_err(
+                            *span,
                             "`assert` requires an explicit proof expression (`assert Goal, proof`)",
                         ));
                     };
@@ -998,8 +993,8 @@ impl<'a> LowerCtx<'a> {
                 }
                 Stmt::Return { value, span } => {
                     let Some(v_ast) = value else {
-                        return Err(CompileError::new(
-                            Some(*span),
+                        return Err(span_err(
+                            *span,
                             "empty `return` is not permitted in `lk` declarations",
                         ));
                     };
@@ -1039,15 +1034,12 @@ impl<'a> LowerCtx<'a> {
         sp: Span,
     ) -> Result<ExprId, CompileError> {
         if arms.is_empty() {
-            return Err(CompileError::new(
-                Some(sp),
-                "`match` must have at least 1 `case` arm",
-            ));
+            return Err(span_err(sp, "`match` must have at least 1 `case` arm"));
         }
         for arm in arms {
             if arm.is_wildcard {
-                return Err(CompileError::new(
-                    Some(arm.span),
+                return Err(span_err(
+                    arm.span,
                     "wildcard `case _:` is forbidden; `match` must exhaustively cover every constructor",
                 ));
             }
@@ -1055,16 +1047,16 @@ impl<'a> LowerCtx<'a> {
         let subj_e = self.lower_expr_expected(subject, None)?;
         let subj_ty = self.infer_type_bvar(subj_e, sp)?;
         let target_ty = expected_goal.ok_or_else(|| {
-            CompileError::new(
-                Some(sp),
+            span_err(
+                sp,
                 "functions using `match` must declare a return type annotation",
             )
         })?;
         let motive_sort = self.infer_sort_bvar(target_ty, sp)?;
         let plan = prepare_rec_match_plan(self.env, subj_ty, motive_sort, sp)?;
         if !plan.index_args.is_empty() {
-            return Err(CompileError::new(
-                Some(sp),
+            return Err(span_err(
+                sp,
                 "surface `match` supports uniform-parameter inductive types (`num_indices == 0`)",
             ));
         }
@@ -1082,7 +1074,7 @@ impl<'a> LowerCtx<'a> {
                 let joined = arm.ctor_path.join(".");
                 self.lookup_const_by_ident(&joined).unwrap_or(0)
             };
-            let arm_err = |msg| Err(CompileError::new(Some(arm.span), msg));
+            let arm_err = |msg| Err(span_err(arm.span, msg));
             let Some(cidx) = plan.ctors.iter().position(|&(cid, _)| cid == cand_id) else {
                 let ind_s = format_name(&self.env.names, plan.ind_name);
                 return arm_err(format!(
@@ -1112,8 +1104,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
         if !missing.is_empty() {
-            return Err(CompileError::new(
-                Some(sp),
+            return Err(span_err(
+                sp,
                 format!(
                     "non-exhaustive `match`: missing constructor(s) {}",
                     missing.join(", ")
@@ -1158,8 +1150,8 @@ impl<'a> LowerCtx<'a> {
                 while self.binder_frames.len() > base_frames {
                     self.pop_binder(saved_locals);
                 }
-                return Err(CompileError::new(
-                    Some(arm.span),
+                return Err(span_err(
+                    arm.span,
                     "recursor minor premise has fewer binders than constructor fields",
                 ));
             }
@@ -1181,8 +1173,8 @@ impl<'a> LowerCtx<'a> {
                 while self.binder_frames.len() > base_frames {
                     self.pop_binder(saved_locals);
                 }
-                return Err(CompileError::new(
-                    Some(arm.span),
+                return Err(span_err(
+                    arm.span,
                     "`case` arm must conclude with `return <expr>`",
                 ));
             };
@@ -1248,9 +1240,9 @@ impl<'a> LowerCtx<'a> {
         }
         self.run_in_open_tc(|sess, _, _| {
             let e_open = sess.open_bvars(e_bvar);
-            let ty_open = sess.infer_open(e_open).map_err(|ke| {
-                CompileError::new(Some(sp), format!("cannot infer expression type: {ke}"))
-            })?;
+            let ty_open = sess
+                .infer_open(e_open)
+                .map_err(|ke| span_err(sp, format!("cannot infer expression type: {ke}")))?;
             Ok(sess.close_to_bvars(ty_open))
         })
     }
@@ -1263,7 +1255,7 @@ impl<'a> LowerCtx<'a> {
         self.run_in_open_tc(|sess, _, _| {
             let ty_open = sess.open_bvars(ty_bvar);
             sess.ensure_sort_open(ty_open)
-                .map_err(|ke| CompileError::new(Some(sp), format!("expected Sort/Type: {ke}")))
+                .map_err(|ke| span_err(sp, format!("expected Sort/Type: {ke}")))
         })
     }
 
@@ -1276,9 +1268,9 @@ impl<'a> LowerCtx<'a> {
             let open = sess.open_bvars(ty_bvar);
             let w = sess
                 .whnf_open(open)
-                .map_err(|ke| CompileError::new(Some(sp), format!("WHNF failed: {ke}")))?;
+                .map_err(|ke| span_err(sp, format!("WHNF failed: {ke}")))?;
             let ExprKind::Pi(_, _, dom, _) = sess.tc.exprs.kind(w) else {
-                return Err(CompileError::new(Some(sp), "expected function Pi type"));
+                return Err(span_err(sp, "expected function Pi type"));
             };
             Ok(sess.close_to_bvars(dom))
         })

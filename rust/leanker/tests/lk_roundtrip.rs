@@ -7,7 +7,7 @@ use leanker::expr::BinderInfo;
 use leanker::io::lift::{ExtractedDecl, lift_decls_to_python};
 use leanker::io::mangle::{decode_name, encode_name};
 use leanker::lang::compile_module;
-use leanker::level::LevelArena;
+use leanker::syntax::LEVEL_ZERO;
 use leanker::{CheckOptions, ImporterSession};
 
 #[test]
@@ -60,7 +60,7 @@ fn lift_and_compile_roundtrip_with_dag_sharing_and_open_aliases() {
     // Build a deep diamond DAG proof of `(Q : Prop) -> Q -> Q` and lift it to Python `lk`.
     let q_id = leanker::syntax::intern_name_str(&mut env.names, 0, "Q");
     let h_id = leanker::syntax::intern_name_str(&mut env.names, 0, "h");
-    let prop_e = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
+    let prop_e = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
     let inner_pi = env.exprs.mk_pi(h_id, BinderInfo::Default, b0, b1);
@@ -165,4 +165,113 @@ fn name_bank_iterative_format_policy_lookup_and_rewind() {
     let rendered = format_name(&bank, deep);
     assert!(rendered.starts_with("seg.1.seg.3."));
     assert!(rendered.ends_with(".seg.24999"));
+}
+
+#[test]
+fn level_bank_scratch_merge_imax_overflow_and_memo_table() {
+    use leanker::nbe::{
+        EMPTY_LEVELS, ID_LEVEL_SUB, LevelSubTable, apply_level_sub, intern_level_slice,
+        level_slice, level_slices_eq, mk_level_sub, strip_motive_level,
+    };
+    use leanker::syntax::{
+        ANON_NAME, LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelScratch, LevelView, NameBank,
+        check_level_params, intern_level_imax, intern_level_max, intern_level_param,
+        intern_level_succ, intern_name_str, level_eq, level_is_zero, level_leq, level_param_mask,
+        level_view, merge_level_scratch, rewind_levels, sync_level_scratch_base,
+    };
+
+    let mut names = NameBank::new();
+    let u_nm = intern_name_str(&mut names, ANON_NAME, "u");
+    let v_nm = intern_name_str(&mut names, ANON_NAME, "v");
+    let w_nm = intern_name_str(&mut names, ANON_NAME, "w");
+
+    let mut bank = LevelBank::new();
+    let mark = bank.mark();
+    let u = intern_level_param(&mut bank, u_nm);
+    let u_mask = level_param_mask(&bank, u);
+    assert_eq!(u_mask, 1);
+    rewind_levels(&mut bank, mark);
+    assert_eq!(bank.len() as u32, mark.nodes_len());
+    // Freed parameter bit slot 0 must be deterministically reused after rewind.
+    let v_first = intern_level_param(&mut bank, v_nm);
+    assert_eq!(level_param_mask(&bank, v_first), 1);
+    rewind_levels(&mut bank, mark);
+
+    let u = intern_level_param(&mut bank, u_nm);
+    let mut sc = LevelScratch::new(&bank);
+    let v = intern_level_param(&mut (&bank, &mut sc), v_nm);
+    let max_uv = intern_level_max(&mut (&bank, &mut sc), u, v);
+    let imax_u_max = intern_level_imax(&mut (&bank, &mut sc), u, max_uv);
+    let su = intern_level_succ(&mut (&bank, &mut sc), u);
+    let imax_su_v = intern_level_imax(&mut (&bank, &mut sc), su, v);
+    let s_max_uv = intern_level_succ(&mut (&bank, &mut sc), max_uv);
+    let max_su_v = intern_level_max(&mut (&bank, &mut sc), su, v);
+    assert!(level_eq(&bank, &mut sc, imax_u_max, max_uv));
+    assert!(level_leq(&bank, &mut sc, imax_su_v, s_max_uv));
+    assert!(!level_eq(&bank, &mut sc, imax_su_v, max_su_v));
+    let imax_u_0 = intern_level_imax(&mut (&bank, &mut sc), u, LEVEL_ZERO);
+    assert!(level_is_zero(&bank, &mut sc, imax_u_0));
+
+    // Merge scratch overlay into permanent LevelBank: IDs and masks stay invariant.
+    let pre_mask = level_param_mask(&(&bank, &sc), imax_su_v);
+    merge_level_scratch(&mut bank, &mut sc);
+    assert!(sc.is_empty());
+    assert_eq!(level_view(&bank, v), LevelView::Param(v_nm));
+    assert_eq!(level_param_mask(&bank, imax_su_v), pre_mask);
+
+    // >63 distinct universe parameters exercise bit-63 overflow exact DAG fallback.
+    let mut many_params = Vec::new();
+    let mut acc = LEVEL_ZERO;
+    for idx in 0..70 {
+        let pnm = intern_name_str(&mut names, ANON_NAME, &format!("p{idx}"));
+        many_params.push(pnm);
+        let pl = intern_level_param(&mut bank, pnm);
+        acc = intern_level_max(&mut bank, acc, pl);
+    }
+    assert!(check_level_params(&bank, acc, &many_params));
+    assert!(!check_level_params(&bank, acc, &many_params[..69]));
+
+    // LevelSubTable identity collapse, substitution memoization, and motive stripping.
+    let w = intern_level_param(&mut bank, w_nm);
+    let mut subs = LevelSubTable::new();
+    assert!(level_slice(&subs, EMPTY_LEVELS).is_empty());
+    let id_args = intern_level_slice(&mut subs, &[u, v, w]);
+    assert_eq!(
+        mk_level_sub(&mut subs, &bank, &[u_nm, v_nm, w_nm], id_args),
+        ID_LEVEL_SUB
+    );
+    let concrete_args = intern_level_slice(&mut subs, &[LEVEL_ONE, LEVEL_ZERO]);
+    let sub = mk_level_sub(&mut subs, &bank, &[u_nm, v_nm], concrete_args);
+    assert_ne!(sub, ID_LEVEL_SUB);
+    assert_eq!(
+        apply_level_sub(&mut subs, &mut (&bank, &mut sc), sub, imax_su_v),
+        LEVEL_ZERO
+    );
+    let s1 = intern_level_slice(&mut subs, &[imax_u_max]);
+    let s2 = intern_level_slice(&mut subs, &[max_uv]);
+    assert!(level_slices_eq(&subs, &bank, &mut sc, s1, s2));
+    assert_eq!(
+        strip_motive_level(&mut subs, id_args, 2),
+        Some(intern_level_slice(&mut subs, &[v, w]))
+    );
+    assert_eq!(strip_motive_level(&mut subs, id_args, 3), Some(id_args));
+    assert_eq!(strip_motive_level(&mut subs, id_args, 1), None);
+
+    // Same-length rollback ABA hazard: rewinding LevelBank and re-populating to the identical
+    // node count with inverted level meanings must invalidate stale leq_cache verdicts.
+    let mut aba_bank = LevelBank::new();
+    let aba_mark = aba_bank.mark();
+    let a1 = intern_level_param(&mut aba_bank, u_nm);
+    let b1 = intern_level_succ(&mut aba_bank, a1);
+    let len_before = aba_bank.len();
+    let mut aba_sc = LevelScratch::new(&aba_bank);
+    assert!(level_leq(&aba_bank, &mut aba_sc, a1, b1));
+    rewind_levels(&mut aba_bank, aba_mark);
+    // Re-intern at the exact same LevelIds with swapped semantics: slot a1 := 1, slot b1 := Param(u)
+    // Wait: slot 1 is already LEVEL_ONE, so intern slot a1 := Param(v), slot b1 := Param(u) (incomparable!).
+    let a2 = intern_level_param(&mut aba_bank, v_nm);
+    let b2 = intern_level_param(&mut aba_bank, u_nm);
+    assert_eq!((a2, b2, aba_bank.len()), (a1, b1, len_before));
+    assert!(!level_leq(&aba_bank, &mut aba_sc, a2, b2));
+    assert!(!sync_level_scratch_base(&aba_bank, &mut aba_sc));
 }

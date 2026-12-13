@@ -19,8 +19,7 @@ use crate::io::equiv::{
 use crate::io::lift::{ExtractedDecl, lift_decls_to_python, load_ndjson_foundation_and_extract};
 use crate::io::resugar::generate_pyi_stubs;
 use crate::lang::{CompileMode, compile_module_in_session};
-use crate::level::NameId;
-use crate::syntax::format_name;
+use crate::syntax::{NameId, format_name};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionKey {

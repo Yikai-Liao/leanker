@@ -14,8 +14,8 @@ use leanker::induct::{RawCtor, RawIndType, declare_inductive};
 use leanker::io::lift::{ExtractedDecl, lift_decls_to_python};
 use leanker::lang::compile_module_with_masks;
 use leanker::{
-    BinderInfo, CheckOptions, ConstantInfo, DeclKind, EnvMark, Environment, ExprId, LevelArena,
-    Reducibility, Safety, TypeChecker, check_ndjson, check_ndjson_reader,
+    BinderInfo, CheckOptions, ConstantInfo, DeclKind, EnvMark, Environment, ExprId, Reducibility,
+    Safety, TypeChecker, check_ndjson, check_ndjson_reader,
 };
 
 fn build_ndjson_fixture(num_decls: usize) -> Vec<u8> {
@@ -121,14 +121,16 @@ impl DefEqWhnfKernel {
         )
         .expect("seed whnf env");
         let mut env = sess.env;
-        let sort1 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+        let sort1 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
         let mut pairs = Vec::with_capacity(depth);
         for i in 0..depth {
             let nm = leanker::syntax::intern_dotted_name(
                 &mut env.names,
                 &format!("d_{}", i % depth.max(4)),
             );
-            let f = env.exprs.mk_const(&env.levels, nm, &[LevelArena::ONE]);
+            let f = env
+                .exprs
+                .mk_const(&env.levels, nm, &[leanker::syntax::LEVEL_ONE]);
             let lhs = env.exprs.mk_app(f, sort1);
             pairs.push((lhs, sort1));
         }
@@ -174,7 +176,7 @@ fn seed_eq_and_nat_env() -> Environment {
     let nat_id = env.wk.nat;
     let zero_id = env.wk.nat_zero;
     let succ_id = env.wk.nat_succ;
-    let type0 = env.exprs.mk_sort(&env.levels, LevelArena::ONE);
+    let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
     let nat_c = env.exprs.mk_const(&env.levels, nat_id, &[]);
     let succ_ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
     declare_inductive(
@@ -219,9 +221,9 @@ fn seed_eq_and_nat_env() -> Environment {
 
     // 2. Eq.{u} : {α : Sort u} -> α -> α -> Prop
     let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
-    let u_lvl = env.levels.mk_param(u_nm);
+    let u_lvl = leanker::syntax::intern_level_param(&mut env.levels, u_nm);
     let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
-    let prop = env.exprs.mk_sort(&env.levels, LevelArena::ZERO);
+    let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
     let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
     let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
     let b0 = env.exprs.mk_bvar(0);

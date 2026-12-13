@@ -12,8 +12,7 @@ use crate::io::cone_scan::{NONE_IE, get_bit};
 use crate::io::lift::{
     RawCtorRec, RawDeclRec, RawIndTypeRec, RawRecRec, RawRecRuleRec, map_ie, res_level, res_name,
 };
-use crate::level::{LevelId, NameId};
-use crate::syntax::parse_decimal_nat;
+use crate::syntax::{LevelId, NameId, parse_decimal_nat};
 
 #[inline]
 fn trap_kerr<T>(

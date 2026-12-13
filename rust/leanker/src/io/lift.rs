@@ -20,8 +20,15 @@ use crate::io::cone_scan::{
 use crate::io::lift_parse::{
     build_decl_sig_meta, parse_raw_ind_group, parse_raw_scalar_decl, pass2_ie_record,
 };
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::{NameBank, format_name, intern_name_num, intern_name_str, lookup_dotted_name};
+use crate::syntax::{
+    LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, format_name, intern_level_imax,
+    intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
+    lookup_dotted_name,
+};
+fn lift_err(msg: impl Into<String>) -> KernelError {
+    KernelError::new(None, msg)
+}
+
 /// Bit 30 marks >= 30th distinct axiom (always unpermitted under standard 3-axiom gates).
 pub const AXIOM_OVERFLOW_BIT: u32 = 1u32 << 30;
 /// Bit 31 marks transitive reachability of any `unsafe` or `partial` declaration.
@@ -205,7 +212,7 @@ pub fn load_ndjson_cone(
     };
     let mut env = Environment::with_expr_capacity(init_cap);
     let mut name_map: Vec<NameId> = vec![0];
-    let mut level_map: Vec<LevelId> = vec![LevelArena::ZERO];
+    let mut level_map: Vec<LevelId> = vec![LEVEL_ZERO];
 
     let track_ax = !(target_roots.is_some() && withhold_names.is_empty());
     let mut ie_edges: Vec<[u32; 2]> = Vec::with_capacity(1_048_576);
@@ -222,9 +229,8 @@ pub fn load_ndjson_cone(
 
     // Pass 1: stream names, levels, expression dependency edges, and axiom bitmasks.
     {
-        let file = File::open(path).map_err(|e| {
-            KernelError::new(None, format!("failed opening `{}`: {e}", path.display()))
-        })?;
+        let file = File::open(path)
+            .map_err(|e| lift_err(format!("failed opening `{}`: {e}", path.display())))?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
         let mut line = Vec::with_capacity(8192);
         let mut scratch = Vec::with_capacity(256);
@@ -233,7 +239,7 @@ pub fn load_ndjson_cone(
             line.clear();
             let n = reader
                 .read_until(b'\n', &mut line)
-                .map_err(|e| KernelError::new(None, format!("read error: {e}")))?;
+                .map_err(|e| lift_err(format!("read error: {e}")))?;
             if n == 0 {
                 break;
             }
@@ -271,7 +277,7 @@ pub fn load_ndjson_cone(
                 return Err(e);
             }
             if let Err(se) = pres {
-                return Err(KernelError::new(None, format!("NDJSON Pass-1 error: {se}")));
+                return Err(lift_err(format!("NDJSON Pass-1 error: {se}")));
             }
         }
     }
@@ -484,9 +490,8 @@ pub fn load_ndjson_cone(
     let mut binder_chain: HashMap<u32, (u8, NameId, BinderInfo, u32)> = HashMap::new();
     env.exprs.set_bulk_import(true);
     {
-        let file = File::open(path).map_err(|e| {
-            KernelError::new(None, format!("failed reopening `{}`: {e}", path.display()))
-        })?;
+        let file = File::open(path)
+            .map_err(|e| lift_err(format!("failed reopening `{}`: {e}", path.display())))?;
         let mut reader = BufReader::with_capacity(1 << 20, file);
         let mut line = Vec::with_capacity(8192);
         let mut scratch = Vec::with_capacity(256);
@@ -495,7 +500,7 @@ pub fn load_ndjson_cone(
             line.clear();
             let n = reader
                 .read_until(b'\n', &mut line)
-                .map_err(|e| KernelError::new(None, format!("read error: {e}")))?;
+                .map_err(|e| lift_err(format!("read error: {e}")))?;
             if n == 0 {
                 break;
             }
@@ -522,7 +527,7 @@ pub fn load_ndjson_cone(
                 return Err(e);
             }
             if let Err(se) = pres {
-                return Err(KernelError::new(None, format!("NDJSON Pass-2 error: {se}")));
+                return Err(lift_err(format!("NDJSON Pass-2 error: {se}")));
             }
         }
     }
@@ -756,10 +761,7 @@ pub fn load_ndjson_cone(
 pub(super) fn map_ie(expr_map: &[ExprId], raw: u32) -> Result<ExprId, KernelError> {
     let e = expr_map.get(raw as usize).copied().unwrap_or(u32::MAX);
     if e == u32::MAX {
-        Err(KernelError::new(
-            None,
-            format!("unmaterialized raw ie {raw}"),
-        ))
+        Err(lift_err(format!("unmaterialized raw ie {raw}")))
     } else {
         Ok(e)
     }
@@ -805,7 +807,7 @@ pub(super) fn res_name(name_map: &[NameId], raw: u64) -> Result<NameId, KernelEr
     name_map
         .get(raw as usize)
         .copied()
-        .ok_or_else(|| KernelError::new(None, format!("unknown raw name {raw}")))
+        .ok_or_else(|| lift_err(format!("unknown raw name {raw}")))
 }
 
 #[inline]
@@ -813,7 +815,7 @@ pub(super) fn res_level(level_map: &[LevelId], raw: u64) -> Result<LevelId, Kern
     level_map
         .get(raw as usize)
         .copied()
-        .ok_or_else(|| KernelError::new(None, format!("unknown raw level {raw}")))
+        .ok_or_else(|| lift_err(format!("unknown raw level {raw}")))
 }
 
 #[inline]
@@ -823,7 +825,7 @@ fn get_ie_mask(ie_ax_mask: &[u32], raw: u32) -> u32 {
 
 struct Pass1State<'a> {
     names: &'a mut NameBank,
-    levels: &'a mut LevelArena,
+    levels: &'a mut LevelBank,
     name_map: &'a mut Vec<NameId>,
     level_map: &'a mut Vec<LevelId>,
     ie_edges: &'a mut Vec<[u32; 2]>,
@@ -1151,7 +1153,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
     if let Some(ke) = inner_err {
         return Err(ke);
     }
-    sres.map_err(|se| KernelError::new(None, format!("JSON cursor error: {se}")))?;
+    sres.map_err(|se| lift_err(format!("JSON cursor error: {se}")))?;
 
     if let Some(idx) = rec_in {
         let nid = if let Some((pre, ref s)) = name_str {
@@ -1161,7 +1163,7 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
             let pid = res_name(name_map, pre)?;
             intern_name_num(names, pid, num)
         } else {
-            return Err(KernelError::new(None, "malformed name record"));
+            return Err(lift_err("malformed name record"));
         };
         if idx >= name_map.len() {
             name_map.resize(idx + 1, 0);
@@ -1170,23 +1172,23 @@ fn pass1_record(cur: &mut JsonCursor<'_, '_>, st: &mut Pass1State<'_>) -> Result
     } else if let Some(idx) = rec_il {
         let lid = if let Some(u) = lvl_succ {
             let base = res_level(level_map, u)?;
-            levels.mk_succ(base)
+            intern_level_succ(levels, base)
         } else if let Some(p) = lvl_param {
             let pname = res_name(name_map, p)?;
-            levels.mk_param(pname)
+            intern_level_param(levels, pname)
         } else if let Some((a, b)) = lvl_max {
             let la = res_level(level_map, a as u64)?;
             let lb = res_level(level_map, b as u64)?;
-            levels.mk_max(la, lb)
+            intern_level_max(levels, la, lb)
         } else if let Some((a, b)) = lvl_imax {
             let la = res_level(level_map, a as u64)?;
             let lb = res_level(level_map, b as u64)?;
-            levels.mk_imax(la, lb)
+            intern_level_imax(levels, la, lb)
         } else {
-            return Err(KernelError::new(None, "malformed level record"));
+            return Err(lift_err("malformed level record"));
         };
         if idx >= level_map.len() {
-            level_map.resize(idx + 1, LevelArena::ZERO);
+            level_map.resize(idx + 1, LEVEL_ZERO);
         }
         level_map[idx] = lid;
     } else if let Some(idx) = rec_ie {

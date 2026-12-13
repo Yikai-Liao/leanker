@@ -11,11 +11,11 @@ use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::expr::{ExprId, ExprKind};
 use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
 use crate::lang::CompiledDecl;
-use crate::level::{LevelArena, LevelData, LevelId};
 use crate::olean::decode_olean_path_decls;
 use crate::syntax::{
-    NameBank, NameId, NameView, format_name, intern_name_num, intern_name_str, lookup_dotted_name,
-    name_view,
+    LEVEL_ZERO, LevelId, LevelView, NameBank, NameId, NameView, format_name, intern_level_imax,
+    intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
+    level_view, lookup_dotted_name, name_view,
 };
 
 /// Parsed `comparator.json` verification challenge specification.
@@ -53,9 +53,9 @@ pub struct DeclEquivCert {
     pub name: String,
     /// `"theorem"` or `"def"`.
     pub kind: String,
-    /// `true` iff `is_def_eq_typed(py.ty, lean.ty)` holds.
+    /// `true` iff `is_def_eq(py.ty, lean.ty)` holds.
     pub type_def_eq: bool,
-    /// `true` iff `is_def_eq_typed(py.value, lean.value)` holds.
+    /// `true` iff `is_def_eq(py.value, lean.value)` holds.
     pub value_def_eq: bool,
     /// `true` iff `py.ty` and `lean.ty` are structurally alpha-equivalent.
     pub type_alpha_eq: bool,
@@ -318,7 +318,7 @@ fn compare(env: &mut Environment, actual: ExprId, expected: ExprId) -> Result<()
 }
 
 fn def_eq_typed(env: &mut Environment, a: ExprId, b: ExprId) -> bool {
-    a == b || env.with_tc(|tc| tc.is_def_eq_typed(a, b)).unwrap_or(false)
+    a == b || env.with_tc(|tc| tc.is_def_eq(a, b)).unwrap_or(false)
 }
 
 /// Checks binder-name-agnostic structural alpha-equivalence over [`ExprId`] DAGs.
@@ -374,26 +374,26 @@ impl Xfer<'_> {
     }
 
     fn level(&mut self, lid: LevelId, params: (&[NameId], &[NameId])) -> LevelId {
-        match self.src.levels.get(lid) {
-            LevelData::Zero => LevelArena::ZERO,
-            LevelData::Succ(u) => {
+        match level_view(&self.src.levels, lid) {
+            LevelView::Zero => LEVEL_ZERO,
+            LevelView::Succ(u) => {
                 let inner = self.level(u, params);
-                self.dst.levels.mk_succ(inner)
+                intern_level_succ(&mut self.dst.levels, inner)
             }
-            LevelData::Max(a, b) | LevelData::IMax(a, b) => {
+            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
                 let (a, b) = (self.level(a, params), self.level(b, params));
-                if matches!(self.src.levels.get(lid), LevelData::Max(..)) {
-                    self.dst.levels.mk_max(a, b)
+                if matches!(level_view(&self.src.levels, lid), LevelView::Max(..)) {
+                    intern_level_max(&mut self.dst.levels, a, b)
                 } else {
-                    self.dst.levels.mk_imax(a, b)
+                    intern_level_imax(&mut self.dst.levels, a, b)
                 }
             }
-            LevelData::Param(p) => {
+            LevelView::Param(p) => {
                 let dp = params.0.iter().position(|&x| x == p).map_or_else(
                     || Self::name(&self.src.names, p, &mut self.dst.names),
                     |i| params.1[i],
                 );
-                self.dst.levels.mk_param(dp)
+                intern_level_param(&mut self.dst.levels, dp)
             }
         }
     }

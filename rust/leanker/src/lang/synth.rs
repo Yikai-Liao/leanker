@@ -8,8 +8,10 @@ use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::lang::lower::{LowerCtx, UsingDict};
 use crate::lang::parser::{BinOp, CallArg, Expr, UnaryOp};
 use crate::lang::{CompileError, Span};
-use crate::level::{LevelArena, LevelData, LevelId, NameId};
-use crate::syntax::{format_name, lookup_dotted_name};
+use crate::syntax::{
+    LEVEL_ZERO, LevelBank, LevelId, LevelRead, LevelView, NameId, format_name, level_view,
+    lookup_dotted_name,
+};
 use crate::tc::ScopedTcSession;
 
 impl<'a> LowerCtx<'a> {
@@ -144,7 +146,7 @@ impl<'a> LowerCtx<'a> {
                     if let ExprKind::Sort(u_pat) = sess.tc.exprs.kind(dom_pat) {
                         if let Ok(act_u) = sess.ensure_sort_open(pos_open[m]) {
                             unify_level_pat(
-                                &sess.tc.levels,
+                                &sess.tc.levels(),
                                 u_pat,
                                 act_u,
                                 &info.level_params,
@@ -166,10 +168,10 @@ impl<'a> LowerCtx<'a> {
             let final_lvls = explicit_lvls.unwrap_or_else(|| {
                 solved_lvls
                     .into_iter()
-                    .map(|o| o.unwrap_or(LevelArena::ZERO))
+                    .map(|o| o.unwrap_or(LEVEL_ZERO))
                     .collect()
             });
-            let mut cur_open = sess.tc.exprs.mk_const(&sess.tc.levels, cid, &final_lvls);
+            let mut cur_open = sess.tc.mk_const(cid, &final_lvls);
             let mut cur_ty = sess
                 .infer_open(cur_open)
                 .map_err(|ke| CompileError::new(Some(sp), format!("callable type error: {ke}")))?;
@@ -232,22 +234,22 @@ impl<'a> LowerCtx<'a> {
 }
 
 fn unify_level_pat(
-    levels: &LevelArena,
+    levels: &impl LevelRead,
     pat: LevelId,
     act: LevelId,
     lparams: &[NameId],
     solved: &mut [Option<LevelId>],
 ) {
-    match levels.get(pat) {
-        LevelData::Param(pid) => {
+    match level_view(levels, pat) {
+        LevelView::Param(pid) => {
             if let Some(pos) = lparams.iter().position(|&p| p == pid)
                 && solved[pos].is_none()
             {
                 solved[pos] = Some(act);
             }
         }
-        LevelData::Succ(inner_pat) => {
-            if let LevelData::Succ(inner_act) = levels.get(act) {
+        LevelView::Succ(inner_pat) => {
+            if let LevelView::Succ(inner_act) = level_view(levels, act) {
                 unify_level_pat(levels, inner_pat, inner_act, lparams, solved);
             }
         }
@@ -281,7 +283,7 @@ fn unify_bvar_pat(
                         && let Ok(act_u) = sess.ensure_sort_open(actual_open)
                     {
                         unify_level_pat(
-                            &sess.tc.levels,
+                            &sess.tc.levels(),
                             u_pat,
                             act_u,
                             uctx.lparams,
@@ -312,7 +314,7 @@ fn unify_bvar_pat(
             {
                 let a_lvls: Vec<LevelId> = sess.tc.exprs.level_slice(a_sl).to_vec();
                 for (&pl, &al) in p_lvls.iter().zip(a_lvls.iter()) {
-                    unify_level_pat(&sess.tc.levels, pl, al, uctx.lparams, uctx.solved_lvls);
+                    unify_level_pat(&sess.tc.levels(), pl, al, uctx.lparams, uctx.solved_lvls);
                 }
                 for (&pa, &aa) in p_args.iter().zip(a_args.iter()) {
                     unify_bvar_pat(sess, slot_idx, pa, aa, uctx);
@@ -385,7 +387,7 @@ pub(super) fn resolve_instance_open(
                 if let Some(id) = lookup_dotted_name(&sess.tc.env.names, &direct)
                     && sess.tc.env.contains(id)
                 {
-                    let e = sess.tc.exprs.mk_const(&sess.tc.levels, id, &[]);
+                    let e = sess.tc.mk_const(id, &[]);
                     if sess
                         .infer_open(e)
                         .is_ok_and(|t| sess.is_def_eq_open(t, target_open).unwrap_or(false))
@@ -410,7 +412,7 @@ pub(super) fn resolve_instance_open(
                     if let Some(id) = lookup_dotted_name(&sess.tc.env.names, &cand_nm)
                         && sess.tc.env.contains(id)
                     {
-                        let e = sess.tc.exprs.mk_const(&sess.tc.levels, id, &[]);
+                        let e = sess.tc.mk_const(id, &[]);
                         if let Ok(et) = sess.infer_open(e)
                             && let Some(p) = project_superclass_open(sess, e, et, target_open)
                         {
@@ -453,7 +455,7 @@ fn project_superclass_open(
         .level_slice(s_sl)
         .first()
         .copied()
-        .unwrap_or(LevelArena::ZERO);
+        .unwrap_or(LEVEL_ZERO);
     let src = format_name(&sess.tc.env.names, sid);
     let dst = format_name(&sess.tc.env.names, did);
     if src == dst {
@@ -563,7 +565,7 @@ fn project_superclass_open(
                     ok = false;
                     break;
                 }
-                let f = sess.tc.exprs.mk_const(&sess.tc.levels, pid, &[u]);
+                let f = sess.tc.mk_const(pid, &[u]);
                 cur = sess.tc.exprs.mk_app_many(f, &[s_car, cur]);
             }
             if ok
@@ -581,7 +583,7 @@ fn project_superclass_open(
     if !sess.tc.env.contains(pid) {
         return None;
     }
-    let f = sess.tc.exprs.mk_const(&sess.tc.levels, pid, &[u]);
+    let f = sess.tc.mk_const(pid, &[u]);
     let cur = sess.tc.exprs.mk_app_many(f, &[s_car, inst_open]);
     sess.infer_open(cur)
         .is_ok_and(|t| sess.is_def_eq_open(t, target_open).unwrap_or(false))
@@ -664,10 +666,10 @@ pub(super) fn is_pure_numeric_ast(e: &Expr) -> bool {
     }
 }
 
-pub(super) fn pred_level(levels: &LevelArena, u_sort: LevelId) -> LevelId {
-    match levels.get(u_sort) {
-        LevelData::Succ(inner) => inner,
-        _ => LevelArena::ZERO,
+pub(super) fn pred_level(levels: &LevelBank, u_sort: LevelId) -> LevelId {
+    match level_view(levels, u_sort) {
+        LevelView::Succ(inner) => inner,
+        _ => LEVEL_ZERO,
     }
 }
 

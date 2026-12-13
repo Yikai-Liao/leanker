@@ -13,11 +13,11 @@
 use std::collections::BTreeSet;
 
 use crate::expr::{BinderInfo, ExprId, ExprKind};
-use crate::level::{LevelArena, LevelId};
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_const_open, mk_eq_mp, mk_eq_refl, mk_eq_symm, open_hyps, prove_ring,
 };
+use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId};
 use crate::tc::ScopedTcSession;
 
 const MAX_FM_ROWS: usize = 512;
@@ -906,12 +906,8 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         }
         let eq_l = self.prove_ring_eq_open(src_l, dst_l)?;
         let eq_r = self.prove_ring_eq_open(src_r, dst_r)?;
-        let prop_sort = self
-            .tc
-            .tc
-            .exprs
-            .mk_sort(&self.tc.tc.levels, LevelArena::ZERO);
-        let one = self.tc.tc.levels.mk_succ(LevelArena::ZERO);
+        let prop_sort = self.tc.tc.mk_sort(LEVEL_ZERO);
+        let one = LEVEL_ONE;
         let fn_ty = self
             .tc
             .tc
@@ -984,28 +980,20 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                     lookup_const(self.tc.tc.env, &inst_nm),
                     lookup_const(self.tc.tc.env, op),
                 ) {
-                    let inst = self.tc.tc.exprs.mk_const(&self.tc.tc.levels, iid, &[]);
-                    let f = self
-                        .tc
-                        .tc
-                        .exprs
-                        .mk_const(&self.tc.tc.levels, oid, &[self.ctx.u]);
+                    let inst = self.tc.tc.mk_const(iid, &[]);
+                    let f = self.tc.tc.mk_const(oid, &[self.ctx.u]);
                     return Ok(self.tc.tc.exprs.mk_app_many(f, &[self.ctx.ty, inst]));
                 }
             }
             if let Some(pid) = lookup_const(self.tc.tc.env, &format!("{cn}.{prim_suffix}")) {
-                return Ok(self.tc.tc.exprs.mk_const(&self.tc.tc.levels, pid, &[]));
+                return Ok(self.tc.tc.mk_const(pid, &[]));
             }
         }
         if let Some(lo) = self.ctx.linear_order_inst
             && let Some(oid) = lookup_const(self.tc.tc.env, op)
             && let Some(proj) = self.project_order_inst(lo, cls)
         {
-            let f = self
-                .tc
-                .tc
-                .exprs
-                .mk_const(&self.tc.tc.levels, oid, &[self.ctx.u]);
+            let f = self.tc.tc.mk_const(oid, &[self.ctx.u]);
             return Ok(self.tc.tc.exprs.mk_app_many(f, &[self.ctx.ty, proj]));
         }
         Err(SolveError::new("missing inequality predicate on carrier"))
@@ -1058,11 +1046,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                 let mut cur = lo;
                 for &step in &ch[si..=ei] {
                     let id = lookup_const(self.tc.tc.env, step)?;
-                    let f = self
-                        .tc
-                        .tc
-                        .exprs
-                        .mk_const(&self.tc.tc.levels, id, &[self.ctx.u]);
+                    let f = self.tc.tc.mk_const(id, &[self.ctx.u]);
                     cur = self.tc.tc.exprs.mk_app_many(f, &[self.ctx.ty, cur]);
                 }
                 return Some(cur);
@@ -1070,11 +1054,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         }
         let direct = format!("{src}.to{dst_cls}");
         let id = lookup_const(self.tc.tc.env, &direct)?;
-        let f = self
-            .tc
-            .tc
-            .exprs
-            .mk_const(&self.tc.tc.levels, id, &[self.ctx.u]);
+        let f = self.tc.tc.mk_const(id, &[self.ctx.u]);
         Some(self.tc.tc.exprs.mk_app_many(f, &[self.ctx.ty, lo]))
     }
 
@@ -1105,7 +1085,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             .map(|m| m.params.clone())
             .unwrap_or_default();
         let us = vec![self.ctx.u; info.level_params.len()];
-        let mut cur = self.tc.tc.exprs.mk_const(&self.tc.tc.levels, id, &us);
+        let mut cur = self.tc.tc.mk_const(id, &us);
         let mut cur_ty = self.tc.infer_open(cur).ok()?;
         let mut idx = 0usize;
         let mut slot_idx = 0usize;
@@ -1175,7 +1155,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         if let Some(ref cn) = self.ctx.carrier_name {
             for cand in [format!("{cn}.inst{cls}"), format!("inst{cls}{cn}")] {
                 if let Some(id) = lookup_const(self.tc.tc.env, &cand) {
-                    let e = self.tc.tc.exprs.mk_const(&self.tc.tc.levels, id, &[]);
+                    let e = self.tc.tc.mk_const(id, &[]);
                     if self
                         .tc
                         .infer_open(e)
@@ -1250,31 +1230,19 @@ fn match_ineq_raw(
         ("GE.ge", [ty, _, l, r]) => Some((IneqKind::Le, *ty, *r, *l)),
         ("GT.gt", [ty, _, l, r]) => Some((IneqKind::Lt, *ty, *r, *l)),
         ("Nat.le", [l, r]) => {
-            let ty = tc
-                .tc
-                .exprs
-                .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Nat")?, &[]);
+            let ty = tc.tc.mk_const(lookup_const(tc.tc.env, "Nat")?, &[]);
             Some((IneqKind::Le, ty, *l, *r))
         }
         ("Nat.lt", [l, r]) => {
-            let ty = tc
-                .tc
-                .exprs
-                .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Nat")?, &[]);
+            let ty = tc.tc.mk_const(lookup_const(tc.tc.env, "Nat")?, &[]);
             Some((IneqKind::Lt, ty, *l, *r))
         }
         ("Int.le", [l, r]) => {
-            let ty = tc
-                .tc
-                .exprs
-                .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Int")?, &[]);
+            let ty = tc.tc.mk_const(lookup_const(tc.tc.env, "Int")?, &[]);
             Some((IneqKind::Le, ty, *l, *r))
         }
         ("Int.lt", [l, r]) => {
-            let ty = tc
-                .tc
-                .exprs
-                .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Int")?, &[]);
+            let ty = tc.tc.mk_const(lookup_const(tc.tc.env, "Int")?, &[]);
             Some((IneqKind::Lt, ty, *l, *r))
         }
         _ => None,
@@ -1307,7 +1275,7 @@ fn mk_false_elim_goal(
         .ensure_sort_open(goal)
         .map_err(|e| SolveError::new(format!("False.elim goal sort: {e}")))?;
     if let Some(id) = lookup_const(tc.tc.env, "False.elim") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+        let c = tc.tc.mk_const(id, &[u]);
         return Ok(tc.tc.exprs.mk_app_many(c, &[goal, false_pf]));
     }
     let rec = mk_const_open(tc, "False.rec", &[u])?;

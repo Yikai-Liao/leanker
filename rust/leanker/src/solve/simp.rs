@@ -9,12 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::expr::{BinderInfo, ExprId, ExprKind};
-use crate::level::{LevelArena, LevelId};
 use crate::solve::{
     CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr, mk_const_open, mk_eq_mp,
     mk_eq_mpr, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
-use crate::syntax::format_name;
+use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId, format_name};
 use crate::tc::ScopedTcSession;
 
 const MAX_ENODES: usize = 2048;
@@ -133,8 +132,8 @@ fn solve_goal_open(
     let g_id = cc.intern_dag(tc, goal, cost_memo);
     cc.ingest_hyps_and_rewrites(tc, &expanded_hyps, cost_memo);
     cc.saturate();
-    let one = tc.tc.levels.mk_succ(LevelArena::ZERO);
-    let prop_sort = tc.tc.exprs.mk_sort(&tc.tc.levels, LevelArena::ZERO);
+    let one = LEVEL_ONE;
+    let prop_sort = tc.tc.mk_sort(LEVEL_ZERO);
     for h in &expanded_hyps {
         if let Some(&hid) = cc.index.get(&h.ty)
             && cc.find(hid) == cc.find(g_id)
@@ -144,7 +143,7 @@ fn solve_goal_open(
         }
     }
     if let Some(true_id) = lookup_const(tc.tc.env, "True") {
-        let true_e = tc.tc.exprs.mk_const(&tc.tc.levels, true_id, &[]);
+        let true_e = tc.tc.mk_const(true_id, &[]);
         if let Some(&tid) = cc.index.get(&true_e)
             && cc.find(tid) == cc.find(g_id)
         {
@@ -210,7 +209,7 @@ fn mk_false_elim(
         .ensure_sort_open(goal)
         .map_err(|e| SolveError::new(format!("False.elim sort: {e}")))?;
     if let Some(id) = lookup_const(tc.tc.env, "False.elim") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+        let c = tc.tc.mk_const(id, &[u]);
         return Ok(tc.tc.exprs.mk_app_many(c, &[goal, false_pf]));
     }
     let rec = mk_const_open(tc, "False.rec", &[u])?;
@@ -389,10 +388,10 @@ impl CongrGraph {
             } else if let Some((l, r)) = match_bin_const(tc, h.ty, "Iff")
                 && let Some(propext_id) = lookup_const(tc.tc.env, "propext")
             {
-                let pe = tc.tc.exprs.mk_const(&tc.tc.levels, propext_id, &[]);
+                let pe = tc.tc.mk_const(propext_id, &[]);
                 let eq_pf = tc.tc.exprs.mk_app_many(pe, &[l, r, h.expr]);
-                let one = tc.tc.levels.mk_succ(LevelArena::ZERO);
-                let prop_sort = tc.tc.exprs.mk_sort(&tc.tc.levels, LevelArena::ZERO);
+                let one = LEVEL_ONE;
+                let prop_sort = tc.tc.mk_sort(LEVEL_ZERO);
                 let lid = self.intern_dag(tc, l, cost_memo);
                 let rid = self.intern_dag(tc, r, cost_memo);
                 self.enqueue_union(

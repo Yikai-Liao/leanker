@@ -11,10 +11,21 @@ use crate::expr::{
     BinderInfo, ExprArena, ExprId, ExprKind, FVarId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR,
     TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR, VT_SORT,
 };
-use crate::level::{LevelArena, LevelData, LevelId};
-use crate::syntax::{
-    NameBank, NameId, NameView, format_name, intern_dotted_name, name_view, rewind_names,
+use crate::nbe::{
+    EMPTY_LEVELS, ID_LEVEL_SUB, LevelSliceId, LevelSubId, LevelSubTable, apply_level_sub,
+    clear_const_level_slices, intern_level_1, level_slice, probe_const_level_slice,
+    reset_level_subs, strip_motive_level, subst_const_level_slice,
 };
+use crate::syntax::{
+    LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelId, LevelMark, LevelScratch, NameBank, NameId, NameView,
+    allowed_level_param_mask, check_level_params, format_name, intern_dotted_name,
+    level_is_always_nonzero, level_param_mask, merge_level_scratch, name_view, reset_level_scratch,
+    rewind_levels, rewind_names, sync_level_scratch_base,
+};
+
+fn kerr(msg: impl Into<String>) -> KernelError {
+    KernelError::new(None, msg)
+}
 
 /// Declaration safety tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +50,6 @@ pub enum Reducibility {
 }
 
 impl Reducibility {
-    #[inline]
     pub(crate) fn cmp_prio(self, other: Self) -> core::cmp::Ordering {
         use core::cmp::Ordering;
         match (self, other) {
@@ -241,7 +251,7 @@ pub struct EnvMark {
     names_mark: usize,
     const_log_len: usize,
     base_expr_nodes: u32,
-    base_level_len: u32,
+    level_mark: LevelMark,
     nat_verified: bool,
     bool_verified: bool,
     quot_initialized: bool,
@@ -304,7 +314,7 @@ pub struct Environment {
     /// Interned names.
     pub names: NameBank,
     /// Interned universe levels.
-    pub levels: LevelArena,
+    pub levels: LevelBank,
     /// Interned expressions.
     pub exprs: ExprArena,
     /// Well-known primitive identifiers.
@@ -474,7 +484,7 @@ impl Environment {
         let ccap = (expr_cap / 64).max(256);
         Self {
             names,
-            levels: LevelArena::new(),
+            levels: LevelBank::new(),
             exprs: ExprArena::with_node_capacity(expr_cap),
             wk,
             const_vec: Vec::with_capacity(ccap),
@@ -496,11 +506,9 @@ impl Environment {
             Some(base) => {
                 let mut exprs = base.exprs.clone();
                 exprs.ensure_interned_for_fork();
-                let mut levels = base.levels.clone();
-                levels.seal_shared();
                 Self {
                     names: base.names.clone(),
-                    levels,
+                    levels: base.levels.clone(),
                     exprs,
                     wk: base.wk,
                     const_vec: Vec::with_capacity(256),
@@ -623,7 +631,7 @@ impl Environment {
                     let ie = self.exprs.entry(ity);
                     let always_nz = ok_ind
                         && (ie.w0 & 0xF) as u8 == TAG_SORT
-                        && self.levels.is_always_nonzero(ie.w1);
+                        && level_is_always_nonzero(&self.levels, ie.w1);
                     let mut cty = cinfo.ty;
                     let mut ok_c = true;
                     for _ in 0..num_params {
@@ -750,7 +758,6 @@ impl Environment {
     /// Seals shared arenas for zero-copy parallel worker sessions.
     pub fn seal_shared(&mut self) {
         self.tc_saved.0 = None;
-        self.levels.seal_shared();
         self.exprs.seal_shared();
         self.sealed_plans = Some(Arc::new(self.build_sealed_plans()));
     }
@@ -791,8 +798,7 @@ impl Environment {
             assert!(
                 self.const_vec.len() == sc
                     && self.names.len() == sn
-                    && self.exprs.overlay_is_empty()
-                    && self.levels.overlay_is_empty(),
+                    && self.exprs.overlay_is_empty(),
                 "nested checkpoint with dirty overlay is forbidden; rollback first"
             );
         }
@@ -802,7 +808,7 @@ impl Environment {
             names_mark: self.names.mark(),
             const_log_len: self.const_vec.len(),
             base_expr_nodes: self.exprs.base_len(),
-            base_level_len: self.levels.base_len(),
+            level_mark: self.levels.mark(),
             nat_verified: self.nat_verified,
             bool_verified: self.bool_verified,
             quot_initialized: self.quot_initialized,
@@ -821,7 +827,6 @@ impl Environment {
     /// Rolls the environment back to `mark`, invoking `on_remove` for each delta `NameId`.
     pub fn rollback_with(&mut self, mark: &EnvMark, mut on_remove: impl FnMut(NameId)) {
         assert_eq!(self.exprs.base_len(), mark.base_expr_nodes);
-        assert_eq!(self.levels.base_len(), mark.base_level_len);
         if mark.const_log_len < self.const_vec.len() {
             for info in self.const_vec.drain(mark.const_log_len..).rev() {
                 let name = info.name;
@@ -835,7 +840,7 @@ impl Environment {
         }
         rewind_names(&mut self.names, mark.names_mark);
         self.const_idx.truncate(self.names.len());
-        self.levels.reset_overlay();
+        rewind_levels(&mut self.levels, mark.level_mark);
         self.exprs.reset_worker_overlay();
         self.nat_verified = mark.nat_verified;
         if !self.nat_verified {
@@ -845,7 +850,7 @@ impl Environment {
         self.quot_initialized = mark.quot_initialized;
         self.sealed_plans = None;
         if let Some(ref mut s) = self.tc_saved.0 {
-            s.reset_all();
+            s.reset_all(&self.levels);
         }
     }
 
@@ -869,12 +874,18 @@ impl Environment {
         if !self.exprs.has_base() {
             return self.with_tc(f);
         }
+        let lmark = self.levels.mark();
         let scope = self.exprs.begin_transient_scope();
         let res = self.with_tc(f);
-        if self.exprs.end_transient_scope(scope)
+        let discarded = self.exprs.end_transient_scope(scope);
+        let grew_levels = self.levels.len() > lmark.nodes_len() as usize;
+        if discarded {
+            rewind_levels(&mut self.levels, lmark);
+        }
+        if (discarded || grew_levels)
             && let Some(ref mut s) = self.tc_saved.0
         {
-            s.reset_all();
+            s.reset_all(&self.levels);
         }
         res
     }
@@ -890,19 +901,21 @@ impl Environment {
         f: impl FnOnce(&mut crate::tc::ScopedTcSession<'_>) -> R,
     ) -> R {
         let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
-        let levels = std::mem::replace(&mut self.levels, LevelArena::empty_placeholder());
-        let saved = self
+        let mut saved = self
             .tc_saved
             .0
             .take()
             .map(|b| *b)
-            .unwrap_or_else(SavedTcState::new);
+            .unwrap_or_else(|| SavedTcState::new(&self.levels));
+        if sync_level_scratch_base(&self.levels, &mut saved.level_scratch) {
+            saved.reset_all(&self.levels);
+        }
         let ceil = self.const_vec.len() as u32;
-        let mut sess = crate::tc::ScopedTcSession::from_saved(self, exprs, levels, saved, ceil);
+        let mut sess = crate::tc::ScopedTcSession::from_saved(self, exprs, saved, ceil);
         let res = f(&mut sess);
-        let (exprs, levels, saved) = sess.into_parts();
+        let (exprs, mut saved) = sess.into_parts();
+        merge_level_scratch(&mut self.levels, &mut saved.level_scratch);
         self.exprs = exprs;
-        self.levels = levels;
         self.tc_saved.0 = Some(Box::new(saved));
         res
     }
@@ -1003,72 +1016,38 @@ impl Environment {
         Ok(())
     }
 
-    fn refresh_nat_verified(&mut self) {
-        let Some(ind) = self.get(self.wk.nat) else {
-            return;
-        };
-        if ind.safety == Safety::Safe
+    fn is_std_ctor(&self, cid: NameId, idx: u32, nf: u32) -> Option<ExprId> {
+        let c = self.get(cid)?;
+        matches!(c.kind, DeclKind::Constructor { num_fields, cidx, .. } if num_fields == nf && cidx == idx).then_some(c.ty)
+    }
+
+    fn check_2ctor_ind(&self, ty_id: NameId, c0: NameId, c1: NameId, nf1: u32) -> Option<ExprId> {
+        let ind = self.get(ty_id)?;
+        (ind.safety == Safety::Safe
             && ind.level_params.is_empty()
-            && self.exprs.kind(ind.ty) == ExprKind::Sort(LevelArena::ONE)
+            && self.exprs.kind(ind.ty) == ExprKind::Sort(LEVEL_ONE)
             && matches!(&ind.kind, DeclKind::Inductive { num_params: 0, num_indices: 0, ctors, all, .. }
-                if all.as_slice() == [self.wk.nat] && ctors.as_slice() == [self.wk.nat_zero, self.wk.nat_succ])
-            && self.get(self.wk.nat_zero).is_some_and(|z| {
-                matches!(
-                    z.kind,
-                    DeclKind::Constructor {
-                        num_fields: 0,
-                        cidx: 0,
-                        ..
-                    }
-                )
-            })
-            && let Some(s) = self.get(self.wk.nat_succ)
-            && matches!(
-                s.kind,
-                DeclKind::Constructor {
-                    num_fields: 1,
-                    cidx: 1,
-                    ..
-                }
-            )
-            && let ExprKind::Pi(_, _, dom, cod) = self.exprs.kind(s.ty)
+                if all.as_slice() == [ty_id] && ctors.as_slice() == [c0, c1])
+            && self.is_std_ctor(c0, 0, 0).is_some())
+        .then(|| self.is_std_ctor(c1, 1, nf1))
+        .flatten()
+    }
+
+    fn refresh_nat_verified(&mut self) {
+        if let Some(sty) = self.check_2ctor_ind(self.wk.nat, self.wk.nat_zero, self.wk.nat_succ, 1)
+            && let ExprKind::Pi(_, _, dom, cod) = self.exprs.kind(sty)
             && matches!((self.exprs.kind(dom), self.exprs.kind(cod)),
-                (ExprKind::Const(dn, ds), ExprKind::Const(cn, cs)) if dn == self.wk.nat && cn == self.wk.nat && ds.is_empty() && cs.is_empty())
+                (ExprKind::Const(dn, ds), ExprKind::Const(cn, cs))
+                if dn == self.wk.nat && cn == self.wk.nat && ds.is_empty() && cs.is_empty())
         {
-            self.nat_verified = true;
-            self.nat_verified_at = self.const_vec.len() as u32;
+            (self.nat_verified, self.nat_verified_at) = (true, self.const_vec.len() as u32);
         }
     }
 
     fn refresh_bool_verified(&mut self) {
-        let Some(ind) = self.get(self.wk.bool_ty) else {
-            return;
-        };
-        if ind.safety == Safety::Safe
-            && ind.level_params.is_empty()
-            && matches!(self.exprs.kind(ind.ty), ExprKind::Sort(u) if self.levels.get(u) == LevelData::Succ(LevelArena::ZERO))
-            && matches!(&ind.kind, DeclKind::Inductive { num_params: 0, num_indices: 0, ctors, all, .. }
-                if all.as_slice() == [self.wk.bool_ty] && ctors.as_slice() == [self.wk.bool_false, self.wk.bool_true])
-            && self.get(self.wk.bool_false).is_some_and(|b| {
-                matches!(
-                    b.kind,
-                    DeclKind::Constructor {
-                        num_fields: 0,
-                        cidx: 0,
-                        ..
-                    }
-                )
-            })
-            && self.get(self.wk.bool_true).is_some_and(|b| {
-                matches!(
-                    b.kind,
-                    DeclKind::Constructor {
-                        num_fields: 0,
-                        cidx: 1,
-                        ..
-                    }
-                )
-            })
+        if self
+            .check_2ctor_ind(self.wk.bool_ty, self.wk.bool_false, self.wk.bool_true, 0)
+            .is_some()
         {
             self.bool_verified = true;
         }
@@ -1090,7 +1069,7 @@ impl Environment {
 
     #[inline(always)]
     pub(crate) fn sort_wf(&self, u: LevelId) -> (u32, u32) {
-        (0, fold_pm(self.levels.param_mask(u)))
+        (0, fold_pm(level_param_mask(&self.levels, u)))
     }
 
     #[inline(always)]
@@ -1099,7 +1078,7 @@ impl Environment {
             Some(i) if i.safety == Safety::Safe && us.len() == i.level_params.len() => {
                 let pm = us
                     .iter()
-                    .fold(0u32, |m, u| m | fold_pm(self.levels.param_mask(*u)));
+                    .fold(0u32, |m, u| m | fold_pm(level_param_mask(&self.levels, *u)));
                 (i.order_id.saturating_add(1), pm)
             }
             _ => (u32::MAX, 0),
@@ -1134,7 +1113,6 @@ impl Environment {
     /// Synchronizes `cache` with expressions appended directly to `self.exprs`
     /// outside bottom-up `"ie"` ingestion (such as quotient/inductive synthesis
     /// or pre-populated session arenas).
-    #[inline]
     pub fn sync_wf_cache(&self, cache: &mut WfCache) {
         let target = self.exprs.len();
         let start = cache.len();
@@ -1156,12 +1134,10 @@ impl Environment {
         cache: &mut WfCache,
     ) -> Result<(), KernelError> {
         if self.exprs.loose_bvar_range(e) != 0 {
-            return Err(KernelError::new(
-                None,
-                "expression contains loose bound variables",
-            ));
+            return Err(kerr("expression contains loose bound variables"));
         }
-        let allowed_mask = (self.levels.allowed_param_mask(level_params) as u32) & !(1u32 << 31);
+        let allowed_mask =
+            (allowed_level_param_mask(&self.levels, level_params) as u32) & !(1u32 << 31);
         let root_idx = e as usize;
         if let Some(rn) = cache.nodes.get(root_idx)
             && rn.order != u32::MAX
@@ -1204,82 +1180,58 @@ impl Environment {
                 match self.exprs.kind(cur) {
                     ExprKind::BVar(_) | ExprKind::FVar(_) => {}
                     ExprKind::NatVal(_) if !self.nat_verified => {
-                        return Err(KernelError::new(
-                            None,
-                            "Nat literal used before valid Nat type",
-                        ));
+                        return Err(kerr("Nat literal used before valid Nat type"));
                     }
                     ExprKind::StrVal(_)
                         if !self.nat_verified || !self.contains(self.wk.string_ty) =>
                     {
-                        return Err(KernelError::new(
-                            None,
-                            "String literal used before String/Nat types",
-                        ));
+                        return Err(kerr("String literal used before String/Nat types"));
                     }
                     ExprKind::NatVal(_) | ExprKind::StrVal(_) => {}
-                    ExprKind::Sort(u) if !self.levels.check_params(u, level_params) => {
-                        return Err(KernelError::new(
-                            None,
-                            "undeclared universe parameter in Sort",
-                        ));
+                    ExprKind::Sort(u) if !check_level_params(&self.levels, u, level_params) => {
+                        return Err(kerr("undeclared universe parameter in Sort"));
                     }
                     ExprKind::Sort(_) => {}
                     ExprKind::Const(name, sl) => {
                         let Some(info) = self.get(name) else {
-                            return Err(KernelError::new(
-                                None,
-                                format!("unknown constant `{}`", format_name(&self.names, name)),
-                            ));
+                            return Err(kerr(format!(
+                                "unknown constant `{}`",
+                                format_name(&self.names, name)
+                            )));
                         };
                         if info.order_id >= order_ceiling && !allowed_self.contains(&name) {
-                            return Err(KernelError::new(
-                                None,
-                                format!(
-                                    "forward reference to constant `{}`",
-                                    format_name(&self.names, name)
-                                ),
-                            ));
+                            return Err(kerr(format!(
+                                "forward reference to constant `{}`",
+                                format_name(&self.names, name)
+                            )));
                         }
                         if caller_safety == Safety::Safe && info.safety == Safety::Partial {
-                            return Err(KernelError::new(
-                                None,
-                                format!(
-                                    "safe declaration references partial constant `{}`",
-                                    format_name(&self.names, name)
-                                ),
-                            ));
+                            return Err(kerr(format!(
+                                "safe declaration references partial constant `{}`",
+                                format_name(&self.names, name)
+                            )));
                         }
                         if caller_safety != Safety::Unsafe && info.safety == Safety::Unsafe {
-                            return Err(KernelError::new(
-                                None,
-                                format!(
-                                    "non-unsafe declaration references unsafe constant `{}`",
-                                    format_name(&self.names, name)
-                                ),
-                            ));
+                            return Err(kerr(format!(
+                                "non-unsafe declaration references unsafe constant `{}`",
+                                format_name(&self.names, name)
+                            )));
                         }
                         let us = self.exprs.level_slice(sl);
                         if us.len() != info.level_params.len() {
-                            return Err(KernelError::new(
-                                None,
-                                format!(
-                                    "universe level arity mismatch on `{}`",
-                                    format_name(&self.names, name)
-                                ),
-                            ));
+                            return Err(kerr(format!(
+                                "universe level arity mismatch on `{}`",
+                                format_name(&self.names, name)
+                            )));
                         }
                         if us
                             .iter()
-                            .any(|&u| !self.levels.check_params(u, level_params))
+                            .any(|&u| !check_level_params(&self.levels, u, level_params))
                         {
-                            return Err(KernelError::new(
-                                None,
-                                format!(
-                                    "undeclared universe parameter in `{}`",
-                                    format_name(&self.names, name)
-                                ),
-                            ));
+                            return Err(kerr(format!(
+                                "undeclared universe parameter in `{}`",
+                                format_name(&self.names, name)
+                            )));
                         }
                     }
                     ExprKind::App(f, a) | ExprKind::Lam(_, _, f, a) | ExprKind::Pi(_, _, f, a) => {
@@ -1316,7 +1268,6 @@ impl Environment {
 }
 
 impl Environment {
-    #[inline]
     pub(crate) fn lookup_visible<'a>(
         &'a self,
         local: Option<&'a FlatMap<NameId, ConstantInfo>>,
@@ -1330,36 +1281,31 @@ impl Environment {
         }
         self.get_visible(cname, ceil)
     }
-
-    #[inline]
     pub(crate) fn nat_binop(&self, cname: NameId) -> Option<crate::syntax::NatOp> {
-        use crate::syntax::NatOp;
-        let wk = &self.wk;
-        Some(match cname {
-            c if c == wk.nat_add => NatOp::Add,
-            c if c == wk.nat_sub => NatOp::Sub,
-            c if c == wk.nat_mul => NatOp::Mul,
-            c if c == wk.nat_pow => NatOp::Pow,
-            c if c == wk.nat_div => NatOp::Div,
-            c if c == wk.nat_mod => NatOp::Mod,
-            c if c == wk.nat_gcd => NatOp::Gcd,
-            c if c == wk.nat_land => NatOp::Land,
-            c if c == wk.nat_lor => NatOp::Lor,
-            c if c == wk.nat_xor => NatOp::Xor,
-            c if c == wk.nat_shl => NatOp::Shl,
-            c if c == wk.nat_shr => NatOp::Shr,
-            c if c == wk.nat_beq => NatOp::Beq,
-            c if c == wk.nat_ble => NatOp::Ble,
-            _ => return None,
-        })
+        use crate::syntax::NatOp::*;
+        let w = &self.wk;
+        [
+            (w.nat_add, Add),
+            (w.nat_sub, Sub),
+            (w.nat_mul, Mul),
+            (w.nat_pow, Pow),
+            (w.nat_div, Div),
+            (w.nat_mod, Mod),
+            (w.nat_gcd, Gcd),
+            (w.nat_beq, Beq),
+            (w.nat_ble, Ble),
+            (w.nat_land, Land),
+            (w.nat_lor, Lor),
+            (w.nat_xor, Xor),
+            (w.nat_shl, Shl),
+            (w.nat_shr, Shr),
+        ]
+        .into_iter()
+        .find_map(|(k, op)| (k == cname).then_some(op))
     }
-
-    #[inline]
     pub(crate) fn is_nat_prim(&self, cname: NameId) -> bool {
         cname == self.wk.nat_succ || self.nat_binop(cname).is_some()
     }
-
-    #[inline]
     pub(crate) fn is_nat_backed(&self, cname: NameId) -> bool {
         self.is_nat_prim(cname)
             || matches!(name_view(&self.names, cname), NameView::Str(p, _) | NameView::Num(p, _) if self.is_nat_prim(p))
@@ -1456,7 +1402,7 @@ impl Environment {
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
         exprs: &ExprArena,
-        levels: &LevelArena,
+        scratch: &LevelScratch,
         cname: NameId,
         len: usize,
     ) -> bool {
@@ -1464,7 +1410,8 @@ impl Environment {
             .and_then(|i| Self::strip_pis(exprs, i.ty, len))
             .is_some_and(|s| {
                 let se = exprs.entry(s);
-                (se.w0 & 0xF) as u8 == TAG_SORT && levels.is_always_nonzero(se.w1)
+                (se.w0 & 0xF) as u8 == TAG_SORT
+                    && level_is_always_nonzero(&(&self.levels, scratch), se.w1)
             })
     }
 
@@ -1473,7 +1420,7 @@ impl Environment {
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
         exprs: &ExprArena,
-        levels: &LevelArena,
+        scratch: &LevelScratch,
         cname: NameId,
         len: u32,
     ) -> bool {
@@ -1489,7 +1436,7 @@ impl Environment {
         let (h, arity) = exprs.app_head_and_arity(cod);
         let he = exprs.entry(h);
         (he.w0 & 0xF) as u8 == TAG_CONST
-            && self.const_pos_sort(local, ceil, exprs, levels, he.w1, arity)
+            && self.const_pos_sort(local, ceil, exprs, scratch, he.w1, arity)
     }
 
     fn codomain_is_prop(
@@ -1509,7 +1456,7 @@ impl Environment {
             let ce = exprs.entry(cur);
             let tag = (ce.w0 & 0xF) as u8;
             if rem == 0 && tag == TAG_SORT {
-                return ce.w1 == LevelArena::ZERO;
+                return ce.w1 == LEVEL_ZERO;
             }
             if tag == TAG_LET {
                 cur = ce.w3;
@@ -1598,7 +1545,7 @@ impl Environment {
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
         exprs: &ExprArena,
-        levels: &LevelArena,
+        scratch: &LevelScratch,
         v: ValId,
     ) -> bool {
         let m_ty = bank.memo(v).ty;
@@ -1611,7 +1558,7 @@ impl Environment {
             if s_ty != NONE
                 && let crate::expr::Val::Sort(l) = bank.decode(s_ty & !CHECKED_BIT)
             {
-                return levels.is_always_nonzero(l);
+                return level_is_always_nonzero(&(&self.levels, scratch), l);
             }
         }
         match bank.decode(v) {
@@ -1621,13 +1568,13 @@ impl Environment {
             | crate::expr::Val::NatBig(_)
             | crate::expr::Val::Str(_) => true,
             crate::expr::Val::Neu(Head::Const(cname, _), _, len) => {
-                self.const_not_proof(local, ceil, exprs, levels, cname, len)
+                self.const_not_proof(local, ceil, exprs, scratch, cname, len)
             }
             crate::expr::Val::Neu(Head::Local(lidx), _, 0) => {
                 match bank.decode(bank.locals[lidx as usize].1) {
                     crate::expr::Val::Sort(_) => true,
                     crate::expr::Val::Neu(Head::Const(tc_name, _), _, len) => {
-                        self.const_pos_sort(local, ceil, exprs, levels, tc_name, len as usize)
+                        self.const_pos_sort(local, ceil, exprs, scratch, tc_name, len as usize)
                     }
                     _ => false,
                 }
@@ -1713,33 +1660,28 @@ pub struct ScopedTcSession<'env> {
 impl<'env> ScopedTcSession<'env> {
     /// Creates a new [`ScopedTcSession`] over `env`.
     pub fn new(env: &'env Environment) -> Self {
-        Self::with_arenas(env, env.exprs.fork(), env.levels.fork())
-    }
-
-    /// Creates a [`ScopedTcSession`] taking ownership of explicit `(exprs, levels)` arenas.
-    pub fn with_arenas(env: &'env Environment, exprs: ExprArena, levels: LevelArena) -> Self {
-        Self {
-            tc: crate::tc::TypeChecker::with_arenas(env, exprs, levels),
-            scope_fvars: Vec::new(),
-            scope_fvar_exprs: Vec::new(),
-        }
+        Self::from_saved(
+            env,
+            env.exprs.fork(),
+            SavedTcState::new(&env.levels),
+            env.len() as u32,
+        )
     }
 
     pub(crate) fn from_saved(
         env: &'env Environment,
         exprs: ExprArena,
-        levels: LevelArena,
         saved: SavedTcState,
         persist_ceiling: u32,
     ) -> Self {
         Self {
-            tc: crate::tc::TypeChecker::from_saved(env, exprs, levels, saved, persist_ceiling),
+            tc: crate::tc::TypeChecker::from_saved(env, exprs, saved, persist_ceiling),
             scope_fvars: Vec::new(),
             scope_fvar_exprs: Vec::new(),
         }
     }
 
-    pub(crate) fn into_parts(self) -> (ExprArena, LevelArena, SavedTcState) {
+    pub(crate) fn into_parts(self) -> (ExprArena, SavedTcState) {
         self.tc.into_parts()
     }
 
@@ -1755,22 +1697,14 @@ impl<'env> ScopedTcSession<'env> {
 
     /// Replaces loose `BVar(0..D)` in `bvar_expr` with active `FVar`s.
     pub fn open_bvars(&mut self, bvar_expr: ExprId) -> ExprId {
-        if self.scope_fvar_exprs.is_empty() || self.tc.exprs.loose_bvar_range(bvar_expr) == 0 {
-            bvar_expr
-        } else {
-            self.tc
-                .exprs
-                .instantiate_rev(bvar_expr, &self.scope_fvar_exprs)
-        }
+        self.tc
+            .exprs
+            .instantiate_rev(bvar_expr, &self.scope_fvar_exprs)
     }
 
     /// Abstracts active `FVar`s `[0..D]` back into `BVar(D-1)..BVar(0)`.
     pub fn close_to_bvars(&mut self, open_expr: ExprId) -> ExprId {
-        if self.scope_fvars.is_empty() || !self.tc.exprs.has_fvar(open_expr) {
-            open_expr
-        } else {
-            self.tc.exprs.abstract_fvars(open_expr, &self.scope_fvars)
-        }
+        self.tc.exprs.abstract_fvars(open_expr, &self.scope_fvars)
     }
 
     /// Pushes a binder whose domain and optional value are already `FVar`-opened.
@@ -1803,7 +1737,7 @@ impl<'env> ScopedTcSession<'env> {
 
     /// Checks typed definitional equality on two `FVar`-opened expressions.
     pub fn is_def_eq_open(&mut self, a_open: ExprId, b_open: ExprId) -> Result<bool, KernelError> {
-        self.tc.is_def_eq_typed(a_open, b_open)
+        self.tc.is_def_eq(a_open, b_open)
     }
 
     /// Ensures `ty_open` is a `Sort(u)` and returns `u`.
@@ -1835,8 +1769,6 @@ impl MemQuotaGuard {
             self.0 = 0;
         }
     }
-
-    #[inline]
     pub(crate) fn update(&mut self, cur: usize) -> bool {
         let prev = core::mem::replace(&mut self.0, cur);
         let tot = if cur >= prev {
@@ -1878,10 +1810,9 @@ pub(crate) fn run_on_extended_stack<T: Send>(
     res.map_err(|()| serr)
 }
 
-/// Lifetime-free parallel worker state owning forked arenas and persistent value caches.
+/// Lifetime-free parallel worker state owning a forked expression overlay and value caches.
 pub struct WorkerTcSession {
     exprs: ExprArena,
-    levels: LevelArena,
     saved: Option<SavedTcState>,
     stack_top: usize,
     ext_stack: bool,
@@ -1892,8 +1823,7 @@ impl WorkerTcSession {
     pub fn new(env: &Environment) -> Self {
         Self {
             exprs: env.exprs.fork(),
-            levels: env.levels.fork(),
-            saved: Some(SavedTcState::new()),
+            saved: Some(SavedTcState::new(&env.levels)),
             stack_top: 0,
             ext_stack: false,
         }
@@ -1932,18 +1862,24 @@ impl WorkerTcSession {
             self.stack_top = stack_addr();
         }
         let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
-        let levels = std::mem::replace(&mut self.levels, LevelArena::empty_placeholder());
         let mut tc = crate::tc::TypeChecker::enter_worker(
             env,
-            (exprs, levels, self.saved.take().expect("saved")),
+            (exprs, self.saved.take().expect("saved")),
             (self.stack_top, self.ext_stack),
             (order_ceiling, local_consts, allow_quota_reset),
         );
         let res = f(&mut tc);
         let s;
-        (self.exprs, self.levels, s) = tc.into_parts();
+        (self.exprs, s) = tc.into_parts();
         self.saved = Some(s);
         res
+    }
+
+    pub(crate) fn take_exprs_and_merge_levels(&mut self, dst_levels: &mut LevelBank) -> ExprArena {
+        if let Some(ref mut s) = self.saved {
+            merge_level_scratch(dst_levels, &mut s.level_scratch);
+        }
+        std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder())
     }
 
     pub(crate) fn finish_inductive_block(&mut self) {
@@ -1959,7 +1895,6 @@ use crate::expr::{
     VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_NATB, VT_NATS, VT_NEU, VT_PI, Val, ValId, ValRaw,
     ValTier, ValueBank, pack_open, pack_sym, pack_u64,
 };
-use crate::level::{EMPTY_LSLICE, LSliceId, SUB_ID, SubBank, SubId};
 use crate::perf::TcCounters;
 use crate::syntax::{NatLit, NatOp, nat_pred};
 use stria::{EpochCache, IdTable, WordMap, hash_u32_pair_slices, hash_u32x2, mix64};
@@ -2020,13 +1955,14 @@ impl OpenAppSlot {
 
 pub(crate) struct SavedTcState {
     pub(crate) bank: ValueBank,
-    pub(crate) subs: SubBank,
+    pub(crate) level_scratch: LevelScratch,
+    pub(crate) subs: LevelSubTable,
     pub(crate) it: [[IdTable; 3]; 2],
     pub(crate) wm: [WordMap<u32>; 3],
     pub(crate) wm64: [WordMap<u64>; 3],
     pub(crate) wm64_1_keys: Vec<u64>,
     pub(crate) verdicts: [WordMap<u8>; 2],
-    pub(crate) rec_rules: FlatMap<(NameId, u32, LSliceId), ValId>,
+    pub(crate) rec_rules: FlatMap<(NameId, u32, LevelSliceId), ValId>,
     pub(crate) ec2: [EpochCache<[u32; 2], u32>; 4],
     pub(crate) ec_open: [EpochCache<u64, u32>; 2],
     pub(crate) app_memo: Vec<OpenAppSlot>,
@@ -2036,7 +1972,7 @@ pub(crate) struct SavedTcState {
     pub(crate) checked_lam: EpochCache<[u32; 4], bool>,
     pub(crate) drules: Vec<(u16, u32)>,
     pub(crate) dnodes: Vec<DNode>,
-    pub(crate) dbranches: Vec<(NameId, LSliceId, u16, u16, u32)>,
+    pub(crate) dbranches: Vec<(NameId, LevelSliceId, u16, u16, u32)>,
     pub(crate) dnodes_pinned: usize,
     pub(crate) open_pin: OpenPinMark,
     pub(crate) zeta_memo: [WordMap<u32>; 2],
@@ -2055,10 +1991,11 @@ pub(crate) struct SavedTcState {
 }
 
 impl SavedTcState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(base_levels: &LevelBank) -> Self {
         let mut s = Self {
             bank: ValueBank::new(),
-            subs: SubBank::new(),
+            level_scratch: LevelScratch::new(base_levels),
+            subs: LevelSubTable::new(),
             it: [
                 [512, 1_024, 128].map(IdTable::with_capacity),
                 [512, 1_024, 128].map(IdTable::with_capacity),
@@ -2099,7 +2036,7 @@ impl SavedTcState {
     }
 
     fn seed(&mut self) {
-        for (l, id) in [(LevelArena::ZERO, DUMMY_VAL), (LevelArena::ONE, SORT1_VAL)] {
+        for (l, id) in [(LEVEL_ZERO, DUMMY_VAL), (LEVEL_ONE, SORT1_VAL)] {
             self.it[0][0].insert_unique(hash_u64_pair((l as u64) << 32, 0), id);
         }
     }
@@ -2144,7 +2081,7 @@ impl SavedTcState {
         } else {
             self.compact_dnodes_open();
         }
-        self.subs.clear_const_ls();
+        clear_const_level_slices(&mut self.subs);
         for (t, k) in self.it[1].iter_mut().zip([16_384, 65_536, 4_096]) {
             t.clear_shrinking(k);
         }
@@ -2159,7 +2096,7 @@ impl SavedTcState {
         self.zeta_memo.iter_mut().for_each(WordMap::clear);
     }
 
-    pub(crate) fn reset_all(&mut self) {
+    pub(crate) fn reset_all(&mut self, base_levels: &LevelBank) {
         self.tainted = false;
         self.drules.clear();
         self.dnodes.clear();
@@ -2170,7 +2107,8 @@ impl SavedTcState {
         self.wm64_1_keys.shrink_to(2_048);
         self.reset_open();
         self.bank.reset();
-        self.subs.reset();
+        reset_level_scratch(&mut self.level_scratch, base_levels);
+        reset_level_subs(&mut self.subs);
         for (t, k) in self.it[0].iter_mut().zip([32_768, 131_072, 8_192]) {
             t.clear_shrinking(k);
         }
@@ -2219,11 +2157,9 @@ impl SavedTcState {
     }
 
     pub(crate) fn open_used_bytes(&self) -> usize {
+        let [_, it1] = &self.it;
         self.bank.open_used_bytes()
-            + self.it[1]
-                .iter()
-                .map(IdTable::allocated_bytes)
-                .sum::<usize>()
+            + it1.iter().map(IdTable::allocated_bytes).sum::<usize>()
             + self.wm[2].allocated_bytes()
             + self.verdicts[1].allocated_bytes()
             + self.ec2[1].allocated_bytes()
@@ -2237,51 +2173,39 @@ impl SavedTcState {
             + self.checked_lam.allocated_bytes()
     }
 
-    pub(crate) fn approx_used_bytes(&self) -> usize {
-        self.bank.used_bytes()
-            + self.subs.bytes()
+    pub(crate) fn closed_used_bytes(&self) -> usize {
+        self.bank
+            .used_bytes()
+            .saturating_sub(self.bank.open_used_bytes())
+            + self.level_scratch.allocated_bytes()
+            + self.subs.allocated_bytes()
             + self.it[0]
                 .iter()
                 .map(IdTable::allocated_bytes)
                 .sum::<usize>()
-            + self.it[1]
-                .iter()
-                .map(IdTable::allocated_bytes)
-                .sum::<usize>()
             + self.wm64_1_keys.capacity() * 8
-            + self.wm.iter().map(WordMap::allocated_bytes).sum::<usize>()
+            + self.wm[0].allocated_bytes()
+            + self.wm[1].allocated_bytes()
             + self
                 .wm64
                 .iter()
                 .map(WordMap::allocated_bytes)
                 .sum::<usize>()
-            + self
-                .verdicts
-                .iter()
-                .map(WordMap::allocated_bytes)
-                .sum::<usize>()
+            + self.verdicts[0].allocated_bytes()
             + self.rec_rules.allocated_bytes()
-            + self
-                .ec2
-                .iter()
-                .map(EpochCache::allocated_bytes)
-                .sum::<usize>()
-            + self
-                .ec_open
-                .iter()
-                .map(EpochCache::allocated_bytes)
-                .sum::<usize>()
+            + self.ec2[0].allocated_bytes()
+            + self.ec2[3].allocated_bytes()
             + self.app_memo.capacity() * core::mem::size_of::<OpenAppSlot>()
             + self.mono_consts.capacity() * core::mem::size_of::<MonoConstSlot>()
             + core::mem::size_of::<[u64; SEEN_PI_WORDS]>()
-            + self.prunes.allocated_bytes()
-            + self.checked_lam.allocated_bytes()
             + self.drules.capacity() * 8
             + self.dnodes.capacity() * 12
             + self.dbranches.capacity() * 20
     }
 
-    #[inline]
+    pub(crate) fn approx_used_bytes(&self) -> usize {
+        self.closed_used_bytes() + self.open_used_bytes()
+    }
     pub(crate) fn hc_intern(&mut self, v: ValRaw, open: bool) -> ValId {
         let t = usize::from(open);
         let h = hash_u64_pair(v.0[0], v.0[1]);
@@ -2297,8 +2221,8 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn mk_sort(&mut self, l: LevelId) -> ValId {
         match l {
-            LevelArena::ZERO => DUMMY_VAL,
-            LevelArena::ONE => SORT1_VAL,
+            LEVEL_ZERO => DUMMY_VAL,
+            LEVEL_ONE => SORT1_VAL,
             _ => self.hc_intern(ValRaw([(l as u64) << 32, 0]), false),
         }
     }
@@ -2311,8 +2235,6 @@ impl SavedTcState {
             self.hc_intern(ValRaw([VT_NATS, n]), false)
         }
     }
-
-    #[inline]
     pub(crate) fn mk_nat(&mut self, n: NatLit) -> ValId {
         match n {
             NatLit::Small(v) => self.mk_nat_u64(v),
@@ -2324,8 +2246,6 @@ impl SavedTcState {
             }
         }
     }
-
-    #[inline]
     pub(crate) fn mk_local_raw(&mut self, uid: u32, ty: ValId, let_val: ValId) -> ValId {
         let li = self.bank.locals.len() as u32;
         self.bank.locals.push((uid, ty, let_val));
@@ -2338,8 +2258,6 @@ impl SavedTcState {
         }
         v
     }
-
-    #[inline]
     pub(crate) fn conv_local(&mut self, depth: u32, dom: ValId) -> ValId {
         let key = pack_u64(depth, dom);
         let h = mix64(key);
@@ -2357,46 +2275,56 @@ impl SavedTcState {
     pub(crate) fn const_lslice(
         &mut self,
         exprs: &ExprArena,
-        levels: &mut LevelArena,
-        sub: SubId,
+        base_levels: &LevelBank,
+        sub: LevelSubId,
         cur: ExprId,
         ce: ExprEntry,
-    ) -> LSliceId {
+    ) -> LevelSliceId {
         if ce.w3 == 0 {
-            return EMPTY_LSLICE;
+            return EMPTY_LEVELS;
         }
         let eff = if (ce.w0 & ((FLAG_HAS_LEVEL_PARAM as u32) << 4)) != 0 {
             sub
         } else {
-            SUB_ID
+            ID_LEVEL_SUB
         };
         if ce.w3 == 1 {
             let u = exprs.level_at(ce.w2);
-            let l = if eff == SUB_ID {
+            let l = if eff == ID_LEVEL_SUB {
                 u
             } else {
-                self.subs.subst_level(levels, eff, u)
+                apply_level_sub(
+                    &mut self.subs,
+                    &mut (base_levels, &mut self.level_scratch),
+                    eff,
+                    u,
+                )
             };
-            return self.subs.intern_1(l);
+            return intern_level_1(&mut self.subs, l);
         }
         let h = hash_u32x2(cur, eff);
-        if let Some(ls) = self.subs.probe_const_ls(h, cur, eff) {
+        if let Some(ls) = probe_const_level_slice(&self.subs, h, cur, eff) {
             return ls;
         }
-        self.const_lslice_many(exprs, levels, (h, eff, cur), ce.w2, ce.w3)
+        self.const_lslice_many(exprs, base_levels, (h, eff, cur), ce.w2, ce.w3)
     }
 
     #[inline(never)]
     fn const_lslice_many(
         &mut self,
         exprs: &ExprArena,
-        levels: &mut LevelArena,
-        (h, eff, cur): (u64, SubId, ExprId),
+        base_levels: &LevelBank,
+        (h, eff, cur): (u64, LevelSubId, ExprId),
         w2: u32,
         w3: u32,
-    ) -> LSliceId {
+    ) -> LevelSliceId {
         let raw = exprs.level_slice(BankSlice::from_raw(w2, w3));
-        self.subs.subst_slice(h, levels, eff, cur, raw)
+        subst_const_level_slice(
+            &mut self.subs,
+            &mut (base_levels, &mut self.level_scratch),
+            (h, eff, cur),
+            raw,
+        )
     }
 
     #[cold]
@@ -2513,56 +2441,27 @@ impl SavedTcState {
                 pack_u64(s, i) ^ ((x as u64) << 17) ^ lbits,
             ),
         };
-        let (open, h) = match (m, s2) {
-            (0, []) => (open_base, mix64(seed)),
-            (0, &[a0]) => (
-                open_base || (a0 & OPEN_BIT) != 0,
-                hash_u64_pair(seed, a0 as u64),
-            ),
-            (0, &[a0, a1]) => (
-                open_base || ((a0 | a1) & OPEN_BIT) != 0,
-                hash_u64_pair(seed, pack_u64(a0, a1)),
-            ),
-            (0, &[a0, a1, a2]) => (
-                open_base || ((a0 | a1 | a2) & OPEN_BIT) != 0,
-                hash_u64_pair(hash_u64_pair(seed, pack_u64(a0, a1)), a2 as u64),
-            ),
-            (0, &[a0, a1, a2, a3]) => (
-                open_base || ((a0 | a1 | a2 | a3) & OPEN_BIT) != 0,
-                hash_u64_pair(hash_u64_pair(seed, pack_u64(a0, a1)), pack_u64(a2, a3)),
-            ),
-            _ if n <= 4 => {
-                let mut a = [0u32; 4];
-                let mut bits = 0u32;
-                let mut i = 0;
-                while i < m {
-                    a[i] = s1[i];
-                    bits |= s1[i];
-                    i += 1;
-                }
-                let mut j = 0;
-                while j < s2.len() {
-                    a[m + j] = s2[j];
-                    bits |= s2[j];
-                    j += 1;
-                }
-                let ob = open_base || (bits & OPEN_BIT) != 0;
-                let hv = match n {
-                    0 => mix64(seed),
-                    1 => hash_u64_pair(seed, a[0] as u64),
-                    2 => hash_u64_pair(seed, pack_u64(a[0], a[1])),
-                    3 => hash_u64_pair(hash_u64_pair(seed, pack_u64(a[0], a[1])), a[2] as u64),
-                    _ => hash_u64_pair(
-                        hash_u64_pair(seed, pack_u64(a[0], a[1])),
-                        pack_u64(a[2], a[3]),
-                    ),
-                };
-                (ob, hv)
-            }
-            _ => (
-                open_base || (s2.iter().fold(0u32, |o, &a| o | a) & OPEN_BIT) != 0,
+        let (open, h) = if n <= 4 {
+            let mut a = [0u32; 4];
+            a[..m].copy_from_slice(s1);
+            a[m..n].copy_from_slice(s2);
+            let ob = open_base || ((a[0] | a[1] | a[2] | a[3]) & OPEN_BIT) != 0;
+            let hv = match n {
+                0 => mix64(seed),
+                1 => hash_u64_pair(seed, a[0] as u64),
+                2 => hash_u64_pair(seed, pack_u64(a[0], a[1])),
+                3 => hash_u64_pair(hash_u64_pair(seed, pack_u64(a[0], a[1])), a[2] as u64),
+                _ => hash_u64_pair(
+                    hash_u64_pair(seed, pack_u64(a[0], a[1])),
+                    pack_u64(a[2], a[3]),
+                ),
+            };
+            (ob, hv)
+        } else {
+            (
+                open_base || (s2.iter().fold(0u32, |o, &x| o | x) & OPEN_BIT) != 0,
                 hash_u32_pair_slices(seed, s1, s2),
-            ),
+            )
         };
         (tw0, open, h)
     }
@@ -2601,11 +2500,10 @@ impl SavedTcState {
             h_ok && if n == 0 {
                 true
             } else if m == 0 {
-                crate::level::eq_u32(bank.spine(w1 as u32, n as u32), sp2)
+                bank.spine(w1 as u32, n as u32) == sp2
             } else {
                 let sl = bank.spine(w1 as u32, n as u32);
-                crate::level::eq_u32(&sl[..m], bank.spine(st1, len1))
-                    && crate::level::eq_u32(&sl[m..], sp2)
+                &sl[..m] == bank.spine(st1, len1) && &sl[m..] == sp2
             }
         }) {
             #[cfg(feature = "tc-stats")]
@@ -2616,8 +2514,6 @@ impl SavedTcState {
         }
         self.alloc_neu_insert((open, tw0, h), head, st1, len1, sp2)
     }
-
-    #[inline]
     pub(crate) fn mk_neu(&mut self, head: Head, args: &[ValId]) -> ValId {
         let ob = match head {
             Head::Local(_) => true,
@@ -2664,7 +2560,7 @@ impl SavedTcState {
 
     #[inline(never)]
     fn mono_const_head_miss(&mut self, cname: NameId, idx: usize) -> ValId {
-        let key = pack_u64(cname, EMPTY_LSLICE);
+        let key = pack_u64(cname, EMPTY_LEVELS);
         let h = mix64(key);
         if let Some(&w) = self.wm64[0].get_with_hash(h, key) {
             let (hd, ty) = ((w >> 32) as u32, w as u32);
@@ -2677,7 +2573,7 @@ impl SavedTcState {
                 return hd;
             }
         }
-        let v = self.mk_neu(Head::Const(cname, EMPTY_LSLICE), &[]);
+        let v = self.mk_neu(Head::Const(cname, EMPTY_LEVELS), &[]);
         let e = self.wm64[0].get_or_insert_with_hash(h, key, || u64::MAX);
         let ty = *e as u32;
         *e = pack_u64(v, ty);
@@ -2690,15 +2586,15 @@ impl SavedTcState {
     }
 
     #[inline(always)]
-    pub(crate) fn mk_const_head(&mut self, cname: NameId, ls: LSliceId) -> ValId {
-        if ls == EMPTY_LSLICE {
+    pub(crate) fn mk_const_head(&mut self, cname: NameId, ls: LevelSliceId) -> ValId {
+        if ls == EMPTY_LEVELS {
             return self.mono_const_head(cname);
         }
         self.poly_const_head(cname, ls)
     }
 
     #[inline(never)]
-    fn poly_const_head(&mut self, cname: NameId, ls: LSliceId) -> ValId {
+    fn poly_const_head(&mut self, cname: NameId, ls: LevelSliceId) -> ValId {
         let key = pack_u64(cname, ls);
         let h = mix64(key);
         if let Some(&w) = self.wm64[0].get_with_hash(h, key)
@@ -2883,8 +2779,6 @@ impl SavedTcState {
             None
         }
     }
-
-    #[inline]
     pub(crate) fn record_verdict(
         &mut self,
         deriving: bool,
@@ -2931,7 +2825,7 @@ impl SavedTcState {
         }
         let prims = (env.nat_verified, env.bool_verified);
         if self.tainted || self.last_prims != prims || self.fvar_base >= (1 << 29) {
-            self.reset_all();
+            self.reset_all(&env.levels);
             self.last_prims = prims;
         }
     }
@@ -2940,29 +2834,28 @@ impl SavedTcState {
         &mut self,
         env: &Environment,
         exprs: &mut ExprArena,
-        levels: &mut LevelArena,
         order_ceiling: u32,
     ) -> bool {
         self.derivations = 0;
         self.flush_fvars(env);
-        let total_b = self.approx_used_bytes() + levels.overlay_bytes();
-        let open_b = self.open_used_bytes();
+        let lvl_diverged = sync_level_scratch_base(&env.levels, &mut self.level_scratch);
+        let (closed_b, open_b) = (self.closed_used_bytes(), self.open_used_bytes());
+        let total_b = closed_b + open_b;
         let ovl_over = exprs.has_base() && exprs.overlay_bytes() >= OPEN_QUOTA_BYTES;
         let tier1_over = self.bank.tiers[1].raws.len() > 8_192 && open_b >= OPEN_QUOTA_BYTES;
         let tot_over = self.bank.tiers[1].raws.len() > 8_192 && total_b >= WORKER_QUOTA_BYTES;
         let uid_over = self.next_local_uid >= (1 << 29);
         let over_open = ovl_over || tier1_over || tot_over || uid_over;
-        let non_mono_reset = order_ceiling < self.last_ceiling
-            && env
-                .sealed_plans
-                .as_deref()
-                .is_none_or(|p| order_ceiling < p.pin_ceiling || self.last_ceiling < p.pin_ceiling);
+        let non_mono_reset = lvl_diverged
+            || (order_ceiling < self.last_ceiling
+                && env.sealed_plans.as_deref().is_none_or(|p| {
+                    order_ceiling < p.pin_ceiling || self.last_ceiling < p.pin_ceiling
+                }));
         if non_mono_reset {
             if exprs.has_base() {
                 exprs.reset_worker_overlay();
-                levels.reset_overlay();
             }
-            self.reset_all();
+            self.reset_all(&env.levels);
             self.last_prims = (env.nat_verified, env.bool_verified);
         } else if over_open {
             if exprs.has_base() {
@@ -2972,18 +2865,14 @@ impl SavedTcState {
             self.last_prims = (env.nat_verified, env.bool_verified);
         }
         const CLOSED_QUOTA_BYTES: usize = WORKER_QUOTA_BYTES - 4 * 1024 * 1024;
-        let closed_b = self
-            .approx_used_bytes()
-            .saturating_sub(self.open_used_bytes())
-            + levels.overlay_bytes();
+
         let over_closed = self.bank.tiers[0].raws.len() > SENTINEL_VALS + 32_768
             && closed_b >= CLOSED_QUOTA_BYTES;
         if over_closed {
             if exprs.has_base() {
                 exprs.reset_worker_overlay();
-                levels.reset_overlay();
             }
-            self.reset_all();
+            self.reset_all(&env.levels);
             self.last_prims = (env.nat_verified, env.bool_verified);
         }
         self.sealed_plans = env.sealed_plans.clone();
@@ -3074,7 +2963,7 @@ impl SavedTcState {
                 let p = nat_pred(&self.bank.nats[ni as usize])?;
                 Some(self.mk_nat(p))
             }
-            Val::Neu(Head::Const(c, EMPTY_LSLICE), st, 1)
+            Val::Neu(Head::Const(c, EMPTY_LEVELS), st, 1)
                 if env.nat_verified && c == env.wk.nat_succ =>
             {
                 Some(self.bank.spine_at(st as usize))
@@ -3085,8 +2974,8 @@ impl SavedTcState {
 
     pub(crate) fn nat_to_ctor(&mut self, env: &Environment, v: ValId) -> ValId {
         match self.nat_pred_val(env, v) {
-            Some(p) => self.mk_neu(Head::Const(env.wk.nat_succ, EMPTY_LSLICE), &[p]),
-            None => self.mk_const_head(env.wk.nat_zero, EMPTY_LSLICE),
+            Some(p) => self.mk_neu(Head::Const(env.wk.nat_succ, EMPTY_LEVELS), &[p]),
+            None => self.mk_const_head(env.wk.nat_zero, EMPTY_LEVELS),
         }
     }
 
@@ -3121,15 +3010,15 @@ impl SavedTcState {
         } else {
             return None;
         };
-        let l0 = self.subs.intern_1(LevelArena::ZERO);
-        let ch_ty = self.mk_const_head(wk.char_ty, EMPTY_LSLICE);
+        let l0 = intern_level_1(&mut self.subs, LEVEL_ZERO);
+        let ch_ty = self.mk_const_head(wk.char_ty, EMPTY_LEVELS);
         let mut out = self.mk_neu(Head::Const(wk.list_nil, l0), &[ch_ty]);
         for ch in s.chars().rev() {
             let code = self.mk_nat_u64(ch as u64);
-            let cv = self.mk_neu(Head::Const(wk.char_of_nat, EMPTY_LSLICE), &[code]);
+            let cv = self.mk_neu(Head::Const(wk.char_of_nat, EMPTY_LEVELS), &[code]);
             out = self.mk_neu(Head::Const(wk.list_cons, l0), &[ch_ty, cv, out]);
         }
-        Some(self.mk_neu(Head::Const(wrap_c, EMPTY_LSLICE), &[out]))
+        Some(self.mk_neu(Head::Const(wrap_c, EMPTY_LEVELS), &[out]))
     }
 
     pub(crate) fn check_nat_bin(
@@ -3162,7 +3051,7 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn store_eval(
         &mut self,
-        (e, sub): (ExprId, SubId),
+        (e, sub): (ExprId, LevelSubId),
         (h_key, ko): (u64, u64),
         (closed, no_local): (bool, bool),
         v: ValId,
@@ -3178,7 +3067,7 @@ impl SavedTcState {
 
     pub(crate) fn probe_open_infer(
         &mut self,
-        (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
+        (e, sub, raw_env, env): (ExprId, LevelSubId, VEnvId, VEnvId),
         h_raw: u64,
         only_ok: bool,
     ) -> Option<ValId> {
@@ -3200,7 +3089,7 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn store_infer(
         &mut self,
-        (e, sub, raw_env, env): (ExprId, SubId, VEnvId, VEnvId),
+        (e, sub, raw_env, env): (ExprId, LevelSubId, VEnvId, VEnvId),
         h_raw: u64,
         (closed, no_local): (bool, bool),
         enc: u32,
@@ -3234,9 +3123,9 @@ impl SavedTcState {
         env: &Environment,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        (ind_name, rec_ls, slots_len): (NameId, LSliceId, usize),
+        (ind_name, rec_ls, slots_len): (NameId, LevelSliceId, usize),
         out: &mut [(NameId, usize); 8],
-    ) -> Option<(LSliceId, usize)> {
+    ) -> Option<(LevelSliceId, usize)> {
         let ind_info = env.lookup_visible(local, ceil, ind_name)?;
         let DeclKind::Inductive { ref ctors, .. } = ind_info.kind else {
             return None;
@@ -3244,9 +3133,7 @@ impl SavedTcState {
         if ctors.len() > 8 {
             return None;
         }
-        let cls = self
-            .subs
-            .strip_motive_level(rec_ls, ind_info.level_params.len())?;
+        let cls = strip_motive_level(&mut self.subs, rec_ls, ind_info.level_params.len())?;
         for (dst, &c) in out.iter_mut().zip(ctors) {
             let DeclKind::Constructor {
                 num_params,
@@ -3275,8 +3162,8 @@ impl SavedTcState {
         let (wc, wls, wlen, pred_or_st) = match self.bank.decode(w) {
             Val::NatSmall(_) | Val::NatBig(_) if env.nat_verified => {
                 match self.nat_pred_val(env, w) {
-                    Some(pv) => (env.wk.nat_succ, EMPTY_LSLICE, 1u32, Ok(pv)),
-                    None => (env.wk.nat_zero, EMPTY_LSLICE, 0, Ok(NONE)),
+                    Some(pv) => (env.wk.nat_succ, EMPTY_LEVELS, 1u32, Ok(pv)),
+                    None => (env.wk.nat_zero, EMPTY_LEVELS, 0, Ok(NONE)),
                 }
             }
             Val::Neu(Head::Const(c, ls), bst, bl) => (c, ls, bl, Err(bst)),
@@ -3301,22 +3188,24 @@ impl SavedTcState {
     pub(crate) fn quote_atom(
         &self,
         exprs: &mut ExprArena,
-        levels: &LevelArena,
+        base_levels: &LevelBank,
         v: ValId,
         depth: u32,
         binds: &[(u32, u32)],
     ) -> Option<ExprId> {
         Some(match self.bank.decode(v) {
-            Val::Sort(l) => exprs.mk_sort(levels, l),
+            Val::Sort(l) => exprs.mk_sort(&(base_levels, &self.level_scratch), l),
             Val::NatSmall(n) => exprs.intern_nat(NatLit::Small(n)),
             Val::NatBig(ni) => exprs.intern_nat(self.bank.nats[ni as usize].clone()),
             Val::Str(sid) => {
                 let s = String::from(exprs.string(sid));
                 exprs.intern_str(&s)
             }
-            Val::Neu(Head::Const(cname, ls), _, 0) => {
-                exprs.mk_const(levels, cname, self.subs.slice(ls))
-            }
+            Val::Neu(Head::Const(cname, ls), _, 0) => exprs.mk_const(
+                &(base_levels, &self.level_scratch),
+                cname,
+                level_slice(&self.subs, ls),
+            ),
             Val::Neu(Head::Local(lidx), _, 0) => {
                 let (uid, _, _) = self.bank.locals[lidx as usize];
                 if (uid & FVAR_UID_BIT) != 0 {

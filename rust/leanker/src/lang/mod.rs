@@ -15,7 +15,7 @@ use std::fmt;
 
 use crate::env::Environment;
 use crate::expr::ExprId;
-use crate::level::NameId;
+use crate::syntax::NameId;
 
 /// Bitmask flag stamped into `const_axiom_masks` whenever `lk.todo()` is used in `Check` mode.
 pub const TODO_HOLE_BIT: u32 = 1u32 << 29;

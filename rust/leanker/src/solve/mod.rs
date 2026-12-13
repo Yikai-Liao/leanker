@@ -15,8 +15,10 @@ use std::fmt;
 
 use crate::env::Environment;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::{NatLit, format_name, lookup_dotted_name};
+use crate::syntax::{
+    LEVEL_ONE, LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view,
+    lookup_dotted_name,
+};
 use crate::tc::ScopedTcSession;
 
 pub use linarith::prove_linarith;
@@ -96,7 +98,7 @@ pub(crate) fn mk_const_open(
 ) -> Result<ExprId, SolveError> {
     let id = lookup_const(tc.tc.env, dotted)
         .ok_or_else(|| SolveError::new(format!("missing kernel constant `{dotted}`")))?;
-    Ok(tc.tc.exprs.mk_const(&tc.tc.levels, id, us))
+    Ok(tc.tc.mk_const(id, us))
 }
 
 pub(crate) fn as_eq_open(
@@ -164,11 +166,11 @@ pub(crate) fn mk_eq_symm(
         return mk_eq_refl(tc, u, ty, a);
     }
     if let Some(id) = lookup_const(tc.tc.env, "Eq.symm") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+        let c = tc.tc.mk_const(id, &[u]);
         return Ok(tc.tc.exprs.mk_app_many(c, &[ty, a, b, h_ab]));
     }
     // `@Eq.rec.{0, u}(ty, a, fun x _ => Eq ty x a, Eq.refl ty a, b, h_ab)`
-    let rec_c = mk_const_open(tc, "Eq.rec", &[LevelArena::ZERO, u])?;
+    let rec_c = mk_const_open(tc, "Eq.rec", &[LEVEL_ZERO, u])?;
     let b0 = tc.tc.exprs.mk_bvar(0);
     let b1 = tc.tc.exprs.mk_bvar(1);
     let ty_1 = tc.tc.exprs.lift_loose_bvars(ty, 0, 1);
@@ -201,11 +203,11 @@ pub(crate) fn mk_eq_trans(
         return Ok(h_ab);
     }
     if let Some(id) = lookup_const(tc.tc.env, "Eq.trans") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+        let c = tc.tc.mk_const(id, &[u]);
         return Ok(tc.tc.exprs.mk_app_many(c, &[ty, a, b, c_e, h_ab, h_bc]));
     }
     // `@Eq.rec.{0, u}(ty, b, fun x _ => Eq ty a x, h_ab, c_e, h_bc)`
-    let rec_c = mk_const_open(tc, "Eq.rec", &[LevelArena::ZERO, u])?;
+    let rec_c = mk_const_open(tc, "Eq.rec", &[LEVEL_ZERO, u])?;
     let b0 = tc.tc.exprs.mk_bvar(0);
     let b1 = tc.tc.exprs.mk_bvar(1);
     let ty_1 = tc.tc.exprs.lift_loose_bvars(ty, 0, 1);
@@ -242,13 +244,13 @@ pub(crate) fn mk_congr_arg(
         return mk_eq_refl(tc, sp.u_b, sp.ty_b, fa1);
     }
     if let Some(id) = lookup_const(tc.tc.env, "congrArg") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[sp.u_a, sp.u_b]);
+        let c = tc.tc.mk_const(id, &[sp.u_a, sp.u_b]);
         return Ok(tc
             .tc
             .exprs
             .mk_app_many(c, &[sp.ty_a, sp.ty_b, a1, a2, f, h_a]));
     }
-    let rec_c = mk_const_open(tc, "Eq.rec", &[LevelArena::ZERO, sp.u_a])?;
+    let rec_c = mk_const_open(tc, "Eq.rec", &[LEVEL_ZERO, sp.u_a])?;
     let b0 = tc.tc.exprs.mk_bvar(0);
     let b1 = tc.tc.exprs.mk_bvar(1);
     let tya_1 = tc.tc.exprs.lift_loose_bvars(sp.ty_a, 0, 1);
@@ -282,7 +284,7 @@ pub(crate) fn mk_congr(
         return mk_congr_arg(tc, sp, a1, a2, f1, h_a);
     }
     if let Some(id) = lookup_const(tc.tc.env, "congr") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[sp.u_a, sp.u_b]);
+        let c = tc.tc.mk_const(id, &[sp.u_a, sp.u_b]);
         return Ok(tc
             .tc
             .exprs
@@ -325,12 +327,12 @@ pub(crate) fn mk_eq_mp(
         return Ok(h_p);
     }
     if let Some(id) = lookup_const(tc.tc.env, "Eq.mp") {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[LevelArena::ZERO]);
+        let c = tc.tc.mk_const(id, &[LEVEL_ZERO]);
         return Ok(tc.tc.exprs.mk_app_many(c, &[p, q, h_eq, h_p]));
     }
-    let one = tc.tc.levels.mk_succ(LevelArena::ZERO);
-    let prop_sort = tc.tc.exprs.mk_sort(&tc.tc.levels, LevelArena::ZERO);
-    let rec_c = mk_const_open(tc, "Eq.rec", &[LevelArena::ZERO, one])?;
+    let one = LEVEL_ONE;
+    let prop_sort = tc.tc.mk_sort(LEVEL_ZERO);
+    let rec_c = mk_const_open(tc, "Eq.rec", &[LEVEL_ZERO, one])?;
     let b0 = tc.tc.exprs.mk_bvar(0);
     let b1 = tc.tc.exprs.mk_bvar(1);
     let p_1 = tc.tc.exprs.lift_loose_bvars(p, 0, 1);
@@ -350,8 +352,8 @@ pub(crate) fn mk_eq_mpr(
     h_eq: ExprId,
     h_q: ExprId,
 ) -> Result<ExprId, SolveError> {
-    let one = tc.tc.levels.mk_succ(LevelArena::ZERO);
-    let prop_sort = tc.tc.exprs.mk_sort(&tc.tc.levels, LevelArena::ZERO);
+    let one = LEVEL_ONE;
+    let prop_sort = tc.tc.mk_sort(LEVEL_ZERO);
     let sym = mk_eq_symm(tc, one, prop_sort, p, q, h_eq)?;
     mk_eq_mp(tc, q, p, sym, h_q)
 }
@@ -395,9 +397,9 @@ impl AlgebraicCtx {
         let sort_lvl = tc
             .ensure_sort_open(ty)
             .map_err(|e| SolveError::new(format!("carrier is not a type: {e}")))?;
-        let u = match tc.tc.levels.get(sort_lvl) {
-            crate::level::LevelData::Succ(inner) => inner,
-            _ => LevelArena::ZERO,
+        let u = match level_view(&tc.tc.levels(), sort_lvl) {
+            LevelView::Succ(inner) => inner,
+            _ => LEVEL_ZERO,
         };
         let carrier_name = match tc.tc.exprs.kind(ty) {
             ExprKind::Const(cname, _) => Some(format_name(&tc.tc.env.names, cname)),
@@ -422,7 +424,7 @@ impl AlgebraicCtx {
             if let Some(cr) = comm_ring_inst
                 && let Some(id) = lookup_const(tc.tc.env, "CommRing.toCommSemiring")
             {
-                let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+                let f = tc.tc.mk_const(id, &[u]);
                 comm_semiring_inst = Some(tc.tc.exprs.mk_app_many(f, &[ty, cr]));
             } else if let Some(ref cn) = carrier_name {
                 comm_semiring_inst = try_global_inst(
@@ -687,7 +689,7 @@ fn find_class_inst(
 ) -> Option<ExprId> {
     let class_id = lookup_const(tc.tc.env, class_name)?;
     let target = {
-        let c = tc.tc.exprs.mk_const(&tc.tc.levels, class_id, &[u]);
+        let c = tc.tc.mk_const(class_id, &[u]);
         tc.tc.exprs.mk_app(c, ty)
     };
     for h in hyps.iter().rev() {
@@ -710,7 +712,7 @@ fn find_class_inst(
 fn try_global_inst(tc: &mut ScopedTcSession<'_>, candidates: &[&str]) -> Option<ExprId> {
     for &name in candidates {
         if let Some(id) = lookup_const(tc.tc.env, name) {
-            return Some(tc.tc.exprs.mk_const(&tc.tc.levels, id, &[]));
+            return Some(tc.tc.mk_const(id, &[]));
         }
     }
     None
@@ -749,13 +751,13 @@ fn build_bin_op_fn(
         lookup_const(tc.tc.env, h_op),
         lookup_const(tc.tc.env, inst_h),
     ) {
-        let ih = tc.tc.exprs.mk_const(&tc.tc.levels, ih_id, &[u]);
+        let ih = tc.tc.mk_const(ih_id, &[u]);
         let hinst = tc.tc.exprs.mk_app_many(ih, &[ty, bi]);
-        let hop = tc.tc.exprs.mk_const(&tc.tc.levels, hop_id, &[u, u, u]);
+        let hop = tc.tc.mk_const(hop_id, &[u, u, u]);
         return Some(tc.tc.exprs.mk_app_many(hop, &[ty, ty, ty, hinst]));
     }
     if let (Some(bi), Some(dop_id)) = (base_inst, lookup_const(tc.tc.env, direct_op)) {
-        let dop = tc.tc.exprs.mk_const(&tc.tc.levels, dop_id, &[u]);
+        let dop = tc.tc.mk_const(dop_id, &[u]);
         return Some(tc.tc.exprs.mk_app_many(dop, &[ty, bi]));
     }
     if let Some(cn) = carrier_name {
@@ -768,7 +770,7 @@ fn build_bin_op_fn(
         if !prim.is_empty()
             && let Some(pid) = lookup_const(tc.tc.env, &prim)
         {
-            return Some(tc.tc.exprs.mk_const(&tc.tc.levels, pid, &[]));
+            return Some(tc.tc.mk_const(pid, &[]));
         }
     }
     None
@@ -788,13 +790,13 @@ fn build_neg_fn(
             try_global_inst(tc, &[&format!("{cn}.instNeg"), &format!("instNeg{cn}")])
         });
     if let (Some(ni), Some(nid)) = (neg_inst, lookup_const(tc.tc.env, "Neg.neg")) {
-        let nf = tc.tc.exprs.mk_const(&tc.tc.levels, nid, &[u]);
+        let nf = tc.tc.mk_const(nid, &[u]);
         return Some(tc.tc.exprs.mk_app_many(nf, &[ty, ni]));
     }
     if let Some(cn) = carrier_name
         && let Some(pid) = lookup_const(tc.tc.env, &format!("{cn}.neg"))
     {
-        return Some(tc.tc.exprs.mk_const(&tc.tc.levels, pid, &[]));
+        return Some(tc.tc.mk_const(pid, &[]));
     }
     None
 }
@@ -814,25 +816,16 @@ fn build_scalar_lit(
             lookup_const(tc.tc.env, "OfNat.ofNat"),
             lookup_const(tc.tc.env, "instOfNatNat"),
         ) {
-            let inst_fn = tc.tc.exprs.mk_const(&tc.tc.levels, inst_id, &[]);
+            let inst_fn = tc.tc.mk_const(inst_id, &[]);
             let inst = tc.tc.exprs.mk_app(inst_fn, raw);
-            let ofnat = tc
-                .tc
-                .exprs
-                .mk_const(&tc.tc.levels, ofnat_id, &[LevelArena::ZERO]);
+            let ofnat = tc.tc.mk_const(ofnat_id, &[LEVEL_ZERO]);
             return Some(tc.tc.exprs.mk_app_many(ofnat, &[ty, raw, inst]));
         }
         if tc.tc.env.nat_verified {
             return Some(raw);
         }
-        let mut cur =
-            tc.tc
-                .exprs
-                .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Nat.zero")?, &[]);
-        let succ = tc
-            .tc
-            .exprs
-            .mk_const(&tc.tc.levels, lookup_const(tc.tc.env, "Nat.succ")?, &[]);
+        let mut cur = tc.tc.mk_const(lookup_const(tc.tc.env, "Nat.zero")?, &[]);
+        let succ = tc.tc.mk_const(lookup_const(tc.tc.env, "Nat.succ")?, &[]);
         for _ in 0..k {
             cur = tc.tc.exprs.mk_app(succ, cur);
         }
@@ -841,7 +834,7 @@ fn build_scalar_lit(
 
     let ofnat_id = lookup_const(tc.tc.env, "OfNat.ofNat")?;
     let raw_k = tc.tc.exprs.intern_nat(NatLit::Small(k));
-    let ofnat = tc.tc.exprs.mk_const(&tc.tc.levels, ofnat_id, &[u]);
+    let ofnat = tc.tc.mk_const(ofnat_id, &[u]);
     if k == 0 {
         let z = cr
             .and_then(|e| project_alg_inst(tc, ty, u, "CommRing", e, "Zero"))
@@ -850,11 +843,9 @@ fn build_scalar_lit(
                 let cn = carrier_name?;
                 try_global_inst(tc, &[&format!("{cn}.instZero"), &format!("instZero{cn}")])
             })?;
-        let to0 = tc.tc.exprs.mk_const(
-            &tc.tc.levels,
-            lookup_const(tc.tc.env, "Zero.toOfNat0")?,
-            &[u],
-        );
+        let to0 = tc
+            .tc
+            .mk_const(lookup_const(tc.tc.env, "Zero.toOfNat0")?, &[u]);
         let inst = tc.tc.exprs.mk_app_many(to0, &[ty, z]);
         return Some(tc.tc.exprs.mk_app_many(ofnat, &[ty, raw_k, inst]));
     }
@@ -866,11 +857,9 @@ fn build_scalar_lit(
                 let cn = carrier_name?;
                 try_global_inst(tc, &[&format!("{cn}.instOne"), &format!("instOne{cn}")])
             })?;
-        let to1 = tc.tc.exprs.mk_const(
-            &tc.tc.levels,
-            lookup_const(tc.tc.env, "One.toOfNat1")?,
-            &[u],
-        );
+        let to1 = tc
+            .tc
+            .mk_const(lookup_const(tc.tc.env, "One.toOfNat1")?, &[u]);
         let inst = tc.tc.exprs.mk_app_many(to1, &[ty, o]);
         return Some(tc.tc.exprs.mk_app_many(ofnat, &[ty, raw_k, inst]));
     }
@@ -890,7 +879,7 @@ fn project_alg_inst(
     }
     let direct = format!("{src_cls}.to{dst_cls}");
     if let Some(id) = lookup_const(tc.tc.env, &direct) {
-        let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+        let f = tc.tc.mk_const(id, &[u]);
         return Some(tc.tc.exprs.mk_app_many(f, &[ty, src_inst]));
     }
     let steps: &[&[&str]] = match (src_cls, dst_cls) {
@@ -1009,7 +998,7 @@ fn project_alg_inst(
             let Some(id) = lookup_const(tc.tc.env, proj_name) else {
                 continue 'chain;
             };
-            let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+            let f = tc.tc.mk_const(id, &[u]);
             cur = tc.tc.exprs.mk_app_many(f, &[ty, cur]);
         }
         return Some(cur);
@@ -1127,7 +1116,7 @@ pub(super) fn project_ring_class(
                 let mut cur = inst;
                 for &p in &chain[..=i] {
                     let id = lookup_const(tc.tc.env, p)?;
-                    let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+                    let f = tc.tc.mk_const(id, &[u]);
                     cur = tc.tc.exprs.mk_app_many(f, &[ty, cur]);
                 }
                 return Some(cur);
@@ -1136,6 +1125,6 @@ pub(super) fn project_ring_class(
     }
     let direct = format!("{src}.to{dst}");
     let id = lookup_const(tc.tc.env, &direct)?;
-    let f = tc.tc.exprs.mk_const(&tc.tc.levels, id, &[u]);
+    let f = tc.tc.mk_const(id, &[u]);
     Some(tc.tc.exprs.mk_app_many(f, &[ty, inst]))
 }

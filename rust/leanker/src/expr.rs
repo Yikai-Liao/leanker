@@ -32,8 +32,11 @@ impl<T> BankSlice<T> {
 }
 use stria::{FlatMap, FlatSet, InternTable, hash_u64_pair};
 
-use crate::level::{LevelArena, LevelId, NameId};
-use crate::syntax::NatLit;
+use crate::nbe::{LevelSliceId, LevelSubId};
+use crate::syntax::{
+    LEVEL_ONE, LEVEL_ZERO, LevelId, LevelMut, LevelRead, NameId, NatLit, level_has_param,
+    subst_level,
+};
 
 /// Identifier of an expression node in [`ExprArena`].
 pub type ExprId = u32;
@@ -584,7 +587,7 @@ impl ExprArena {
     #[inline(always)]
     pub(crate) const fn mk_clo(
         env: VEnvId,
-        sub: SubId,
+        sub: LevelSubId,
         body: ExprId,
         binder_w0: u32,
         typed: bool,
@@ -646,8 +649,6 @@ impl ExprArena {
             &self.local.strings[(id - bs) as usize]
         }
     }
-
-    #[inline]
     fn emit(&mut self, mut cand: ExprEntry, range: u32, mask: u64) -> ExprId {
         let bn = self.base_len;
         let base_oa = self.base.as_ref().map_or(0, |b| b.next_open_app);
@@ -740,7 +741,6 @@ impl ExprArena {
     }
 
     /// Constructs `BVar(idx)`.
-    #[inline]
     pub fn mk_bvar(&mut self, idx: u32) -> ExprId {
         if !self.bulk_import && idx < 64 {
             let c = self.bvar_lut[idx as usize];
@@ -769,9 +769,8 @@ impl ExprArena {
     }
 
     /// Constructs `Sort(u)`.
-    #[inline]
-    pub fn mk_sort(&mut self, levels: &LevelArena, u: LevelId) -> ExprId {
-        let fl = if levels.has_param(u) {
+    pub fn mk_sort(&mut self, levels: &impl LevelRead, u: LevelId) -> ExprId {
+        let fl = if level_has_param(levels, u) {
             FLAG_HAS_LEVEL_PARAM
         } else {
             0
@@ -780,9 +779,8 @@ impl ExprArena {
     }
 
     /// Constructs `Const(name, us)`.
-    #[inline]
-    pub fn mk_const(&mut self, levels: &LevelArena, name: NameId, us: &[LevelId]) -> ExprId {
-        let fl = if us.iter().any(|u| levels.has_param(*u)) {
+    pub fn mk_const(&mut self, levels: &impl LevelRead, name: NameId, us: &[LevelId]) -> ExprId {
+        let fl = if us.iter().any(|&u| level_has_param(levels, u)) {
             FLAG_HAS_LEVEL_PARAM
         } else {
             0
@@ -843,7 +841,6 @@ impl ExprArena {
     }
 
     /// Constructs `App(f, a)`.
-    #[inline]
     pub fn mk_app(&mut self, f: ExprId, a: ExprId) -> ExprId {
         let (ef, ea) = (self.entry(f), self.entry(a));
         let fl = (ef.flags() | ea.flags()) & (FLAG_HAS_FVAR | FLAG_HAS_LEVEL_PARAM);
@@ -862,8 +859,6 @@ impl ExprArena {
         }
         f
     }
-
-    #[inline]
     fn mk_binder(&mut self, tag: u8, ty: ExprId, body: ExprId) -> ExprId {
         let (et, eb) = (self.entry(ty), self.entry(body));
         let mb = self.mask(body);
@@ -885,19 +880,16 @@ impl ExprArena {
     }
 
     /// Constructs `Lam(name, bi, ty, body)`.
-    #[inline]
     pub fn mk_lam(&mut self, _name: NameId, _bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
         self.mk_binder(TAG_LAM, ty, body)
     }
 
     /// Constructs `Pi(name, bi, ty, body)`.
-    #[inline]
     pub fn mk_pi(&mut self, _name: NameId, _bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
         self.mk_binder(TAG_PI, ty, body)
     }
 
     /// Constructs `Let(name, ty, val, body)`.
-    #[inline]
     pub fn mk_let(&mut self, _name: NameId, ty: ExprId, val: ExprId, body: ExprId) -> ExprId {
         let (et, ev, eb) = (self.entry(ty), self.entry(val), self.entry(body));
         let fl = (et.flags() | ev.flags() | eb.flags()) & (FLAG_HAS_FVAR | FLAG_HAS_LEVEL_PARAM);
@@ -915,7 +907,6 @@ impl ExprArena {
     }
 
     /// Constructs `Proj(struct_name, idx, expr)`.
-    #[inline]
     pub fn mk_proj(&mut self, struct_name: NameId, idx: u32, expr: ExprId) -> ExprId {
         let ee = self.entry(expr);
         let fl = ee.flags() & (FLAG_HAS_FVAR | FLAG_HAS_LEVEL_PARAM);
@@ -1156,7 +1147,7 @@ impl ExprArena {
     /// Substitutes universe parameters `params := args` across `e`.
     pub fn subst_levels(
         &mut self,
-        levels: &mut LevelArena,
+        levels: &mut impl LevelMut,
         e: ExprId,
         params: &[NameId],
         args: &[LevelId],
@@ -1171,13 +1162,15 @@ impl ExprArena {
             |a, id, _| !a.has_level_param(id),
             |a, id, _| match a.kind(id) {
                 ExprKind::Sort(u) => {
-                    let nu = levels.subst(u, params, args);
+                    let nu = subst_level(levels, u, params, args);
                     if nu == u { id } else { a.mk_sort(levels, nu) }
                 }
                 ExprKind::Const(name, sl) => {
                     let old = a.level_slice(sl).to_vec();
-                    let new_us: Vec<LevelId> =
-                        old.iter().map(|&u| levels.subst(u, params, args)).collect();
+                    let new_us: Vec<LevelId> = old
+                        .iter()
+                        .map(|&u| subst_level(levels, u, params, args))
+                        .collect();
                     if new_us == old {
                         id
                     } else {
@@ -1355,8 +1348,6 @@ impl ExprArena {
     }
 }
 
-use crate::level::{LSliceId, SubId};
-
 pub(crate) type ValId = u32;
 pub(crate) type VEnvId = u32;
 
@@ -1397,7 +1388,7 @@ pub(crate) const fn pack_sym(a: u32, b: u32) -> u64 {
 }
 
 #[inline(always)]
-pub(crate) const fn pack_open(e: ExprId, sub: SubId, env: VEnvId) -> u64 {
+pub(crate) const fn pack_open(e: ExprId, sub: LevelSubId, env: VEnvId) -> u64 {
     let ei = ((env & IDX_MASK) << 1) | ((env >> 30) & 1);
     if ((e >> 26) | (sub >> 16) | (ei >> 22)) == 0 {
         ((e as u64) << 38) | ((sub as u64) << 22) | (ei as u64)
@@ -1409,7 +1400,7 @@ pub(crate) const fn pack_open(e: ExprId, sub: SubId, env: VEnvId) -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Clo {
     pub(crate) env: VEnvId,
-    pub(crate) sub: SubId,
+    pub(crate) sub: LevelSubId,
     pub(crate) body: ExprId,
     pub(crate) typed: bool,
     pub(crate) uses_b0: bool,
@@ -1425,7 +1416,7 @@ impl Clo {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Head {
     Local(u32),
-    Const(NameId, LSliceId),
+    Const(NameId, LevelSliceId),
     Proj(NameId, u32, ValId),
 }
 
@@ -1563,8 +1554,8 @@ impl ValueBank {
         c.memos.reserve(SENTINEL_VALS + 1024);
         c.rigid_fps.reserve(SENTINEL_VALS + 1024);
         c.venvs.push(VEnvNode(0, 0, 0, 0));
-        c.push_raw(ValRaw([(LevelArena::ZERO as u64) << 32, 0]));
-        c.push_raw(ValRaw([(LevelArena::ONE as u64) << 32, 0]));
+        c.push_raw(ValRaw([(LEVEL_ZERO as u64) << 32, 0]));
+        c.push_raw(ValRaw([(LEVEL_ONE as u64) << 32, 0]));
         for n in 0..SMALL_NAT_CAP {
             c.push_raw(ValRaw([VT_NATS, n]));
         }

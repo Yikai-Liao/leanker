@@ -13,11 +13,11 @@ use std::collections::HashMap;
 use super::project_ring_class;
 
 use crate::expr::{BinderInfo, ExprId, ExprKind};
-use crate::level::LevelId;
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
+use crate::syntax::LevelId;
 use crate::tc::ScopedTcSession;
 
 type PolyId = u32;
@@ -1374,7 +1374,7 @@ impl RingEngine<'_, '_> {
             .map(|m| m.params.clone())
             .unwrap_or_default();
         let us: Vec<LevelId> = vec![self.ctx.u; info.level_params.len()];
-        let mut cur = self.tc.tc.exprs.mk_const(&self.tc.tc.levels, id, &us);
+        let mut cur = self.tc.tc.mk_const(id, &us);
         let mut cur_ty = self.tc.infer_open(cur).ok()?;
         let mut exp_idx = 0usize;
         let mut slot_idx = 0usize;
@@ -1456,7 +1456,7 @@ impl RingEngine<'_, '_> {
         if let Some(ref cn) = self.ctx.carrier_name {
             for cand in [format!("{cn}.inst{cls}"), format!("inst{cls}{cn}")] {
                 if let Some(id) = lookup_const(self.tc.tc.env, &cand) {
-                    let e = self.tc.tc.exprs.mk_const(&self.tc.tc.levels, id, &[]);
+                    let e = self.tc.tc.mk_const(id, &[]);
                     if self
                         .tc
                         .infer_open(e)

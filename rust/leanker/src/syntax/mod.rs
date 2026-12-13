@@ -10,9 +10,17 @@
 //! - Deterministic TCB purity: zero `unsafe`, `thread_local!`, interior mutability, `Arc`/`Rc`,
 //!   or randomized hash seeds.
 
+pub mod level;
 pub mod name;
 pub mod nat;
 
+pub use crate::syntax::level::{
+    LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelId, LevelMark, LevelMut, LevelRead, LevelScratch,
+    LevelView, allowed_level_param_mask, check_level_params, intern_level_imax, intern_level_max,
+    intern_level_param, intern_level_succ, level_eq, level_has_param, level_is_always_nonzero,
+    level_is_zero, level_leq, level_param_mask, level_view, merge_level_scratch,
+    reset_level_scratch, rewind_levels, subst_level, sync_level_scratch_base,
+};
 pub use crate::syntax::name::{
     ANON_NAME, NameBank, NameId, NameView, format_name, intern_dotted_name, intern_name_num,
     intern_name_str, lookup_dotted_name, lookup_name_num, lookup_name_str, lookup_policy_name,

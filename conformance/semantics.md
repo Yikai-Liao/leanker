@@ -2,16 +2,16 @@
 
 `leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a `#![forbid(unsafe_code)]` stratified narrow-waist architecture:
 
-- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/` — migrating from `level`, `expr`, `env`, `induct`, `tc`; target `<= 5,400` Production SLOC)**: deterministic, pure safe Rust with zero upward imports from I/O, tactics, or surface frontends; sole trust anchor for well-formedness, universe algebra, NbE operational reduction, definitional equality, and inductive positivity/elimination.
+- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/` — migrating from `expr`, `env`, `induct`, `tc`; target `<= 5,400` Production SLOC)**: deterministic, pure safe Rust with zero upward imports from I/O, tactics, or surface frontends; sole trust anchor for well-formedness, universe algebra, NbE operational reduction, definitional equality, and inductive positivity/elimination.
 - **Certifying Toolchain and Differential Auditors (`S3 io/`, `open/`, `solve/`, `lang/`, plus `driver` and `perf` — migrating from `import`, `olean`, `io`, `solve`, `lang`)**: untrusted term producers, wire decoders, and external anti-masking equivalence auditors (`io/equiv.rs`); every declaration must pass TCB well-formedness and CIC typing before admission.
 
-## 1. Universe Algebra (`level.rs`, `tc.rs`)
+## 1. Universe Algebra (`syntax/level.rs`, `nbe/memo.rs`, `tc.rs`)
 
 1. **Non-cumulativity**: `Sort u : Sort (u + 1)` with no subtyping `Sort u <= Sort (u + 1)`. In particular, `Sort u : Sort u` (Girard self-containment) is rejected for every `u` including `Prop` (`Sort 0`).
 2. **Impredicative `Prop` via `imax`**:
    - `imax(u, 0) = 0` for all `u`; `imax(0, v) = v`; `imax(u, succ v) = max(u, succ v)`.
    - For polymorphic `Pi (x : A) -> B` with `A : Sort u` and `B : Sort v`, the product inhabits `Sort (imax u v)`. A polymorphic level expression `l1 <= l2` holds iff normalization and assignment check pass across concrete substitutions (preventing `imax(u, v)` from collapsing to `0` while `v` may instantiate to `succ _`).
-3. **Closed universe parameter discipline**: every `LevelData::Param(p)` occurring in a declaration's type or value must belong to that declaration's deduplicated `level_params` list.
+3. **Closed universe parameter discipline**: every `LevelView::Param(p)` occurring in a declaration's type or value must belong to that declaration's deduplicated `level_params` list.
 
 ## 2. Closed-Term Admission, Hierarchical Names, Safety Lattice, and Acyclicity (`syntax/name.rs`, `env.rs`, `expr.rs`)
 

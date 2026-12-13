@@ -17,8 +17,10 @@ use crate::env::{DeclKind, Environment, ParamMeta, Reducibility};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
-use crate::level::{LevelArena, LevelData, LevelId, NameId};
-use crate::syntax::{NatLit, format_name, lookup_dotted_name, nat_div_rem};
+use crate::syntax::{
+    LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view, lookup_dotted_name,
+    nat_div_rem,
+};
 
 const STRUCTURED_NODE_CAP: usize = 96;
 
@@ -197,7 +199,7 @@ fn render_clean_expr(
             }
         }
         ExprKind::FVar(_) => None,
-        ExprKind::Sort(LevelArena::ZERO) => Some("lk.Prop".to_owned()),
+        ExprKind::Sort(LEVEL_ZERO) => Some("lk.Prop".to_owned()),
         ExprKind::Sort(l) => Some(format!("lk._raw.sort({})", fmt_level(env, l))),
         ExprKind::NatVal(nid) => Some(format!(
             "lk._raw.nat_lit({})",
@@ -448,7 +450,7 @@ fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
         let (py, d) = render_dag_node(env, u, &spine_mid, &table);
         let trivial = matches!(
             env.exprs.kind(u),
-            ExprKind::BVar(_) | ExprKind::Sort(LevelArena::ZERO) | ExprKind::NatVal(_)
+            ExprKind::BVar(_) | ExprKind::Sort(LEVEL_ZERO) | ExprKind::NatVal(_)
         ) || matches!(env.exprs.kind(u), ExprKind::Const(_, sl) if env.exprs.level_slice(sl).is_empty());
         if !trivial && (refs >= 2 || d >= 6) {
             let var = format!("_t{tmp_idx}");
@@ -477,7 +479,7 @@ fn render_dag_node(
     match env.exprs.kind(u) {
         ExprKind::BVar(i) => (format!("lk._raw.bvar({i})"), 1),
         ExprKind::FVar(i) => (format!("lk._raw.fvar({i})"), 1),
-        ExprKind::Sort(LevelArena::ZERO) => ("lk.Prop".to_owned(), 1),
+        ExprKind::Sort(LEVEL_ZERO) => ("lk.Prop".to_owned(), 1),
         ExprKind::Sort(l) => (format!("lk._raw.sort({})", fmt_level(env, l)), 2),
         ExprKind::Const(name, sl) => {
             let nstr = py_escape_str(&format_name(&env.names, name));
@@ -638,43 +640,27 @@ fn bi_tag(bi: BinderInfo) -> &'static str {
 }
 
 fn fmt_level(env: &Environment, lid: LevelId) -> String {
-    let mut k = 0u32;
-    let mut cur = lid;
-    while let LevelData::Succ(inner) = env.levels.get(cur) {
-        k += 1;
-        cur = inner;
+    let (mut k, mut cur) = (0u32, lid);
+    while let LevelView::Succ(inner) = level_view(&env.levels, cur) {
+        (k, cur) = (k + 1, inner);
     }
-    match env.levels.get(cur) {
-        LevelData::Zero => format!("{k}"),
-        LevelData::Param(p) => {
-            let ps = py_escape_str(&format_name(&env.names, p));
-            if k == 0 {
-                ps
-            } else {
-                format!("lk._raw.lsucc({ps}, {k})")
-            }
+    let base = match level_view(&env.levels, cur) {
+        LevelView::Zero => return format!("{k}"),
+        LevelView::Param(p) => py_escape_str(&format_name(&env.names, p)),
+        LevelView::Max(a, b) => {
+            format!("lk._raw.lmax({}, {})", fmt_level(env, a), fmt_level(env, b))
         }
-        LevelData::Max(a, b) => {
-            let base = format!("lk._raw.lmax({}, {})", fmt_level(env, a), fmt_level(env, b));
-            if k == 0 {
-                base
-            } else {
-                format!("lk._raw.lsucc({base}, {k})")
-            }
-        }
-        LevelData::IMax(a, b) => {
-            let base = format!(
-                "lk._raw.limax({}, {})",
-                fmt_level(env, a),
-                fmt_level(env, b)
-            );
-            if k == 0 {
-                base
-            } else {
-                format!("lk._raw.lsucc({base}, {k})")
-            }
-        }
-        LevelData::Succ(_) => unreachable!(),
+        LevelView::IMax(a, b) => format!(
+            "lk._raw.limax({}, {})",
+            fmt_level(env, a),
+            fmt_level(env, b)
+        ),
+        LevelView::Succ(_) => unreachable!(),
+    };
+    if k == 0 {
+        base
+    } else {
+        format!("lk._raw.lsucc({base}, {k})")
     }
 }
 

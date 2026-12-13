@@ -8,7 +8,7 @@ use stria::FlatSet;
 
 use crate::import::{VerifiedExport, load_bytes};
 use crate::olean::load_path;
-use crate::syntax::{format_name, lookup_policy_name};
+use crate::syntax::{format_name, intern_level_param, level_is_zero, lookup_policy_name};
 use crate::{
     CheckOptions, CheckReport, ConstantInfo, DeclKind, Environment, ExprId, KernelError, NameId,
     Safety, TypeChecker,
@@ -84,7 +84,8 @@ impl ClaimSet {
             }
             tc.prepare_for_decl(info.order_id);
             let sort = tc.ensure_type_sort(info.ty)?;
-            if !tc.levels.is_zero(sort) {
+            let (b, sc) = tc.levels_mut();
+            if !level_is_zero(b, sc, sort) {
                 return Err(err("reference statement must be a proposition"));
             }
             goals.insert(info.name);
@@ -136,13 +137,13 @@ impl ClaimSet {
             if expected.level_params.len() != actual.level_params.len() {
                 return Err(err("universe parameter count changed"));
             }
-            tc.reset_for_next_decl();
+            tc.prepare_for_decl(u32::MAX);
             let ty = align_levels(&mut tc, actual, expected, actual.ty);
             if self.goals.contains(&expected.name) {
                 if !matches!(actual.kind, DeclKind::Theorem) {
                     return Err(err("audit requires a checked theorem"));
                 }
-                if !tc.is_def_eq_typed(ty, expected.ty)? {
+                if !tc.is_def_eq(ty, expected.ty)? {
                     return Err(err("theorem statement differs from reference"));
                 }
             } else if ty != expected.ty || !same_definition(&mut tc, actual, expected) {
@@ -168,10 +169,9 @@ fn align_levels(
     let args: Vec<_> = expected
         .level_params
         .iter()
-        .map(|&p| tc.levels.mk_param(p))
+        .map(|&p| intern_level_param(&mut tc.levels_mut(), p))
         .collect();
-    tc.exprs
-        .subst_levels(&mut tc.levels, term, &actual.level_params, &args)
+    tc.subst_expr_levels(term, &actual.level_params, &args)
 }
 
 fn same_definition(

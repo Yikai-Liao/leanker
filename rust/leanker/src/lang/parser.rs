@@ -161,6 +161,29 @@ pub(crate) enum Expr {
     NoneLit(Span),
     Ellipsis(Span),
     List(Vec<Expr>, Span),
+    #[allow(dead_code, reason = "parsed tuple syntax is lowered in a later stage")]
+    Tuple(Vec<Expr>, Span),
+    #[allow(
+        dead_code,
+        reason = "parsed generator syntax is lowered in a later stage"
+    )]
+    GenComp {
+        body: Box<Expr>,
+        var: String,
+        domain: Box<Expr>,
+        guard: Option<Box<Expr>>,
+        span: Span,
+    },
+    #[allow(
+        clippy::enum_variant_names,
+        reason = "IfExpr names the parsed expression form"
+    )]
+    IfExpr {
+        cond: Box<Expr>,
+        then_branch: Box<Expr>,
+        else_branch: Box<Expr>,
+        span: Span,
+    },
     Attr {
         base: Box<Expr>,
         attr: String,
@@ -204,6 +227,9 @@ impl Expr {
             | Self::NoneLit(s)
             | Self::Ellipsis(s)
             | Self::List(_, s)
+            | Self::Tuple(_, s)
+            | Self::IfExpr { span: s, .. }
+            | Self::GenComp { span: s, .. }
             | Self::Attr { span: s, .. }
             | Self::Subscript { span: s, .. }
             | Self::Call { span: s, .. }
@@ -853,7 +879,13 @@ impl<'a> Parser<'a> {
                     value: val,
                 });
             } else {
-                args.push(CallArg::Pos(self.parse_expr()?));
+                let expr = self.parse_expr()?;
+                let expr = if matches!(self.peek_kind(), TokenKind::For) {
+                    self.parse_gencomp(expr, self.cur().span)?
+                } else {
+                    expr
+                };
+                args.push(CallArg::Pos(expr));
             }
             if matches!(self.peek_kind(), TokenKind::Comma) {
                 self.bump();

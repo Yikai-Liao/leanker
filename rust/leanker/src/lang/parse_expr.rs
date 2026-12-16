@@ -134,12 +134,41 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_bitor(&mut self) -> Result<Expr, CompileError> {
-        let mut lhs = self.parse_bitand()?;
+        let mut lhs = self.parse_bitxor()?;
         while matches!(self.peek_kind(), TokenKind::Pipe) {
+            let sp = self.bump().span;
+            let rhs = self.parse_bitxor()?;
+            lhs = Expr::Binary {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek_kind(), TokenKind::Caret) {
             let sp = self.bump().span;
             let rhs = self.parse_bitand()?;
             lhs = Expr::Binary {
-                op: BinOp::Or,
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+    fn parse_bitand(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_shift()?;
+        while matches!(self.peek_kind(), TokenKind::Amp) {
+            let sp = self.bump().span;
+            let rhs = self.parse_shift()?;
+            lhs = Expr::Binary {
+                op: BinOp::BitAnd,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span: sp,
@@ -148,13 +177,18 @@ impl<'a> Parser<'a> {
         Ok(lhs)
     }
 
-    fn parse_bitand(&mut self) -> Result<Expr, CompileError> {
+    fn parse_shift(&mut self) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_add()?;
-        while matches!(self.peek_kind(), TokenKind::Amp) {
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
+                _ => break,
+            };
             let sp = self.bump().span;
             let rhs = self.parse_add()?;
             lhs = Expr::Binary {
-                op: BinOp::And,
+                op,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span: sp,
@@ -162,7 +196,6 @@ impl<'a> Parser<'a> {
         }
         Ok(lhs)
     }
-
     fn parse_add(&mut self) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_mul()?;
         loop {
@@ -189,6 +222,8 @@ impl<'a> Parser<'a> {
             let op = match self.peek_kind() {
                 TokenKind::Star => BinOp::Mul,
                 TokenKind::Slash => BinOp::Div,
+                TokenKind::SlashSlash => BinOp::FloorDiv,
+                TokenKind::Percent => BinOp::Mod,
                 _ => break,
             };
             let sp = self.bump().span;
@@ -207,7 +242,7 @@ impl<'a> Parser<'a> {
         let op = match self.peek_kind() {
             TokenKind::Plus => Some(UnaryOp::Pos),
             TokenKind::Minus => Some(UnaryOp::Neg),
-            TokenKind::Tilde => Some(UnaryOp::Not),
+            TokenKind::Tilde => Some(UnaryOp::BitNot),
             _ => None,
         };
         if let Some(op) = op {

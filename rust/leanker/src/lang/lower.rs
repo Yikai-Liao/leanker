@@ -76,6 +76,8 @@ pub(super) struct LowerCtx<'a> {
     pub(super) binder_frames: Vec<BinderFrame>,
     pub(super) using_dicts: Vec<UsingDict>,
     pub(super) self_ind_type: Option<(NameId, usize)>,
+    pub(super) cur_fn_sig: Option<(String, Vec<u32>)>,
+    pub(super) rec_ih_bindings: Vec<(u32, u32, u32)>,
     pub(super) depth: u32,
 }
 
@@ -216,6 +218,8 @@ fn lower_ind_field_ty(
         binder_frames: Vec::new(),
         using_dicts: Vec::new(),
         self_ind_type: Some((self_id, tparams.len())),
+        cur_fn_sig: None,
+        rec_ih_bindings: Vec::new(),
         depth: 0,
     };
     for tp in tparams {
@@ -339,6 +343,8 @@ fn lower_fn_def(
         binder_frames: Vec::new(),
         using_dicts: Vec::new(),
         self_ind_type: None,
+        cur_fn_sig: None,
+        rec_ih_bindings: Vec::new(),
         depth: 0,
     };
 
@@ -349,12 +355,15 @@ fn lower_fn_def(
     };
 
     // 1. Lower formal parameters (`x: lk.Impl[T]`, `inst: lk.Inst[T]`, or `x: T`).
+    let mut explicit_param_depths = Vec::new();
     for p in &fdef.params {
         let (bi, inner_ty_ast) = unwrap_param_binder(&p.ty);
         let dom = ctx.lower_expr_expected(inner_ty_ast, None)?;
         let pname_id = intern_name_str(&mut ctx.env.names, 0, &p.name);
+        explicit_param_depths.push(ctx.depth);
         ctx.push_binder(p.name.clone(), pname_id, bi, dom);
     }
+    ctx.cur_fn_sig = Some((fdef.name.clone(), explicit_param_depths));
 
     // Evaluate formal return type annotation (if present) at formal-param depth so solver tactics
     // inside `return lk.ring()` / `return lk.linarith()` know their expected goal type.

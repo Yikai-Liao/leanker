@@ -19,7 +19,19 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
     let mut env = build_core_prelude().expect("core prelude");
     assert!(env.axiom_names().is_empty());
     for ty in [
-        "False", "True", "Nat", "Not", "And", "Or", "Iff", "Eq", "Exists", "Bool",
+        "False",
+        "True",
+        "Nat",
+        "Not",
+        "And",
+        "Or",
+        "Iff",
+        "Eq",
+        "Exists",
+        "Bool",
+        "Decidable",
+        "Nat.add",
+        "Nat.mul",
     ] {
         let name = lookup_dotted_name(&env.names, ty).expect("interned type");
         assert!(env.contains(name), "missing {ty}");
@@ -33,6 +45,25 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
     let eq_proof = env.exprs.mk_app_many(refl, &[nat, zero]);
     let theorem = id(&mut env, "test_eq_refl");
     add_theorem_checked(&mut env, theorem, vec![], eq_ty, eq_proof).unwrap();
+
+    let succ = c(&mut env, "Nat.succ", &[]);
+    let one = env.exprs.mk_app(succ, zero);
+    let two = env.exprs.mk_app(succ, one);
+    let three = env.exprs.mk_app(succ, two);
+    let four = env.exprs.mk_app(succ, three);
+    let five = env.exprs.mk_app(succ, four);
+    let six = env.exprs.mk_app(succ, five);
+    for (name, op, result) in [
+        ("test_nat_add", "Nat.add", five),
+        ("test_nat_mul", "Nat.mul", six),
+    ] {
+        let op = c(&mut env, op, &[]);
+        let value = env.exprs.mk_app_many(op, &[two, three]);
+        let eq_ty = env.exprs.mk_app_many(eq, &[nat, value, result]);
+        let proof = env.exprs.mk_app_many(refl, &[nat, value]);
+        let theorem = id(&mut env, name);
+        add_theorem_checked(&mut env, theorem, vec![], eq_ty, proof).unwrap();
+    }
 
     let true_c = c(&mut env, "True", &[]);
     let true_intro = c(&mut env, "True.intro", &[]);

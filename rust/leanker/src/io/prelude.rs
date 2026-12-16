@@ -423,6 +423,124 @@ pub fn build_core_prelude() -> Result<Environment, String> {
         ],
     )?;
 
+    let decidable_id = crate::syntax::intern_dotted_name(&mut env.names, "Decidable");
+    let is_false = crate::syntax::intern_dotted_name(&mut env.names, "Decidable.isFalse");
+    let is_true = crate::syntax::intern_dotted_name(&mut env.names, "Decidable.isTrue");
+    let decidable_c = env.exprs.mk_const(&env.levels, decidable_id, &[]);
+    let decidable_ty = env.exprs.mk_pi(0, BinderInfo::Default, prop, type0);
+    let not_c = env.exprs.mk_const(&env.levels, not_id, &[]);
+    let not_p = env.exprs.mk_app(not_c, b0);
+    let false_ret = env.exprs.mk_app(decidable_c, b1);
+    let false_arg = env.exprs.mk_pi(0, BinderInfo::Default, not_p, false_ret);
+    let false_ctor = env.exprs.mk_pi(0, BinderInfo::Implicit, prop, false_arg);
+    let true_ret = env.exprs.mk_app(decidable_c, b1);
+    let true_arg = env.exprs.mk_pi(0, BinderInfo::Default, b0, true_ret);
+    let true_ctor = env.exprs.mk_pi(0, BinderInfo::Implicit, prop, true_arg);
+    add_ind(
+        &mut env,
+        RawIndType {
+            name: decidable_id,
+            level_params: vec![],
+            ty: decidable_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: vec![decidable_id],
+            ctors: vec![is_false, is_true],
+            num_nested: 0,
+            is_rec: false,
+            is_reflexive: false,
+            unsafe_decl: false,
+        },
+        vec![
+            RawCtor {
+                name: is_false,
+                level_params: vec![],
+                ty: false_ctor,
+                induct: decidable_id,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                unsafe_decl: false,
+            },
+            RawCtor {
+                name: is_true,
+                level_params: vec![],
+                ty: true_ctor,
+                induct: decidable_id,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 1,
+                unsafe_decl: false,
+            },
+        ],
+    )?;
+
+    let rec1 = env.exprs.mk_const(
+        &env.levels,
+        crate::syntax::intern_dotted_name(&mut env.names, "Nat.rec"),
+        &[crate::syntax::LEVEL_ONE],
+    );
+    let motive = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, nat_c);
+    let bin_nat_ty = pis(
+        &mut env,
+        &[(BinderInfo::Default, nat_c), (BinderInfo::Default, nat_c)],
+        nat_c,
+    );
+    let zero_c = env.exprs.mk_const(&env.levels, zero, &[]);
+    let succ_c = env.exprs.mk_const(&env.levels, succ, &[]);
+    let succ_ih = env.exprs.mk_app(succ_c, b0);
+    let add_step_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, succ_ih);
+    let add_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, add_step_inner);
+    let add_rec = env.exprs.mk_app_many(rec1, &[motive, b1, add_step, b0]);
+    let add_val_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, add_rec);
+    let add_val = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, add_val_inner);
+    let nat_add = env.wk.nat_add;
+    crate::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: nat_add,
+            level_params: vec![],
+            ty: bin_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(add_val),
+                reducibility: Reducibility::Regular(1),
+            },
+        },
+    )?;
+
+    let add_c = env.exprs.mk_const(&env.levels, env.wk.nat_add, &[]);
+    let ih_plus_a = env.exprs.mk_app_many(add_c, &[b0, b3]);
+    let mul_step_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, ih_plus_a);
+    let mul_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, mul_step_inner);
+    let mul_rec = env.exprs.mk_app_many(rec1, &[motive, zero_c, mul_step, b0]);
+    let mul_val_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_rec);
+    let mul_val = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, mul_val_inner);
+    let nat_mul = env.wk.nat_mul;
+    crate::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: nat_mul,
+            level_params: vec![],
+            ty: bin_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(mul_val),
+                reducibility: Reducibility::Regular(2),
+            },
+        },
+    )?;
+
     if !env.axiom_names().is_empty() {
         return Err("prelude contains axioms".into());
     }

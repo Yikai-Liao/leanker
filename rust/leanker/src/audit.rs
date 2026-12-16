@@ -14,6 +14,62 @@ use crate::{
     Safety, TypeChecker,
 };
 
+/// Admit a signature or definition after kernel validation.
+pub fn add_decl_checked(env: &mut Environment, info: ConstantInfo) -> Result<(), String> {
+    let value = match &info.kind {
+        DeclKind::Axiom | DeclKind::Opaque => None,
+        DeclKind::Def {
+            value: Some(value), ..
+        } => Some(*value),
+        _ => return Err("declaration requires its checked admission path".into()),
+    };
+    env.check_expr_wf(info.ty, &info.level_params, info.safety)
+        .map_err(|e| e.to_string())?;
+    if let Some(value) = value {
+        env.check_expr_wf(value, &info.level_params, info.safety)
+            .map_err(|e| e.to_string())?;
+    }
+    let order = env.len() as u32;
+    let mut tc = TypeChecker::new(env);
+    tc.prepare_for_decl(order);
+    tc.ensure_type_sort(info.ty).map_err(|e| e.to_string())?;
+    if let Some(value) = value {
+        tc.check_decl_body(info.ty, value, false)
+            .map_err(|e| e.to_string())?;
+    }
+    drop(tc);
+    env.insert(info).map_err(|e| e.to_string())
+}
+
+/// Admit a theorem only when its proposition and proof pass kernel checks.
+pub fn add_theorem_checked(
+    env: &mut Environment,
+    name: NameId,
+    level_params: Vec<NameId>,
+    ty: ExprId,
+    proof: ExprId,
+) -> Result<(), String> {
+    env.check_expr_wf(ty, &level_params, Safety::Safe)
+        .map_err(|e| e.to_string())?;
+    env.check_expr_wf(proof, &level_params, Safety::Safe)
+        .map_err(|e| e.to_string())?;
+    let order = env.len() as u32;
+    let mut tc = TypeChecker::new(env);
+    tc.prepare_for_decl(order);
+    tc.check_decl_body(ty, proof, true)
+        .map_err(|e| e.to_string())?;
+    drop(tc);
+    env.insert(ConstantInfo {
+        name,
+        level_params,
+        ty,
+        safety: Safety::Safe,
+        order_id: 0,
+        kind: DeclKind::Theorem,
+    })
+    .map_err(|e| e.to_string())
+}
+
 /// An independently reviewed export and the theorems a candidate must prove.
 ///
 /// The reference can declare each goal as an axiom (a signature without a

@@ -83,7 +83,17 @@ struct DriverReq {
 pub fn run_json_cmd(req_json: &str) -> String {
     match run_inner(req_json) {
         Ok(json) => json,
-        Err(err) => format!("{{\"ok\":false,\"error\":{}}}", json_str(&err)),
+        Err(err) => format!(
+            "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
+            json_str(
+                if err.contains("reading Python module") || err.contains("foundation load error") {
+                    "missing_import"
+                } else {
+                    "proof_rejected"
+                }
+            ),
+            json_str(&err)
+        ),
     }
 }
 
@@ -177,7 +187,13 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
                 .map_err(|e| format!("foundation load error: {e}"))?;
             (b.env, b.extracted, b.axiom_names, b.const_axiom_masks)
         } else {
-            (Environment::new(), Vec::new(), Vec::new(), HashMap::new())
+            (
+                crate::io::prelude::build_core_prelude()
+                    .map_err(|e| format!("core prelude error: {e}"))?,
+                Vec::new(),
+                Vec::new(),
+                HashMap::new(),
+            )
         };
     let base_mark = env.checkpoint();
     let base_axioms_len = base_axiom_names.len();

@@ -73,7 +73,10 @@ fn main() -> ExitCode {
                 i += 1;
             }
             let mut fields = vec![
-                "\"cmd\":\"verify\"".to_owned(),
+                format!(
+                    "\"cmd\":{:?}",
+                    if cmd == "check" { "check" } else { "verify" }
+                ),
                 format!("\"sources\":[{}]", sources.join(",")),
             ];
             if let Some(f) = foundation {

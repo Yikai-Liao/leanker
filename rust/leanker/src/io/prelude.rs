@@ -541,6 +541,117 @@ pub fn build_core_prelude() -> Result<Environment, String> {
         },
     )?;
 
+    let pred_step_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, b1);
+    let pred_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, pred_step_inner);
+    let pred_rec = env
+        .exprs
+        .mk_app_many(rec1, &[motive, zero_c, pred_step, b0]);
+    let pred_val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, pred_rec);
+    let nat_pred = crate::syntax::intern_dotted_name(&mut env.names, "Nat.pred");
+    let unary_nat_ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
+    crate::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: nat_pred,
+            level_params: vec![],
+            ty: unary_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(pred_val),
+                reducibility: Reducibility::Regular(1),
+            },
+        },
+    )
+    .map_err(|e| format!("pred: {e}"))?;
+
+    let pred_c = env.exprs.mk_const(&env.levels, nat_pred, &[]);
+    let pred_ih = env.exprs.mk_app(pred_c, b0);
+    let sub_step_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, pred_ih);
+    let sub_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, sub_step_inner);
+    let sub_rec = env.exprs.mk_app_many(rec1, &[motive, b1, sub_step, b0]);
+    let sub_val_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, sub_rec);
+    let sub_val = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, sub_val_inner);
+    let nat_sub = env.wk.nat_sub;
+    crate::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: nat_sub,
+            level_params: vec![],
+            ty: bin_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(sub_val),
+                reducibility: Reducibility::Regular(2),
+            },
+        },
+    )
+    .map_err(|e| format!("sub: {e}"))?;
+
+    let bool_c = env.exprs.mk_const(&env.levels, env.wk.bool_ty, &[]);
+    let bool_true = env.exprs.mk_const(&env.levels, env.wk.bool_true, &[]);
+    let bool_false = env.exprs.mk_const(&env.levels, env.wk.bool_false, &[]);
+    let bool_motive = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, bool_c);
+    let false_step_inner = env.exprs.mk_lam(0, BinderInfo::Default, bool_c, bool_false);
+    let false_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, false_step_inner);
+    let eq_rec = env
+        .exprs
+        .mk_app_many(rec1, &[bool_motive, bool_true, false_step, b0]);
+    let eq_zero_fn = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, eq_rec);
+    let nat_to_bool = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, bool_c);
+    let beq_outer_motive = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, nat_to_bool);
+    let ih_at_k = env.exprs.mk_app(b3, b1);
+    let cs_in = env.exprs.mk_lam(0, BinderInfo::Default, bool_c, ih_at_k);
+    let compare_step = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, cs_in);
+    let compare_rec = env
+        .exprs
+        .mk_app_many(rec1, &[bool_motive, bool_false, compare_step, b0]);
+    let compare_with_m = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, compare_rec);
+    let beq_step_inner = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_to_bool, compare_with_m);
+    let beq_step = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, beq_step_inner);
+    let beq_outer = env
+        .exprs
+        .mk_app_many(rec1, &[beq_outer_motive, eq_zero_fn, beq_step, b1]);
+    let beq_app = env.exprs.mk_app(beq_outer, b0);
+    let beq_val_inner = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, beq_app);
+    let beq_val = env
+        .exprs
+        .mk_lam(0, BinderInfo::Default, nat_c, beq_val_inner);
+    let nat_beq = env.wk.nat_beq;
+    let nat_to_bool_to_bool = pis(
+        &mut env,
+        &[(BinderInfo::Default, nat_c), (BinderInfo::Default, nat_c)],
+        bool_c,
+    );
+    crate::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: nat_beq,
+            level_params: vec![],
+            ty: nat_to_bool_to_bool,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(beq_val),
+                reducibility: Reducibility::Regular(2),
+            },
+        },
+    )
+    .map_err(|e| format!("beq: {e}"))?;
+
     let u_succ = crate::syntax::intern_level_succ(&mut env.levels, u);
     let type_u = env.exprs.mk_sort(&env.levels, u_succ);
     let option_id = crate::syntax::intern_dotted_name(&mut env.names, "Option");

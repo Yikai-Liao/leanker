@@ -325,7 +325,7 @@ fn unify_bvar_pat(
     }
 }
 
-pub(super) fn resolve_instance_open(
+pub(crate) fn resolve_instance_open(
     sess: &mut ScopedTcSession<'_>,
     using_dicts: &[UsingDict],
     cur_depth: u32,
@@ -648,7 +648,7 @@ pub(super) fn reorder_struct_call_args(
         .collect()
 }
 
-pub(super) fn is_pure_numeric_ast(e: &Expr) -> bool {
+pub(crate) fn is_pure_numeric_ast(e: &Expr) -> bool {
     match e {
         Expr::IntLit(_, _) => true,
         Expr::Unary {
@@ -666,7 +666,7 @@ pub(super) fn is_pure_numeric_ast(e: &Expr) -> bool {
     }
 }
 
-pub(super) fn pred_level(levels: &LevelBank, u_sort: LevelId) -> LevelId {
+pub(crate) fn pred_level(levels: &LevelBank, u_sort: LevelId) -> LevelId {
     match level_view(levels, u_sort) {
         LevelView::Succ(inner) => inner,
         _ => LEVEL_ZERO,

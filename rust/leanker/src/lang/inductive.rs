@@ -125,7 +125,7 @@ where
     // Build constructor `S.mk : {T_0 : Type 0} -> ... -> (f_0 : FTy_0) -> ... -> S T_0 ...`.
     let mut field_tys_bvar = Vec::with_capacity(sdef.fields.len());
     let mut prev_fields: Vec<(String, ExprId)> = Vec::new();
-    for (idx, (fname, f_ast)) in sdef.fields.iter().enumerate() {
+    for (fname, f_ast) in &sdef.fields {
         // At field `idx`, total outer binders = `num_params + idx`.
         let fty = lower_field_ty(
             env,
@@ -136,13 +136,7 @@ where
             f_ast,
         )?;
         field_tys_bvar.push((fname.clone(), fty));
-        let bvar_ref = env.exprs.mk_bvar(0);
-        // Lift existing `prev_fields` refs by 1 and push current field at depth 0.
-        for (_, pe) in &mut prev_fields {
-            *pe = env.exprs.lift_loose_bvars(*pe, 0, 1);
-        }
-        prev_fields.push((fname.clone(), bvar_ref));
-        let _ = idx;
+        prev_fields.push((fname.clone(), fty));
     }
     let num_fields = field_tys_bvar.len();
     let mut ret_app = env.exprs.mk_const(&env.levels, s_id, &[]);
@@ -309,11 +303,8 @@ where
             )?;
             let fnm = opt_nm.clone().unwrap_or_else(|| format!("f_{fidx}"));
             f_tys.push((fnm.clone(), fty));
-            for (_, pe) in &mut prev_fields {
-                *pe = env.exprs.lift_loose_bvars(*pe, 0, 1);
-            }
             if opt_nm.is_some() {
-                prev_fields.push((fnm, env.exprs.mk_bvar(0)));
+                prev_fields.push((fnm, fty));
             }
         }
 

@@ -226,9 +226,9 @@ fn lower_ind_field_ty(
         let pid = intern_name_str(&mut ctx.env.names, 0, tp);
         ctx.push_binder(tp.clone(), pid, BinderInfo::Default, type0);
     }
-    for (fnm, _bref) in prev_fields {
+    for (fnm, fty) in prev_fields {
         let fid = intern_name_str(&mut ctx.env.names, 0, fnm);
-        ctx.push_binder(fnm.clone(), fid, BinderInfo::Default, type0);
+        ctx.push_binder(fnm.clone(), fid, BinderInfo::Default, *fty);
     }
     ctx.lower_expr_expected(ty_ast, None)
 }
@@ -236,6 +236,7 @@ fn lower_ind_field_ty(
 #[derive(Default)]
 pub(super) struct BodyAcc {
     pub(super) let_wrappers: Vec<(NameId, ExprId, ExprId)>,
+    pub(super) saw_let_binding: bool,
     pub(super) in_body_goal_ty: Option<ExprId>,
     pub(super) final_val: Option<ExprId>,
     pub(super) final_assert_ty: Option<ExprId>,
@@ -908,11 +909,21 @@ impl<'a> LowerCtx<'a> {
                         }
                         continue;
                     }
-                    if is_lk_call(expr, "requires") {
-                        if !acc.let_wrappers.is_empty() {
+                    if is_lk_call(expr, "requires") || is_lk_call(expr, "given") {
+                        let strict_spec_zone = is_lk_call(expr, "given");
+                        if (strict_spec_zone
+                            && (acc.saw_let_binding
+                                || !acc.let_wrappers.is_empty()
+                                || acc.in_body_goal_ty.is_some()))
+                            || (!strict_spec_zone && !acc.let_wrappers.is_empty())
+                        {
                             return Err(CompileError::new(
                                 Some(expr.span()),
-                                "`lk.requires(...)` must precede local `let` bindings",
+                                if strict_spec_zone {
+                                    "`lk.given(...)` must precede `lk.ensures(...)` and local `let` bindings"
+                                } else {
+                                    "`lk.requires(...)` must precede local `let` bindings"
+                                },
                             ));
                         }
                         let Expr::Call { args, .. } = expr else {
@@ -928,14 +939,22 @@ impl<'a> LowerCtx<'a> {
                             let h_id = intern_name_str(&mut self.env.names, 0, &hname);
                             self.push_binder(hname, h_id, BinderInfo::Default, dom);
                         }
-                    } else if is_lk_call(expr, "goal_type") {
+                    } else if is_lk_call(expr, "goal_type") || is_lk_call(expr, "ensures") {
+                        if is_lk_call(expr, "ensures")
+                            && (acc.saw_let_binding || !acc.let_wrappers.is_empty())
+                        {
+                            return Err(CompileError::new(
+                                Some(expr.span()),
+                                "`lk.ensures(...)` must precede local `let` bindings",
+                            ));
+                        }
                         let Expr::Call { args, span, .. } = expr else {
                             unreachable!()
                         };
                         let [CallArg::Pos(g_ast)] = args.as_slice() else {
                             return Err(span_err(
                                 *span,
-                                "`lk.goal_type` expects 1 positional type expression",
+                                "`lk.goal_type` / `lk.ensures` expects 1 positional type expression",
                             ));
                         };
                         acc.in_body_goal_ty = Some(self.lower_expr_expected(g_ast, None)?);
@@ -966,6 +985,7 @@ impl<'a> LowerCtx<'a> {
                         let pid = intern_name_str(&mut self.env.names, 0, target);
                         self.push_binder(target.clone(), pid, bi, dom);
                     } else {
+                        acc.saw_let_binding = true;
                         let e = self.lower_expr_expected(value, None)?;
                         self.locals.push(LocalSlot::DagAlias {
                             name: target.clone(),
@@ -983,6 +1003,7 @@ impl<'a> LowerCtx<'a> {
                     let lval = self.lower_expr_expected(value, Some(lty))?;
                     let lid = intern_name_str(&mut self.env.names, 0, target);
                     acc.let_wrappers.push((lid, lty, lval));
+                    acc.saw_let_binding = true;
                     self.push_binder(target.clone(), lid, BinderInfo::Default, lty);
                     if let Some(last) = self.binder_frames.last_mut() {
                         last.let_val = Some(lval);
@@ -1001,6 +1022,7 @@ impl<'a> LowerCtx<'a> {
                     if idx + 1 < stmts.len() {
                         let hid = intern_name_str(&mut self.env.names, 0, "_have");
                         acc.let_wrappers.push((hid, p_ty, pr_val));
+                        acc.saw_let_binding = true;
                         self.push_binder("_have".to_owned(), hid, BinderInfo::Default, p_ty);
                     } else {
                         acc.final_assert_ty = Some(p_ty);

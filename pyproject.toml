@@ -1,8 +1,17 @@
 # SPDX-License-Identifier: BSD-2-Clause
+[build-system]
+requires = []
+build-backend = "_pep517"
+backend-path = ["python"]
+
 [project]
 name = "leanker"
 version = "0.1.0"
 requires-python = ">=3.12"
+
+[tool.ruff]
+target-version = "py312"
+ignore = ["UP040", "UP046", "UP047", "PYI034"]
 
 [tool.pyright]
 pythonVersion = "3.12"

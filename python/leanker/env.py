@@ -97,10 +97,10 @@ def make_subpackage(fullname: str, prefix: str) -> ModuleType:
     mod = ModuleType(fullname)
     mod.__package__ = fullname
 
-    def _mod_getattr(attr: str) -> Any:
-        return Sym(f"{prefix}.{attr}" if prefix else attr)
+    def _mod_getattr(name: str) -> Any:
+        return Sym(f"{prefix}.{name}" if prefix else name)
 
-    setattr(mod, "__getattr__", _mod_getattr)
+    mod.__getattr__ = _mod_getattr
     return mod
 
 

@@ -4,20 +4,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from contextlib import AbstractContextManager
 import ctypes
-from importlib.abc import Loader, MetaPathFinder
-from importlib.machinery import ModuleSpec
 import json
 import os
-from pathlib import Path
 import sys
-from types import ModuleType, TracebackType
-from typing import Any, Callable, Generic, TypeAlias, TypeVar
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Generic, TypeAlias, TypeVar
 
-from . import env as env
-from .env import Sym, make_subpackage
+from .env import Sym
 
 T = TypeVar("T")
 
@@ -345,45 +343,104 @@ def lam_inst(dom: Any, body: Callable[[Any], Any]) -> Any:
 
 
 # 4. Runtime `from leanker.env.<Namespace> import <Const>` loader.
-class _EnvLoader(Loader):
+class _EnvLoader:
     def __init__(self, prefix: str) -> None:
         self._prefix = prefix
 
-    def create_module(self, spec: ModuleSpec) -> ModuleType:
-        return make_subpackage(spec.name, self._prefix)
-
-    def exec_module(self, module: ModuleType) -> None:
-        _ = module
-
-
-class _EnvFinder(MetaPathFinder):
-    def find_spec(
-        self,
-        fullname: str,
-        path: Any,
-        target: ModuleType | None = None,
-    ) -> ModuleSpec | None:
-        _ = (path, target)
-        if fullname.startswith("leanker.env."):
-            prefix = fullname[len("leanker.env.") :]
-            return ModuleSpec(fullname, _EnvLoader(prefix), is_package=True)
-        return None
-
-
-if not any(isinstance(f, _EnvFinder) for f in sys.meta_path):
-    sys.meta_path.append(_EnvFinder())
 
 
 # 5. C-ABI driver (`check`, `verify`, `lift`, `stubgen`).
-class VerifyError(RuntimeError):
-    """Raised when `leanker` kernel verification or equivalence auditing fails."""
+class LeankerError(RuntimeError):
+    """Base error for structured engine failures."""
+class ProofRejectedError(LeankerError): pass
+class PolicyViolationError(LeankerError): pass
+class UnsupportedFormatError(LeankerError): pass
+class MissingImportError(LeankerError): pass
+class EngineInternalError(LeankerError): pass
+
+_ERROR_TYPES: dict[str, type[LeankerError]] = {
+    "proof_rejected": ProofRejectedError, "policy_violation": PolicyViolationError,
+    "unsupported_format": UnsupportedFormatError, "missing_import": MissingImportError,
+    "engine_internal": EngineInternalError,
+}
+
+@dataclass(frozen=True)
+class GoalHole:
+    line: int
+    col: int
+    message: str
+    goal_type: str = ""
+    context: tuple[str, ...] = ()
+@dataclass(frozen=True)
+class CheckReport:
+    constants: int = 0
+    declarations: tuple[str, ...] = ()
+    holes: tuple[GoalHole, ...] = ()
+    raw: dict[str, Any] = field(default_factory=dict)
+@dataclass(frozen=True)
+class VerificationReport:
+    constants: int = 0
+    declarations: tuple[str, ...] = ()
+    axioms: tuple[str, ...] = ()
+    elapsed_ms: float = 0.0
+    raw: dict[str, Any] = field(default_factory=dict)
+@dataclass(frozen=True)
+class VectorReport:
+    checked: int
+    assurance_level: str
+
+class VerifyError(LeankerError):
+    """Compatibility base error for legacy commands."""
+
+def _raise_response(res: dict[str, Any]) -> None:
+    if res.get("ok") is False:
+        kind = str(res.get("error_kind", "engine_internal"))
+        error = _ERROR_TYPES.get(kind, EngineInternalError)
+        raise error(str(res.get("error", res)))
+
+def check_export(source: str | Path, **options: Any) -> CheckReport:
+    res = run_cmd({"cmd": "check_export", "source": str(source), **options})
+    _raise_response(res)
+    return CheckReport(int(res.get("constants", 0)), tuple(res.get("declarations", ())), tuple(GoalHole(**h) for h in res.get("todo_holes", ())), res)
+
+def verify_export(source: str | Path, **options: Any) -> VerificationReport:
+    try:
+        res = run_cmd({"cmd": "check_export", "source": str(source), **options})
+    except (OSError, ValueError, KeyError):
+        res = run_cmd({"cmd": "verify", "sources": [str(source)], **options})
+    _raise_response(res)
+    return VerificationReport(int(res.get("constants", 0)), tuple(res.get("declarations", ())), tuple(res.get("axioms", ())), float(res.get("elapsed_ms", 0)), res)
+
+def audit_claims(**payload: Any) -> dict[str, Any]:
+    res = run_cmd({"cmd": "audit_claims", **payload}); _raise_response(res); return res
+
+def pack_export(input: str | Path, output: str | Path) -> dict[str, Any]:
+    res = run_cmd({"cmd": "pack_export", "input": str(input), "output": str(output)}); _raise_response(res); return res
+
+class Session:
+    def __init__(self, base: str | Path | None = "core", allowed_axioms: Sequence[str] | None = None, jobs: int = 1) -> None:
+        res = run_cmd({"cmd": "session_open", "base": str(base) if base is not None else None, "allowed_axioms": list(allowed_axioms) if allowed_axioms is not None else None, "jobs": jobs})
+        _raise_response(res); self.session_id = int(res["session_id"])
+    def close(self) -> None:
+        res = run_cmd({"cmd": "session_close", "session_id": self.session_id}); _raise_response(res)
+    def __enter__(self) -> Session: return self
+    def __exit__(self, *args: object) -> None: self.close()
+
+class ClaimSet:
+    def __init__(self, against: str | Path, candidate: str | Path | Sequence[str | Path], require: Sequence[str] = ()) -> None:
+        self.against = str(against); self.candidate = [str(x) for x in candidate] if not isinstance(candidate, (str, Path)) else str(candidate); self.require = list(require)
+    def verify(self, **options: Any) -> dict[str, Any]:
+        return audit_claims(against=self.against, candidate=self.candidate, require=self.require, **options)
 
 
 def _find_cdylib() -> Path:
+    ext = ".dylib" if sys.platform == "darwin" else ".dll" if sys.platform == "win32" else ".so"
+    bundled = Path(__file__).resolve().parent / f"libleanker_ffi{ext}"
+    if bundled.exists():
+        return bundled
     env_override = os.environ.get("LEANKER_FFI_LIB")
     if env_override:
         return Path(env_override)
-    ext = ".dylib" if sys.platform == "darwin" else ".so"
     repo_root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
         cand = repo_root / "target" / profile / f"libleanker_ffi{ext}"
@@ -392,6 +449,17 @@ def _find_cdylib() -> Path:
     raise FileNotFoundError(
         "libleanker_ffi shared library not found; build with `cargo build --release -p leanker-ffi`"
     )
+
+
+def _find_prelude(name: str = "core.leanker") -> Path:
+    """Resolve a bundled prelude before accepting an explicit filesystem path."""
+    bundled = Path(__file__).resolve().parent / "_prelude" / name
+    if bundled.exists():
+        return bundled
+    candidate = Path(name)
+    if candidate.exists():
+        return candidate
+    raise FileNotFoundError(f"bundled prelude not found: {name}")
 
 
 _lib_cache: list[ctypes.CDLL] = []

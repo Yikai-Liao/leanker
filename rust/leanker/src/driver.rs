@@ -21,6 +21,8 @@ use crate::io::resugar::generate_pyi_stubs;
 use crate::lang::{CompileMode, compile_module_in_session};
 use crate::syntax::{NameId, format_name};
 
+mod session;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionKey {
     foundation_ndjson: Option<String>,
@@ -51,13 +53,16 @@ static CACHED_SESSION: Mutex<Option<VerifierSession>> = Mutex::new(None);
 
 struct SessionLease {
     sess: Option<VerifierSession>,
+    handle: Option<u64>,
 }
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
         if let Some(mut s) = self.sess.take() {
             s.reset_to_base();
-            if let Ok(mut slot) = CACHED_SESSION.lock() {
+            if let Some(id) = self.handle {
+                session::restore(id, s);
+            } else if let Ok(mut slot) = CACHED_SESSION.lock() {
                 *slot = Some(s);
             }
         }
@@ -76,6 +81,7 @@ struct DriverReq {
     comparator_json: Option<String>,
     oracle_oleans: Vec<String>,
     check_withheld_equiv: bool,
+    session_id: Option<u64>,
 }
 
 /// Executes a UTF-8 JSON command (`"check"`, `"verify"`, `"lift"`, or `"stubgen"`)
@@ -85,13 +91,14 @@ pub fn run_json_cmd(req_json: &str) -> String {
         Ok(json) => json,
         Err(err) => format!(
             "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
-            json_str(
-                if err.contains("reading Python module") || err.contains("foundation load error") {
-                    "missing_import"
-                } else {
-                    "proof_rejected"
-                }
-            ),
+            json_str(if err.contains("session") {
+                "engine_internal"
+            } else if err.contains("reading Python module") || err.contains("foundation load error")
+            {
+                "missing_import"
+            } else {
+                "proof_rejected"
+            }),
             json_str(&err)
         ),
     }
@@ -112,15 +119,23 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
         comparator_json: None,
         oracle_oleans: Vec::new(),
         check_withheld_equiv: false,
+        session_id: None,
     };
     cur.read_object(|k, c| match k {
         "cmd" => {
             req.cmd = c.read_str()?.as_str().to_owned();
             Ok(())
         }
-        "foundation_ndjson" => {
-            req.foundation_ndjson = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
+        "base" | "foundation_ndjson" => {
+            if req_json.contains(r#""base":null"#) {
+                c.skip_value()
+            } else {
+                let value = c.read_str()?.as_str().to_owned();
+                if value != "core" {
+                    req.foundation_ndjson = Some(value);
+                }
+                Ok(())
+            }
         }
         "withhold" => c.read_array(|c2| {
             req.withhold.push(c2.read_str()?.as_str().to_owned());
@@ -154,6 +169,10 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
             req.oracle_oleans.push(c2.read_str()?.as_str().to_owned());
             Ok(())
         }),
+        "session_id" => {
+            req.session_id = Some(c.read_u64()?);
+            Ok(())
+        }
         "check_withheld_equiv" => {
             req.check_withheld_equiv = c.read_bool()?;
             Ok(())
@@ -169,18 +188,8 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
     Ok(req)
 }
 
-fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String> {
+fn build_session(key: SessionKey) -> Result<(VerifierSession, f64), String> {
     let t_load = Instant::now();
-    if let Ok(mut guard) = CACHED_SESSION.lock()
-        && let Some(cached) = guard.take()
-    {
-        if cached.key == key {
-            let ms = t_load.elapsed().as_secs_f64() * 1000.0;
-            return Ok((SessionLease { sess: Some(cached) }, true, ms));
-        }
-        drop(cached);
-    }
-
     let (mut env, extracted, base_axiom_names, const_axiom_masks) =
         if let Some(ref fpath) = key.foundation_ndjson {
             let b = load_ndjson_foundation_and_extract(Path::new(fpath), &key.withhold)
@@ -197,7 +206,6 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
         };
     let base_mark = env.checkpoint();
     let base_axioms_len = base_axiom_names.len();
-    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     let sess = VerifierSession {
         key,
         env,
@@ -207,7 +215,37 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
         base_axioms_len,
         const_axiom_masks,
     };
-    Ok((SessionLease { sess: Some(sess) }, false, load_ms))
+    Ok((sess, t_load.elapsed().as_secs_f64() * 1000.0))
+}
+
+fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String> {
+    let t_load = Instant::now();
+    if let Ok(mut guard) = CACHED_SESSION.lock()
+        && let Some(cached) = guard.take()
+    {
+        if cached.key == key {
+            let ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            return Ok((
+                SessionLease {
+                    sess: Some(cached),
+                    handle: None,
+                },
+                true,
+                ms,
+            ));
+        }
+        drop(cached);
+    }
+
+    let (sess, load_ms) = build_session(key)?;
+    Ok((
+        SessionLease {
+            sess: Some(sess),
+            handle: None,
+        },
+        false,
+        load_ms,
+    ))
 }
 
 fn run_inner(req_json: &str) -> Result<String, String> {
@@ -216,7 +254,25 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         foundation_ndjson: req.foundation_ndjson.clone(),
         withhold: req.withhold.clone(),
     };
-    let (mut lease, session_hit, load_ms) = acquire_session(key)?;
+    if req.cmd == "session_open" {
+        return session::open(build_session(key)?.0);
+    }
+    if req.cmd == "session_close" {
+        return session::close(req.session_id);
+    }
+    let (mut lease, session_hit, load_ms) = if let Some(id) = req.session_id {
+        let sess = session::take(id)?;
+        (
+            SessionLease {
+                sess: Some(sess),
+                handle: Some(id),
+            },
+            true,
+            0.0,
+        )
+    } else {
+        acquire_session(key)?
+    };
     let s = lease.sess.as_mut().expect("active session");
 
     if req.cmd == "stubgen" {

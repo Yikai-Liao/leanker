@@ -160,32 +160,42 @@ pub fn audit_against_challenge_ndjson(
         let Some(name) = passed else { continue };
         let base = report.violations.len();
         let mask = const_axiom_masks.get(&name).copied().unwrap_or(0);
-        for (bit, message) in [
-            (
-                UNSAFE_OR_PARTIAL_BIT,
+        audit(target, &mut report.violations, || {
+            check(
+                mask & UNSAFE_OR_PARTIAL_BIT == 0,
                 "transitively depends on a non-safe or partial declaration",
-            ),
-            (
-                AXIOM_OVERFLOW_BIT,
-                "transitively depends on overflow unpermitted axioms",
-            ),
-        ] {
-            audit(target, &mut report.violations, || {
-                check(mask & bit == 0, message)
-            });
-        }
+            )
+        });
         let mut reached = Vec::new();
-        for (bit, ax) in axiom_names.iter().enumerate() {
-            if (mask >> bit) & 1 == 0 {
-                continue;
+        if mask & AXIOM_OVERFLOW_BIT != 0 || axiom_names.len() > 29 {
+            let decl = xfer
+                .dst
+                .get(name)
+                .expect("solution declaration was looked up");
+            let mut memo = HashMap::new();
+            let extra = HashMap::new();
+            let mut roots = vec![decl.ty];
+            if let DeclKind::Def { value: Some(v), .. } = &decl.kind {
+                roots.push(*v);
             }
+            reached.extend(
+                crate::io::axioms::collect_expr_footprint(xfer.dst, &roots, &extra, &mut memo)
+                    .axioms,
+            );
+        } else {
+            for (bit, ax) in axiom_names.iter().enumerate() {
+                if (mask >> bit) & 1 != 0 {
+                    reached.push(ax.clone());
+                }
+            }
+        }
+        for ax in &reached {
             audit(target, &mut report.violations, || {
                 check(
                     ax != "sorryAx" && permitted.contains(ax),
                     &format!("transitively depends on unpermitted axiom `{ax}`"),
                 )
             });
-            reached.push(ax.clone());
         }
         reached.sort();
         report.axiom_footprints.insert(target.clone(), reached);

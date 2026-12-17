@@ -2,6 +2,8 @@
 
 //! Bidirectional `.olean`/NDJSON <-> Python 3.12+ `lk` resugarer, lifter, and equivalence auditor.
 
+/// Unbounded transitive axiom and safety footprint analysis.
+pub mod axioms;
 mod cone_scan;
 pub mod equiv;
 pub mod lift;

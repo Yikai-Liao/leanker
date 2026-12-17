@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # pyright: strict
+import ast
 import unittest
 from itertools import islice
+from pathlib import Path
 
 import leanker as lk
 
@@ -22,6 +24,20 @@ def h_ufreq_card(
 
 
 class FirstPrinciplesDslTests(unittest.TestCase):
+    def test_public_sdk_modules_contain_zero_any(self) -> None:
+        root = Path(__file__).parents[1] / "leanker"
+        for name in ("__init__.py", "carriers.py", "proof.py", "experimental.py"):
+            tree = ast.parse((root / name).read_text())
+            for node in ast.walk(tree):
+                self.assertFalse(
+                    isinstance(node, ast.Name) and node.id == "Any",
+                    f"{name} contains Name(id='Any')",
+                )
+                self.assertFalse(
+                    isinstance(node, ast.alias) and node.name == "Any",
+                    f"{name} contains alias(name='Any')",
+                )
+
     def test_finite_depth_collapse_model(self) -> None:
         keys = lk.finset(i for i in lk.Fin(4))
         half = lk.Rat(1, 2)
@@ -32,7 +48,10 @@ class FirstPrinciplesDslTests(unittest.TestCase):
         self.assertEqual((keys & frequent).card, lk.Nat(2))
         self.assertTrue(lk.forall(i.value < 4 for i in keys))
         self.assertTrue(lk.exists(i.value == 2 for i in keys))
-        self.assertEqual(lk.calc(lk.Rat(0), ("<=", half, lk.refl()), ("<=", weighted, lk.refl())), weighted)
+        self.assertEqual(
+            lk.calc(lk.Rat(0), ("<=", half, lk.refl()), ("<=", weighted, lk.refl())),
+            weighted,
+        )
         self.assertEqual(lk.double_count(model="DepthCollapse").name, "double_count")
         pins = (lk.FinVal(0), lk.FinVal(0), lk.FinVal(1), lk.FinVal(2))
         self.assertIsInstance(h_ufreq_card(keys, pins, 2), lk.Proof)

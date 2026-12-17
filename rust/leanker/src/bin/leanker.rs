@@ -410,6 +410,10 @@ fn run_cli() -> ExitCode {
         return ExitCode::from(2);
     };
     match cmd {
+        "--version" | "-V" => {
+            println!("leanker {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         "check" => cmd_check(&args[1..], CliMode::Check),
         "audit" => cmd_check(&args[1..], CliMode::Audit),
         "pack" => cmd_pack(&args[1..]),

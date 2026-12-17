@@ -11,7 +11,8 @@ use leanker::driver::run_json_cmd;
 fn usage() -> &'static str {
     "Usage:
   lk json '<json_request>'
-  lk verify [--foundation <ndjson>] [--challenge <ndjson> --comparator <json>] <module.py...>"
+  lk check|verify [--jobs N] [--require A,B] [--allow-axioms C,D] [--olean-root DIR] <source...>
+  lk audit --against <spec> [--require A,B] [--allow-axioms C,D] [--jobs N] [--olean-root DIR] <candidate...>"
 }
 
 fn esc(s: &str) -> String {
@@ -35,6 +36,14 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     match cmd {
+        "--version" | "-V" => {
+            println!("lk {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        "--help" | "-h" | "help" => {
+            println!("{}", usage());
+            ExitCode::SUCCESS
+        }
         "json" => {
             let Some(payload) = args.get(1) else {
                 eprintln!("error: missing JSON argument\n{}", usage());
@@ -51,11 +60,18 @@ fn main() -> ExitCode {
         "verify" | "check" | "audit" => {
             let mut foundation = None;
             let mut challenge = None;
+            let mut against = None;
             let mut comparator = None;
+            let (mut jobs, mut require, mut allowed, mut roots) =
+                (1usize, Vec::new(), Vec::new(), Vec::new());
             let mut sources = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--against" => {
+                        i += 1;
+                        against = args.get(i).cloned();
+                    }
                     "--foundation" => {
                         i += 1;
                         foundation = args.get(i).cloned();
@@ -68,6 +84,28 @@ fn main() -> ExitCode {
                         i += 1;
                         comparator = args.get(i).cloned();
                     }
+                    "--jobs" => {
+                        i += 1;
+                        jobs = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(1);
+                    }
+                    "--require" => {
+                        i += 1;
+                        require = args
+                            .get(i)
+                            .map(|s| s.split(',').map(str::to_owned).collect())
+                            .unwrap_or_default();
+                    }
+                    "--allow-axioms" => {
+                        i += 1;
+                        allowed = args
+                            .get(i)
+                            .map(|s| s.split(',').map(str::to_owned).collect())
+                            .unwrap_or_default();
+                    }
+                    "--olean-root" => {
+                        i += 1;
+                        roots.push(args.get(i).cloned().unwrap_or_default());
+                    }
                     p => sources.push(esc(p)),
                 }
                 i += 1;
@@ -75,7 +113,13 @@ fn main() -> ExitCode {
             let mut fields = vec![
                 format!(
                     "\"cmd\":{:?}",
-                    if cmd == "check" { "check" } else { "verify" }
+                    if cmd == "audit" {
+                        "audit_claims"
+                    } else if cmd == "check" {
+                        "check"
+                    } else {
+                        "verify"
+                    }
                 ),
                 format!("\"sources\":[{}]", sources.join(",")),
             ];
@@ -85,8 +129,41 @@ fn main() -> ExitCode {
             if let Some(c) = challenge {
                 fields.push(format!("\"challenge_ndjson\":{}", esc(&c)));
             }
+            if cmd == "audit" {
+                let Some(reference) = against else {
+                    eprintln!("error: audit requires --against <spec>");
+                    return ExitCode::from(2);
+                };
+                if sources.is_empty() {
+                    eprintln!("error: audit requires at least one candidate");
+                    return ExitCode::from(2);
+                }
+                fields.push(format!("\"against\":{}", esc(&reference)));
+            }
             if let Some(cp) = comparator {
                 fields.push(format!("\"comparator_json\":{}", esc(&cp)));
+            }
+            if cmd == "audit" {
+                fields.push(format!("\"candidate\":[{}]", sources.join(",")));
+            }
+            fields.push(format!("\"jobs\":{jobs}"));
+            if !require.is_empty() {
+                fields.push(format!(
+                    "\"require\":[{}]",
+                    require.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+                ));
+            }
+            if !allowed.is_empty() {
+                fields.push(format!(
+                    "\"allowed_axioms\":[{}]",
+                    allowed.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+                ));
+            }
+            if !roots.is_empty() {
+                fields.push(format!(
+                    "\"olean_roots\":[{}]",
+                    roots.iter().map(|s| esc(s)).collect::<Vec<_>>().join(",")
+                ));
             }
             let req = format!("{{{}}}", fields.join(","));
             let out = run_json_cmd(&req);

@@ -4,6 +4,7 @@
 
 mod calc;
 mod comprehension;
+mod decl_meta;
 mod expr_lower;
 mod have_usage;
 pub mod inductive;

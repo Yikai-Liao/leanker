@@ -38,18 +38,36 @@ pub fn run_verify_vectors(req_json: &str) -> Result<String, String> {
     let (mut masks, mut axioms) = (HashMap::new(), Vec::new());
     if let Some(path) = source {
         let src = fs::read_to_string(&path).map_err(|e| format!("missing_import: {path}: {e}"))?;
-        compile_module_in_session(&mut env, &mut masks, &mut axioms, &src, CompileMode::Check)
-            .map_err(|e| format!("{path}: {e}"))?;
+        let rep =
+            compile_module_in_session(&mut env, &mut masks, &mut axioms, &src, CompileMode::Check)
+                .map_err(|e| format!("{path}: {e}"))?;
+        if rep.has_todo_holes || !axioms.is_empty() || !env.axiom_names().is_empty() {
+            return Err(
+                "policy_violation: vector source cannot declare axioms or todo holes".into(),
+            );
+        }
     }
     if let Some(src) = inline_source {
-        compile_module_in_session(&mut env, &mut masks, &mut axioms, &src, CompileMode::Check)
-            .map_err(|e| format!("inline_source: {e}"))?;
+        let rep =
+            compile_module_in_session(&mut env, &mut masks, &mut axioms, &src, CompileMode::Check)
+                .map_err(|e| format!("inline_source: {e}"))?;
+        if rep.has_todo_holes || !axioms.is_empty() || !env.axiom_names().is_empty() {
+            return Err(
+                "policy_violation: vector source cannot declare axioms or todo holes".into(),
+            );
+        }
+    }
+    if !axioms.is_empty() || !env.axiom_names().is_empty() {
+        return Err("policy_violation: vector source cannot declare axioms or todo holes".into());
     }
     for (i, expr_src) in assertions.iter().enumerate() {
+        if expr_src.contains(['\n', '\r', ';']) {
+            return Err("policy_violation: multiline or compound vector assertion".into());
+        }
         let wrapper = format!(
-            "import leanker as lk\n@lk.theorem\ndef _vec_chk_{i}() -> lk.Prop:\n    lk.ensures({expr_src})\n    return lk.refl()\n"
+            "import leanker as lk\n@lk.theorem\ndef _vec_chk_{i}() -> lk.Prop:\n    lk.ensures({expr_src})\n    return lk.qed()\n"
         );
-        compile_module_in_session(
+        let rep = compile_module_in_session(
             &mut env,
             &mut masks,
             &mut axioms,
@@ -57,6 +75,14 @@ pub fn run_verify_vectors(req_json: &str) -> Result<String, String> {
             CompileMode::Verify,
         )
         .map_err(|e| format!("assertion {i}: {e}"))?;
+        if rep.compiled_constants != vec![format!("_vec_chk_{i}")]
+            || rep.has_todo_holes
+            || !env.axiom_names().is_empty()
+        {
+            return Err(
+                "policy_violation: vector source cannot declare axioms or todo holes".into(),
+            );
+        }
     }
     Ok(format!(
         "{{\"ok\":true,\"checked\":{},\"assurance_level\":\"kernel_whnf_decide\"}}",

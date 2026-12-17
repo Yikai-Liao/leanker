@@ -11,7 +11,7 @@ use crate::lang::synth::{
 };
 use crate::lang::{CompileError, CompileMode, Span, TODO_HOLE_BIT};
 use crate::solve::{
-    HypEntry, linarith::prove_linarith, prove_refl, ring::prove_ring, simp::prove_simp,
+    HypEntry, linarith::prove_linarith, prove_omega, prove_refl, ring::prove_ring, simp::prove_simp,
 };
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, NatLit, format_name, intern_dotted_name,
@@ -549,6 +549,10 @@ impl<'a> LowerCtx<'a> {
                 "simp" => prove_simp(sess, goal_bvar, &hyps_bvar, &[]),
                 "ring" => prove_ring(sess, goal_bvar, &hyps_bvar),
                 "linarith" => prove_linarith(sess, goal_bvar, &hyps_bvar),
+                "decide" => crate::solve::decide::prove_decide(sess, &hyps_bvar, goal_bvar),
+                "omega" => prove_omega(sess, goal_bvar, &hyps_bvar),
+                "linear" => prove_omega(sess, goal_bvar, &hyps_bvar)
+                    .or_else(|_| prove_linarith(sess, goal_bvar, &hyps_bvar)),
                 _ => unreachable!(),
             };
             res.map_err(|se| CompileError::new(Some(sp), se.to_string()))
@@ -613,7 +617,7 @@ impl<'a> LowerCtx<'a> {
             .collect();
 
         match method {
-            "refl" | "simp" | "ring" | "linarith" => {
+            "refl" | "simp" | "ring" | "linarith" | "decide" | "omega" | "linear" => {
                 self.invoke_solver(method, &pos, expected_ty, sp)
             }
             "todo" => self.lower_todo_hole(expected_ty, sp),

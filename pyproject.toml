@@ -7,7 +7,31 @@ backend-path = ["python"]
 [project]
 name = "leanker"
 version = "0.1.0"
+description = "Minimalist zero-unsafe Lean 4 proof-checking kernel and dual-executable Python SDK"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
+authors = [{ name = "Yikai Liao", email = "lyk-boya@outlook.com" }]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: BSD License",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Mathematics",
+  "Topic :: Software Development :: Compilers",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/Yikai-Liao/leanker"
+Documentation = "https://github.com/Yikai-Liao/leanker"
+Issues = "https://github.com/Yikai-Liao/leanker/issues"
+
+[project.scripts]
+lk = "leanker.__main__:main"
 
 [tool.ruff]
 target-version = "py312"

@@ -28,6 +28,7 @@ class FirstPrinciplesDslTests(unittest.TestCase):
         root = Path(__file__).parents[1] / "leanker"
         for name in (
             "__init__.py",
+            "__main__.py",
             "carriers.py",
             "proof.py",
             "experimental.py",

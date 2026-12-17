@@ -807,10 +807,7 @@ pub fn build_core_prelude() -> Result<Environment, String> {
         ],
     )?;
 
-    if !env.axiom_names().is_empty() {
-        return Err("prelude contains axioms".into());
-    }
-
+    super::nat_order::register_nat_order_and_pow(&mut env)?;
     if !env.axiom_names().is_empty() {
         return Err("prelude contains axioms".into());
     }

@@ -257,6 +257,9 @@ fn run_inner(req_json: &str) -> Result<String, String> {
     if req.cmd == "audit_claims" {
         return crate::io::claims::run_audit_claims(req_json);
     }
+    if req.cmd == "verify_vectors" {
+        return crate::io::vectors::run_verify_vectors(req_json);
+    }
     let key = SessionKey {
         foundation_ndjson: req.foundation_ndjson.clone(),
         withhold: req.withhold.clone(),

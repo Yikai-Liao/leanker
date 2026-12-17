@@ -89,6 +89,27 @@ fn write_claim_file(name: &str, source: &str) -> String {
 }
 
 #[test]
+fn verify_vectors_accepts_computational_equalities() {
+    let source = "def add_two(x: lk.Nat) -> lk.Nat:\n    return x + 2\n";
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"verify_vectors","inline_source":{},"assertions":["add_two(3) == 5","add_two(0) == 2"]}}"#,
+        quote(source)
+    ));
+    assert!(result.contains("\"ok\":true"), "{result}");
+    assert!(result.contains("\"checked\":2"), "{result}");
+}
+
+#[test]
+fn verify_vectors_rejects_mismatch() {
+    let source = "def add_two(x: lk.Nat) -> lk.Nat:\n    return x + 2\n";
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"verify_vectors","inline_source":{},"assertions":["add_two(3) == 6"]}}"#,
+        quote(source)
+    ));
+    assert!(result.contains("\"ok\":false"), "{result}");
+}
+
+#[test]
 fn audit_claims_accepts_matching_proof() {
     let source = "import leanker as lk\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(2 + 3 == 5)\n    return lk.refl()\n";
     let against = write_claim_file("claims-valid-spec.py", source);

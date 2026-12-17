@@ -4,6 +4,8 @@
 
 /// Unbounded transitive axiom and safety footprint analysis.
 pub mod axioms;
+/// Claim-set specification firewall.
+pub mod claims;
 mod cone_scan;
 pub mod equiv;
 pub mod lift;

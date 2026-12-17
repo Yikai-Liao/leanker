@@ -93,7 +93,11 @@ pub fn run_json_cmd(req_json: &str) -> String {
             "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
             json_str(if err.contains("session") {
                 "engine_internal"
-            } else if err.contains("reading Python module") || err.contains("foundation load error")
+            } else if err.starts_with("policy_violation:") {
+                "policy_violation"
+            } else if err.starts_with("missing_import:")
+                || err.contains("reading Python module")
+                || err.contains("foundation load error")
             {
                 "missing_import"
             } else {
@@ -250,6 +254,9 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
 
 fn run_inner(req_json: &str) -> Result<String, String> {
     let req = parse_req(req_json)?;
+    if req.cmd == "audit_claims" {
+        return crate::io::claims::run_audit_claims(req_json);
+    }
     let key = SessionKey {
         foundation_ndjson: req.foundation_ndjson.clone(),
         withhold: req.withhold.clone(),

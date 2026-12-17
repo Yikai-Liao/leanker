@@ -787,6 +787,26 @@ impl<'a> LowerCtx<'a> {
                 Ok(self.env.exprs.mk_let(nid, ty, val, body))
             }
             "forall" | "forall_implicit" | "forall_inst" => {
+                if method == "forall"
+                    && let [
+                        Expr::GenComp {
+                            body,
+                            var,
+                            domain,
+                            guard,
+                            span,
+                        },
+                    ] = pos.as_slice()
+                {
+                    return self.lower_gen_comp_quantifier(
+                        method,
+                        body,
+                        var,
+                        domain,
+                        guard.as_deref(),
+                        *span,
+                    );
+                }
                 let mut bi = match method {
                     "forall_implicit" => BinderInfo::Implicit,
                     "forall_inst" => BinderInfo::InstImplicit,
@@ -867,6 +887,25 @@ impl<'a> LowerCtx<'a> {
                 Ok(self.env.exprs.mk_pi(0, BinderInfo::Default, p, q_lifted))
             }
             "exists" => {
+                if let [
+                    Expr::GenComp {
+                        body,
+                        var,
+                        domain,
+                        guard,
+                        span,
+                    },
+                ] = pos.as_slice()
+                {
+                    return self.lower_gen_comp_quantifier(
+                        method,
+                        body,
+                        var,
+                        domain,
+                        guard.as_deref(),
+                        *span,
+                    );
+                }
                 let [dom_ast, lam_ast] = pos.as_slice() else {
                     return Err(CompileError::new(
                         Some(sp),

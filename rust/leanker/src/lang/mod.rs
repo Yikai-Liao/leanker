@@ -2,6 +2,7 @@
 
 //! Zero-dependency Python 3.12+ `lk` parser and CIC kernel lowerer.
 
+mod comprehension;
 mod expr_lower;
 pub mod inductive;
 pub mod lexer;

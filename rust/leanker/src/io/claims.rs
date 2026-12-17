@@ -4,6 +4,7 @@ use crate::{
     env::{DeclKind, Safety},
     io::{
         equiv::{Xfer, def_eq_typed},
+        lift::load_ndjson_foundation_and_extract,
         prelude::build_core_prelude,
     },
     lang::{CompileMode, compile_module_in_session},
@@ -17,11 +18,15 @@ use std::{
 
 /// Audits candidate declarations against a separately compiled specification.
 pub fn run_audit_claims(req_json: &str) -> Result<String, String> {
-    let (mut against, mut candidates, mut require, mut allowed) =
-        (String::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut against, mut candidates, mut require, mut allowed, mut base) =
+        (String::new(), Vec::new(), Vec::new(), Vec::new(), None);
     let mut scratch = Vec::new();
     let mut cur = JsonCursor::new(req_json.as_bytes(), &mut scratch);
     cur.read_object(|k, c| match k {
+        "base" | "foundation_ndjson" => {
+            base = Some(c.read_str()?.as_str().to_owned());
+            Ok(())
+        }
         "against" => {
             against = c.read_str()?.as_str().to_owned();
             Ok(())
@@ -66,10 +71,37 @@ pub fn run_audit_claims(req_json: &str) -> Result<String, String> {
         compile_module_in_session(env, masks, axioms, &src, mode)
             .map_err(|e| format!("{path}: {e}"))
     };
-    let mut spec = build_core_prelude()?;
+    let mut spec = if let Some(ref fpath) = base.as_ref().filter(|p| !p.is_empty() && *p != "core")
+    {
+        load_ndjson_foundation_and_extract(std::path::Path::new(fpath), &[])
+            .map_err(|e| format!("foundation load error: {e}"))?
+            .env
+    } else {
+        build_core_prelude()?
+    };
     let (mut sm, mut sa) = (HashMap::new(), Vec::new());
-    compile(&mut spec, &mut sm, &mut sa, &against, CompileMode::Check)?;
-    let mut cand = build_core_prelude()?;
+    let spec_rep = compile(&mut spec, &mut sm, &mut sa, &against, CompileMode::Check)?;
+    if require.is_empty() {
+        for decl in &spec_rep.compiled_decls {
+            if spec
+                .get(decl.name)
+                .is_some_and(|d| matches!(d.kind, DeclKind::Theorem | DeclKind::Axiom))
+            {
+                require.push(decl.export_name.clone());
+            }
+        }
+        if require.is_empty() {
+            return Err("policy_violation: specification declares zero required theorems".into());
+        }
+    }
+    let mut cand = if let Some(ref fpath) = base.as_ref().filter(|p| !p.is_empty() && *p != "core")
+    {
+        load_ndjson_foundation_and_extract(std::path::Path::new(fpath), &[])
+            .map_err(|e| format!("foundation load error: {e}"))?
+            .env
+    } else {
+        build_core_prelude()?
+    };
     let (mut cm, mut ca) = (HashMap::new(), Vec::new());
     for path in &candidates {
         if compile(&mut cand, &mut cm, &mut ca, path, CompileMode::Verify)?.has_todo_holes {

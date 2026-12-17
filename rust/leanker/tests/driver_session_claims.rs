@@ -79,3 +79,66 @@ fn quote(s: &str) -> String {
             .replace('\n', "\\n")
     )
 }
+
+fn write_claim_file(name: &str, source: &str) -> String {
+    let dir = std::env::temp_dir().join("leanker-claims-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn audit_claims_accepts_matching_proof() {
+    let source = "import leanker as lk\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(2 + 3 == 5)\n    return lk.refl()\n";
+    let against = write_claim_file("claims-valid-spec.py", source);
+    let candidate = write_claim_file("claims-valid-candidate.py", source);
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"audit_claims","against":{},"candidate":{},"require":["claim"]}}"#,
+        quote(&against),
+        quote(&candidate)
+    ));
+    assert!(result.contains("\"ok\":true"), "{result}");
+}
+
+#[test]
+fn audit_claims_rejects_candidate_axioms() {
+    let spec = write_claim_file(
+        "claims-axiom-spec.py",
+        "import leanker as lk\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(2 + 3 == 5)\n    return lk.refl()\n",
+    );
+    let candidate = write_claim_file(
+        "claims-axiom-candidate.py",
+        "import leanker as lk\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(2 + 3 == 5)\n    return lk.refl()\n@lk.axiom\ndef smuggle() -> lk.Prop: ...\n",
+    );
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"audit_claims","against":{},"candidate":{},"require":["claim"]}}"#,
+        quote(&spec),
+        quote(&candidate)
+    ));
+    assert!(
+        result.contains("\"error_kind\":\"policy_violation\""),
+        "{result}"
+    );
+}
+
+#[test]
+fn audit_claims_rejects_changed_statement() {
+    let spec = write_claim_file(
+        "claims-mismatch-spec.py",
+        "import leanker as lk\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(2 + 3 == 5)\n    return lk.refl()\n",
+    );
+    let candidate = write_claim_file(
+        "claims-mismatch-candidate.py",
+        "import leanker as lk\n@lk.axiom\ndef claim() -> lk.Prop: ...\n",
+    );
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"audit_claims","against":{},"candidate":{},"require":["claim"]}}"#,
+        quote(&spec),
+        quote(&candidate)
+    ));
+    assert!(
+        result.contains("\"error_kind\":\"policy_violation\""),
+        "{result}"
+    );
+}

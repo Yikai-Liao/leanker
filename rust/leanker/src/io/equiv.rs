@@ -327,7 +327,7 @@ fn compare(env: &mut Environment, actual: ExprId, expected: ExprId) -> Result<()
     )
 }
 
-fn def_eq_typed(env: &mut Environment, a: ExprId, b: ExprId) -> bool {
+pub(crate) fn def_eq_typed(env: &mut Environment, a: ExprId, b: ExprId) -> bool {
     a == b || env.with_tc(|tc| tc.is_def_eq(a, b)).unwrap_or(false)
 }
 
@@ -336,11 +336,11 @@ pub fn is_alpha_eq(env: &Environment, a: ExprId, b: ExprId) -> bool {
     env.exprs.struct_eq(a, b)
 }
 
-struct Xfer<'a> {
-    src: &'a Environment,
-    dst: &'a mut Environment,
-    verified: HashSet<NameId>,
-    active: HashSet<NameId>,
+pub(crate) struct Xfer<'a> {
+    pub(crate) src: &'a Environment,
+    pub(crate) dst: &'a mut Environment,
+    pub(crate) verified: HashSet<NameId>,
+    pub(crate) active: HashSet<NameId>,
 }
 
 impl Xfer<'_> {
@@ -408,7 +408,7 @@ impl Xfer<'_> {
         }
     }
 
-    fn expr(
+    pub(crate) fn expr(
         &mut self,
         eid: ExprId,
         params: (&[NameId], &[NameId]),

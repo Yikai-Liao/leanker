@@ -317,6 +317,31 @@ impl<'a> LowerCtx<'a> {
         expected_ty: Option<ExprId>,
         sp: Span,
     ) -> Result<ExprId, CompileError> {
+        if let Expr::Ident(fname, _) = func
+            && let Some((cur_nm, param_depths)) = self.cur_fn_sig.clone()
+            && fname == &cur_nm
+            && args.len() == param_depths.len()
+            && args.iter().all(|a| matches!(a, CallArg::Pos(_)))
+        {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                let CallArg::Pos(ast) = arg else {
+                    unreachable!()
+                };
+                values.push(self.lower_expr_expected(ast, None)?);
+            }
+            for &(mp_depth, rf_depth, ih_depth) in self.rec_ih_bindings.iter().rev() {
+                if let Some(mp_idx) = param_depths.iter().position(|&d| d == mp_depth)
+                    && values.get(mp_idx)
+                        == Some(&self.env.exprs.mk_bvar(self.depth - 1 - rf_depth))
+                    && values.iter().enumerate().all(|(i, &v)| {
+                        i == mp_idx || v == self.env.exprs.mk_bvar(self.depth - 1 - param_depths[i])
+                    })
+                {
+                    return Ok(self.env.exprs.mk_bvar(self.depth - 1 - ih_depth));
+                }
+            }
+        }
         if let Some(lk_fn) = lk_attr_name(func) {
             return self.lower_lk_call(lk_fn, args, expected_ty, sp);
         }

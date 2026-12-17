@@ -529,3 +529,32 @@ fn type_application_subscript_is_application() {
     let mut env = seed_env();
     compile_module(&mut env,"class Box[T](lk.Struct):\n    value: T\ndef get(b: Box[lk.Nat]) -> lk.Nat:\n    return b.value\n").unwrap();
 }
+
+#[test]
+fn structural_recursive_def_uses_induction_hypothesis() {
+    let mut env = seed_env();
+    let report = compile_module(
+        &mut env,
+        r#"
+import leanker as lk
+
+def double(n: lk.Nat) -> lk.Nat:
+    match n:
+        case Nat.zero():
+            return 0
+        case Nat.succ(k):
+            return Nat.succ(Nat.succ(double(k)))
+
+@lk.theorem
+def double_two():
+    assert double(2) == 4, lk.refl()
+"#,
+    )
+    .unwrap();
+    assert!(
+        report
+            .compiled_decls
+            .iter()
+            .any(|d| d.export_name == "double")
+    );
+}

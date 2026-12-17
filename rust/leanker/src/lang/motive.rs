@@ -138,6 +138,10 @@ impl<'a> LowerCtx<'a> {
             .exprs
             .mk_lam(0, BinderInfo::Default, subj_ty, motive_body);
 
+        let matched_param_depth = match self.env.exprs.kind(subj_e) {
+            ExprKind::BVar(i) if i < self.depth => Some(self.depth - 1 - i),
+            _ => None,
+        };
         let mut rec_app = plan.rec_const;
         for &p in &plan.param_args {
             rec_app = self.env.exprs.mk_app(rec_app, p);
@@ -152,6 +156,8 @@ impl<'a> LowerCtx<'a> {
 
             let saved_locals = self.locals.len();
             let base_frames = self.binder_frames.len();
+            let saved_ihs = self.rec_ih_bindings.len();
+            let mut recursive_fields = Vec::new();
             let mut cur_mty = minor_ty;
             let mut step = 0usize;
             while let Some((dom_bvar, next_body_bvar)) = self.try_peel_pi_bvar(cur_mty) {
@@ -160,8 +166,22 @@ impl<'a> LowerCtx<'a> {
                 } else {
                     format!("_ih_{step}")
                 };
+                let def_depth = self.depth;
+                let mut app_args = Vec::new();
+                let head = self.env.exprs.unfold_apps(dom_bvar, &mut app_args);
+                if step < nf
+                    && matches!(self.env.exprs.kind(head), ExprKind::Const(cid, _) if cid == plan.ind_name)
+                {
+                    recursive_fields.push(def_depth);
+                }
                 let bid = intern_name_str(&mut self.env.names, 0, &bname);
                 self.push_binder(bname, bid, BinderInfo::Default, dom_bvar);
+                if step >= nf
+                    && let (Some(mp), Some(&rf)) =
+                        (matched_param_depth, recursive_fields.get(step - nf))
+                {
+                    self.rec_ih_bindings.push((mp, rf, def_depth));
+                }
                 cur_mty = next_body_bvar;
                 step += 1;
             }
@@ -169,6 +189,7 @@ impl<'a> LowerCtx<'a> {
                 while self.binder_frames.len() > base_frames {
                     self.pop_binder(saved_locals);
                 }
+                self.rec_ih_bindings.truncate(saved_ihs);
                 return Err(span_err(
                     arm.span,
                     "recursor minor premise has fewer binders than constructor fields",
@@ -177,13 +198,16 @@ impl<'a> LowerCtx<'a> {
 
             let arm_target = self.env.exprs.lift_loose_bvars(target_ty, 0, step as u32);
             let mut arm_acc = BodyAcc::default();
-            self.lower_stmts(
+            if let Err(e) = self.lower_stmts(
                 &arm.body,
                 FnDeclKind::Def,
                 None,
                 (Some(arm_target), self.depth),
                 &mut arm_acc,
-            )?;
+            ) {
+                self.rec_ih_bindings.truncate(saved_ihs);
+                return Err(e);
+            }
             let mut arm_val = if let Some(v) = arm_acc.final_val {
                 v
             } else if let [Stmt::Expr { expr }] = arm.body.as_slice() {
@@ -208,6 +232,7 @@ impl<'a> LowerCtx<'a> {
                 arm_val = self.env.exprs.mk_lam(fr.name_id, fr.bi, fr.ty, arm_val);
             }
             self.locals.truncate(saved_locals);
+            self.rec_ih_bindings.truncate(saved_ihs);
             rec_app = self.env.exprs.mk_app(rec_app, arm_val);
         }
 

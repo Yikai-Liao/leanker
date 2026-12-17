@@ -26,7 +26,7 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|Cargo\.|policy\.toml|\.github/workflows/ci\.yml)'; then
+          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|Cargo\.|policy\.toml|\.github/workflows/)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -44,6 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - run: cargo test --workspace --all-targets
 
   python:
@@ -58,12 +60,23 @@ jobs:
       - run: ruff check python
       - run: ty check python/leanker python/tests
       - uses: dtolnay/rust-toolchain@stable
-      - run: uv build --wheel --out-dir dist
+      - run: uv build --wheel --sdist --out-dir dist
       - run: |
           python -m venv "${{ runner.temp }}/leanker-venv"
-          "${{ runner.temp }}/leanker-venv/bin/pip" install dist/*.whl
+          "${{ runner.temp }}/leanker-venv/bin/pip" install "$GITHUB_WORKSPACE"/dist/*.whl
           cd "${{ runner.temp }}"
+          PATH=$(echo "$PATH" | tr ':' '\n' | grep -v '\.cargo' | paste -sd: -)
+          export PATH
+          "${{ runner.temp }}/leanker-venv/bin/lk" --version
+          "${{ runner.temp }}/leanker-venv/bin/python" -c "import leanker as lk; assert lk.__version__ == '0.1.0'"
+          test -f "$GITHUB_WORKSPACE/proofs/prop_id.leanker"
+          test -f "$GITHUB_WORKSPACE/proofs/prop_id.claim.ndjson"
           "${{ runner.temp }}/leanker-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests"
+          mkdir -p "${{ runner.temp }}/sdist-check"
+          cd "${{ runner.temp }}/sdist-check"
+          python -m venv .venv
+          .venv/bin/pip install "$GITHUB_WORKSPACE"/dist/leanker-*.tar.gz
+          .venv/bin/python -c "import leanker as lk; assert lk.__version__ == '0.1.0'"
 
   pr-benchmarks:
     if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'

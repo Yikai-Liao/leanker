@@ -8,6 +8,7 @@
 
 pub mod decide;
 pub mod linarith;
+pub mod omega;
 pub mod ring;
 pub mod simp;
 
@@ -22,6 +23,7 @@ use crate::tc::ScopedTcSession;
 
 pub use decide::prove_decide;
 pub use linarith::prove_linarith;
+pub use omega::prove_omega;
 pub use ring::prove_ring;
 pub use simp::prove_simp;
 

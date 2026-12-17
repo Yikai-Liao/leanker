@@ -1,8 +1,8 @@
 <h1 align="center">leanker</h1>
 
 <p align="center">
-  <strong>High-throughput multi-language infrastructure engine.</strong><br>
-  Shared semantic contracts, differential oracle verification, and mechanical boundaries.
+  <strong>Leanker 0.1: a small Lean proof-checking engine with a Python interface.</strong><br>
+  Verify exports with a bundled C-ABI library; proof authoring remains experimental.
 </p>
 
 <p align="center">
@@ -10,9 +10,9 @@
   <a href="https://github.com/Yikai-Liao/leanker/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-BSD--2--Clause-blue.svg" alt="License: BSD-2-Clause"></a>
 </p>
 
-## Why leanker
+## Install
 
-Describe the fundamental cost or memory trade-off leanker resolves and how one shared engine design serves every operation and language port.
+Python 3.12+ is required. Install the platform wheel with `python -m pip install leanker`. The wheel bundles the native C-ABI library and has no Python runtime dependencies. Availability depends on a wheel being published for your platform.
 
 ## Quick start
 
@@ -24,17 +24,18 @@ Continuous measurements run on pull requests and `main` via [Foundry](https://gi
 
 [![Main performance trend](https://raw.githubusercontent.com/Yikai-Liao/leanker/benchmark-data/preview.svg)](docs/development/benchmarking.md)
 
-## When to use something else
+## Scope
 
-Document explicit non-goals and inputs where a simpler or standard-library alternative is preferable.
+Leanker checks supported Lean-derived exports; it is not a Lean compiler or a substitute for reviewing the trust boundary. See the [getting-started guide](docs/guide/getting-started.md) for current API details.
 
 ## Status by language
 
 Each language implementation lives in its own top-level directory and is versioned independently ([`RELEASING.md`](RELEASING.md)).
 
-| Capability | C++20 | Rust | Python |
-|---|---|---|---|
-| Core baseline & differential oracle | Planned | Planned | Planned |
+| Capability | Python 0.1 |
+|---|---|
+| C-ABI export checking | Available where a wheel is built |
+| Python proof authoring | Experimental |
 
 ## Learn more
 

@@ -25,6 +25,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace --all-targets
 
+  python:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v5
+      - run: uv tool install ruff && uv tool install ty
+      - run: ruff check python
+      - run: ty check python/leanker python/tests
+      - uses: dtolnay/rust-toolchain@stable
+      - run: uv build --wheel --out-dir dist
+      - run: |
+          python -m venv "${{ runner.temp }}/leanker-venv"
+          "${{ runner.temp }}/leanker-venv/bin/pip" install dist/*.whl
+          cd "${{ runner.temp }}"
+          "${{ runner.temp }}/leanker-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests"
+
   pr-benchmarks:
     if: github.event_name == 'pull_request'
     needs: [governance, test]

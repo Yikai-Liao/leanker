@@ -11,6 +11,7 @@ use crate::env::{
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::expr_axiom_mask;
 use crate::io::mangle::decode_name;
+use crate::lang::have_usage::expr_uses_bvar;
 use crate::lang::inductive::{InductiveRegistry, lower_struct_def, lower_type_union_def};
 use crate::lang::parser::{CallArg, Decorator, Expr, FnDef, Item, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
@@ -236,6 +237,7 @@ fn lower_ind_field_ty(
 #[derive(Default)]
 pub(super) struct BodyAcc {
     pub(super) let_wrappers: Vec<(NameId, ExprId, ExprId)>,
+    pub(super) checked_have_indices: Vec<(usize, String, Span)>,
     pub(super) saw_let_binding: bool,
     pub(super) in_body_goal_ty: Option<ExprId>,
     pub(super) final_val: Option<ExprId>,
@@ -548,7 +550,20 @@ fn lower_fn_def(
                         ),
                     ));
                 };
-                for (lid, lty, lval) in acc.let_wrappers.into_iter().rev() {
+                for (idx, (lid, lty, lval)) in acc.let_wrappers.into_iter().enumerate().rev() {
+                    if mode == CompileMode::Verify
+                        && !ctx.mstate.has_todo_holes
+                        && let Some((_, h_name, h_sp)) =
+                            acc.checked_have_indices.iter().find(|(i, _, _)| *i == idx)
+                        && !expr_uses_bvar(&ctx.env.exprs, body_val, 0)
+                    {
+                        return Err(span_err(
+                            *h_sp,
+                            format!(
+                                "unused proof cut `{h_name}`: remove dead `lk.have` or prefix with `_`"
+                            ),
+                        ));
+                    }
                     body_val = ctx.env.exprs.mk_let(lid, lty, lval, body_val);
                     bty = ctx.env.exprs.instantiate1(bty, lval);
                 }
@@ -990,6 +1005,13 @@ impl<'a> LowerCtx<'a> {
                         self.push_binder(target.clone(), pid, bi, dom);
                     } else if is_lk_call(value, "have") {
                         self.lower_have(value, target, acc)?;
+                        if !target.starts_with('_') {
+                            acc.checked_have_indices.push((
+                                acc.let_wrappers.len() - 1,
+                                target.clone(),
+                                value.span(),
+                            ));
+                        }
                     } else {
                         acc.saw_let_binding = true;
                         let e = self.lower_expr_expected(value, None)?;

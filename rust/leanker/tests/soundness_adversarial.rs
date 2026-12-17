@@ -20,14 +20,17 @@ fn add_axiom_with_sig(
     bis: &[BinderInfo],
 ) {
     let id = leanker::syntax::intern_dotted_name(&mut env.names, dotted);
-    env.insert(ConstantInfo {
-        name: id,
-        level_params: lparams,
-        ty,
-        safety: Safety::Safe,
-        order_id: 0,
-        kind: DeclKind::Axiom,
-    })
+    leanker::add_decl_checked(
+        env,
+        ConstantInfo {
+            name: id,
+            level_params: lparams,
+            ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Axiom,
+        },
+    )
     .expect("insert seed axiom");
     if !bis.is_empty() {
         let params = bis.iter().map(|&bi| ParamMeta { name: 0, bi }).collect();
@@ -48,7 +51,7 @@ fn build_algebraic_test_env() -> Environment {
     let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
     let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
 
-    // 1. False, True, Not, Or
+    // 1. Admit referenced propositions before definitions that use them: False, True, Not, Or
     let false_id = leanker::syntax::intern_dotted_name(&mut env.names, "False");
     declare_inductive(
         &mut env,
@@ -109,17 +112,20 @@ fn build_algebraic_test_env() -> Environment {
     let not_body = env.exprs.mk_pi(0, BinderInfo::Default, b0, false_c);
     let not_val = env.exprs.mk_lam(0, BinderInfo::Default, prop, not_body);
     let not_id = leanker::syntax::intern_dotted_name(&mut env.names, "Not");
-    env.insert(ConstantInfo {
-        name: not_id,
-        level_params: Vec::new(),
-        ty: not_ty,
-        safety: Safety::Safe,
-        order_id: 0,
-        kind: DeclKind::Def {
-            value: Some(not_val),
-            reducibility: leanker::Reducibility::Abbrev,
+    leanker::add_decl_checked(
+        &mut env,
+        ConstantInfo {
+            name: not_id,
+            level_params: Vec::new(),
+            ty: not_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(not_val),
+                reducibility: leanker::Reducibility::Abbrev,
+            },
         },
-    })
+    )
     .expect("Not");
 
     // 2. Nat := zero | succ(Nat)
@@ -294,17 +300,20 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
         .mk_app_many(rec1, &[const_nat_motive, b1, step_add, b0]);
     let add_l1 = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, add_rec);
     let add_val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, add_l1);
-    env.insert(ConstantInfo {
-        name: env.wk.nat_add,
-        level_params: Vec::new(),
-        ty: bin_nat_ty,
-        safety: Safety::Safe,
-        order_id: 0,
-        kind: DeclKind::Def {
-            value: Some(add_val),
-            reducibility: leanker::Reducibility::Regular(1),
+    leanker::add_decl_checked(
+        env,
+        ConstantInfo {
+            name: env.wk.nat_add,
+            level_params: Vec::new(),
+            ty: bin_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(add_val),
+                reducibility: leanker::Reducibility::Regular(1),
+            },
         },
-    })
+    )
     .expect("Nat.add");
 
     // Nat.mul(a, b) := @Nat.rec.{1}(fun _ => Nat, Nat.zero, fun _ ih => Nat.add ih a, b)
@@ -318,17 +327,20 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
         .mk_app_many(rec1, &[const_nat_motive, zero_c, step_mul, b0]);
     let mul_l1 = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_rec);
     let mul_val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, mul_l1);
-    env.insert(ConstantInfo {
-        name: env.wk.nat_mul,
-        level_params: Vec::new(),
-        ty: bin_nat_ty,
-        safety: Safety::Safe,
-        order_id: 0,
-        kind: DeclKind::Def {
-            value: Some(mul_val),
-            reducibility: leanker::Reducibility::Regular(2),
+    leanker::add_decl_checked(
+        env,
+        ConstantInfo {
+            name: env.wk.nat_mul,
+            level_params: Vec::new(),
+            ty: bin_nat_ty,
+            safety: Safety::Safe,
+            order_id: 0,
+            kind: DeclKind::Def {
+                value: Some(mul_val),
+                reducibility: leanker::Reducibility::Regular(2),
+            },
         },
-    })
+    )
     .expect("Nat.mul");
     let _ = b2;
 

@@ -22,4 +22,4 @@ undocumented_unsafe_blocks = "warn"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+panic = "unwind"

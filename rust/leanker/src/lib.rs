@@ -21,7 +21,7 @@ pub mod solve;
 pub mod syntax;
 pub mod tc;
 
-pub use audit::ClaimSet;
+pub use audit::{ClaimSet, add_decl_checked, add_theorem_checked};
 pub use env::{
     ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, ParamMeta, QuotKind,
     RecRule, Reducibility, Safety,

@@ -337,16 +337,12 @@ class Session:
         allowed_axioms: Sequence[str] | None = None,
         jobs: int = 1,
     ) -> None:
-        result = run_cmd(
-            {
-                "cmd": "session_open",
-                "base": str(base) if base is not None else None,
-                "allowed_axioms": list(allowed_axioms)
-                if allowed_axioms is not None
-                else None,
-                "jobs": jobs,
-            }
-        )
+        payload: JsonObject = {"cmd": "session_open", "jobs": jobs}
+        if base is not None:
+            payload["base"] = str(base)
+        if allowed_axioms is not None:
+            payload["allowed_axioms"] = list(allowed_axioms)
+        result = run_cmd(payload)
         _raise_response(result)
         self.session_id = _json_int(result["session_id"])
 

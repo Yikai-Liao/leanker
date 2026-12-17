@@ -345,29 +345,109 @@ pub(crate) struct Xfer<'a> {
 
 impl Xfer<'_> {
     fn definition(&mut self, name: NameId, dst: &ConstantInfo) -> Result<(), String> {
-        if let Some(src) = self.src.get(name)
-            && let DeclKind::Def {
-                value: Some(value), ..
-            } = src.kind
-        {
-            let DeclKind::Def {
-                value: Some(body), ..
-            } = dst.kind
-            else {
-                return Err("statement definition replaced by non-definition".into());
-            };
+        if self.verified.contains(&name) || self.active.contains(&name) {
+            return Ok(());
+        }
+        let Some(src) = self.src.get(name).cloned() else {
+            return Ok(());
+        };
+        self.active.insert(name);
+        let result = (|| {
+            check(
+                src.safety == dst.safety,
+                "statement constant safety mismatch",
+            )?;
             check(
                 src.level_params.len() == dst.level_params.len(),
-                "statement definition level arity mismatch",
+                "statement constant level arity mismatch",
             )?;
-            let value = self.expr(
-                value,
+            let ty = self.expr(
+                src.ty,
                 (&src.level_params, &dst.level_params),
                 &mut HashMap::new(),
             )?;
-            compare(self.dst, value, body)?;
+            compare(self.dst, ty, dst.ty)?;
+            match (&src.kind, &dst.kind) {
+                (
+                    DeclKind::Def {
+                        value: Some(sv), ..
+                    },
+                    DeclKind::Def {
+                        value: Some(dv), ..
+                    },
+                ) => {
+                    let value = self.expr(
+                        *sv,
+                        (&src.level_params, &dst.level_params),
+                        &mut HashMap::new(),
+                    )?;
+                    compare(self.dst, value, *dv)?;
+                }
+                (
+                    DeclKind::Inductive {
+                        num_params: sp,
+                        num_indices: si,
+                        ctors: sc,
+                        ..
+                    },
+                    DeclKind::Inductive {
+                        num_params: dp,
+                        num_indices: di,
+                        ctors: dc,
+                        ..
+                    },
+                ) => {
+                    check(
+                        sp == dp && si == di && sc.len() == dc.len(),
+                        "statement inductive metadata mismatch",
+                    )?;
+                    for (s, d) in sc.iter().zip(dc) {
+                        let dn = Self::name(&self.src.names, *s, &mut self.dst.names);
+                        check(dn == *d, "statement constructor name mismatch")?;
+                        let target = self
+                            .dst
+                            .get(*d)
+                            .cloned()
+                            .ok_or("missing destination constructor")?;
+                        self.definition(*s, &target)?;
+                    }
+                }
+                (
+                    DeclKind::Constructor {
+                        induct: si,
+                        cidx: sc,
+                        ..
+                    },
+                    DeclKind::Constructor {
+                        induct: di,
+                        cidx: dc,
+                        ..
+                    },
+                ) => {
+                    check(
+                        sc == dc && Self::name(&self.src.names, *si, &mut self.dst.names) == *di,
+                        "statement constructor metadata mismatch",
+                    )?;
+                    let target = self
+                        .dst
+                        .get(*di)
+                        .cloned()
+                        .ok_or("missing destination inductive")?;
+                    self.definition(*si, &target)?;
+                }
+                (DeclKind::Recursor { .. }, DeclKind::Recursor { .. })
+                | (DeclKind::Theorem, DeclKind::Theorem)
+                | (DeclKind::Axiom, DeclKind::Axiom) => {}
+                (DeclKind::Quot(a), DeclKind::Quot(b)) if a == b => {}
+                _ => return Err("statement constant declaration kind mismatch".into()),
+            }
+            Ok(())
+        })();
+        self.active.remove(&name);
+        if result.is_ok() {
+            self.verified.insert(name);
         }
-        Ok(())
+        result
     }
     fn name(src: &NameBank, id: NameId, dst: &mut NameBank) -> NameId {
         match name_view(src, id) {
@@ -434,11 +514,8 @@ impl Xfer<'_> {
                         format_name(&self.src.names, cname)
                     )
                 })?;
-                if !self.verified.contains(&cname) && self.active.insert(cname) {
-                    let result = self.definition(cname, &di);
-                    self.active.remove(&cname);
-                    result?;
-                    self.verified.insert(cname);
+                if !self.verified.contains(&cname) && !self.active.contains(&cname) {
+                    self.definition(cname, &di)?;
                 }
                 let lvls: Vec<LevelId> = self
                     .src

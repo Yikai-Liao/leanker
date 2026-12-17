@@ -99,7 +99,7 @@ macro_rules! guard_stack {
 }
 type WorkerLevels<'a> = (&'a LevelBank, &'a mut LevelScratch);
 
-/// Per-worker typechecking session backed by 16-byte [`ValRaw`] NbE values.
+/// Per-worker typechecking session backed by 16-byte `ValRaw` NbE values.
 pub struct TypeChecker<'env> {
     /// Read-only global environment.
     pub env: &'env Environment,

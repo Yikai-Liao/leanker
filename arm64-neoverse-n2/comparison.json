@@ -14,20 +14,20 @@
   "slower": 0,
   "withinNoise": 4,
   "inconclusive": 0,
-  "geomeanTimeRatio": 0.9946,
-  "geomeanSpeedup": 1.0055,
+  "geomeanTimeRatio": 0.9892,
+  "geomeanSpeedup": 1.0109,
   "warnings": [],
   "focus": [
     {
       "id": "kernel_ndjson_verify/scale=decls_32@serial",
-      "timeRatio": 0.9785,
-      "speedup": 1.022,
+      "timeRatio": 0.9577,
+      "speedup": 1.0442,
       "timeRatioRange": [
-        0.9385,
-        1.0381
+        0.9215,
+        1.0363
       ],
       "verdict": "within noise",
-      "metric": "207.95 K items/s"
+      "metric": "201.93 K items/s"
     },
     {
       "id": "kernel_def_eq_whnf/scale=depth_32@serial",
@@ -38,7 +38,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "250.77 K calls/s"
+      "metric": "251.87 K calls/s"
     },
     {
       "id": "lk_python_compile/scale=mod_8@serial",
@@ -49,7 +49,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "20.16 K items/s"
+      "metric": "19.67 K items/s"
     },
     {
       "id": "lk_resugar_lift/scale=decls_16@serial",
@@ -60,7 +60,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "364.96 K items/s"
+      "metric": "365.01 K items/s"
     }
   ],
   "omittedChanges": 0,
@@ -108,16 +108,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 153885.80952380953,
-      "ns_low": 149746.6349206349,
-      "ns_high": 157803.0873015873,
-      "rate": "207.95 K items/s",
-      "ratio_vs_primary": 0.9966133998098223,
-      "speedup_vs_ref": 1.0219790905667125,
-      "speedup_low": 0.9632536919959482,
-      "speedup_high": 1.0654798276320796,
-      "aa_low": 0.985340107874524,
-      "aa_high": 1.0146598921254764,
+      "ns_per_call": 158474.65753424657,
+      "ns_low": 148670.2191780822,
+      "ns_high": 160184.42465753425,
+      "rate": "201.93 K items/s",
+      "ratio_vs_primary": 0.9897014840753717,
+      "speedup_vs_ref": 1.0442082690785903,
+      "speedup_low": 0.9649733462037035,
+      "speedup_high": 1.0851914993900886,
+      "aa_low": 0.9614065882667158,
+      "aa_high": 1.0385934117332845,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -125,16 +125,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "reader/serial",
       "implementation": "reader",
-      "ns_per_call": 155835.6,
-      "ns_low": 152004.40645161291,
-      "ns_high": 163962.2258064516,
-      "rate": "205.34 K items/s",
-      "ratio_vs_primary": 1.018847046226148,
+      "ns_per_call": 162787.95483870967,
+      "ns_low": 153937.9612903226,
+      "ns_high": 171797.7741935484,
+      "rate": "196.57 K items/s",
+      "ratio_vs_primary": 1.033454473590856,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.985340107874524,
-      "aa_high": 1.0146598921254764,
+      "aa_low": 0.9614065882667158,
+      "aa_high": 1.0385934117332845,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -142,16 +142,16 @@
       "case_id": "kernel_def_eq_whnf/scale=depth_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 127605.1580882353,
-      "ns_low": 127012.60661764706,
-      "ns_high": 135277.20588235295,
-      "rate": "250.77 K calls/s",
-      "ratio_vs_primary": 1.0000795448441708,
+      "ns_per_call": 127049.70181818181,
+      "ns_low": 125366.40363636364,
+      "ns_high": 128387.65818181819,
+      "rate": "251.87 K calls/s",
+      "ratio_vs_primary": 1.0011851331975747,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9810051962215933,
-      "aa_high": 1.0189948037784067,
+      "aa_low": 0.9911582585048128,
+      "aa_high": 1.0088417414951873,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -159,16 +159,16 @@
       "case_id": "lk_python_compile/scale=mod_8@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 396816.1964285714,
-      "ns_low": 393955.6785714286,
-      "ns_high": 400405.98214285716,
-      "rate": "20.16 K items/s",
-      "ratio_vs_primary": 1.0002862756708575,
+      "ns_per_call": 406647.224137931,
+      "ns_low": 404453.5344827586,
+      "ns_high": 408761.5862068966,
+      "rate": "19.67 K items/s",
+      "ratio_vs_primary": 1.0010845549006762,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9918829726985797,
-      "aa_high": 1.0081170273014204,
+      "aa_low": 0.9920295692987788,
+      "aa_high": 1.007970430701221,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -176,16 +176,16 @@
       "case_id": "lk_resugar_lift/scale=decls_16@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 43840.93693693694,
-      "ns_low": 43695.87927927928,
-      "ns_high": 44082.44864864865,
-      "rate": "364.96 K items/s",
-      "ratio_vs_primary": 1.000646918927212,
+      "ns_per_call": 43834.69360902256,
+      "ns_low": 43418.58082706767,
+      "ns_high": 44012.00751879699,
+      "rate": "365.01 K items/s",
+      "ratio_vs_primary": 1.0006878580770455,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.995098978395689,
-      "aa_high": 1.004901021604311,
+      "aa_low": 0.9946665191292792,
+      "aa_high": 1.005333480870721,
       "verdict_vs_primary": "within noise",
       "aux": {}
     }

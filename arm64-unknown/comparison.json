@@ -23,11 +23,11 @@
       "timeRatio": 1.0055,
       "speedup": 0.9945,
       "timeRatioRange": [
-        0.9878,
-        1.0203
+        0.9904,
+        1.0102
       ],
       "verdict": "within noise",
-      "metric": "356.58 K items/s"
+      "metric": "357.74 K items/s"
     },
     {
       "id": "kernel_def_eq_whnf/scale=depth_32@serial",
@@ -38,7 +38,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "354.79 K calls/s"
+      "metric": "358.98 K calls/s"
     },
     {
       "id": "lk_python_compile/scale=mod_8@serial",
@@ -49,7 +49,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "30.13 K items/s"
+      "metric": "30.17 K items/s"
     },
     {
       "id": "lk_resugar_lift/scale=decls_16@serial",
@@ -60,7 +60,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "477.79 K items/s"
+      "metric": "476.95 K items/s"
     }
   ],
   "omittedChanges": 0,
@@ -108,16 +108,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 89740.34848484848,
-      "ns_low": 89351.56060606061,
-      "ns_high": 91524.70075757576,
-      "rate": "356.58 K items/s",
-      "ratio_vs_primary": 1.000738251055409,
-      "speedup_vs_ref": 0.9945228381461062,
-      "speedup_low": 0.980101375220724,
-      "speedup_high": 1.0123192355752877,
-      "aa_low": 0.986576135192073,
-      "aa_high": 1.013423864807927,
+      "ns_per_call": 89451.53874538746,
+      "ns_low": 88835.8671586716,
+      "ns_high": 90205.55350553505,
+      "rate": "357.74 K items/s",
+      "ratio_vs_primary": 0.9994671006414807,
+      "speedup_vs_ref": 0.9945196954787767,
+      "speedup_low": 0.9898927400250613,
+      "speedup_high": 1.009743800079661,
+      "aa_low": 0.9915631765257094,
+      "aa_high": 1.0084368234742906,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -125,16 +125,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "reader/serial",
       "implementation": "reader",
-      "ns_per_call": 89445.8085106383,
-      "ns_low": 89000.85460992908,
-      "ns_high": 90858.58865248227,
-      "rate": "357.76 K items/s",
-      "ratio_vs_primary": 0.9961373347247938,
+      "ns_per_call": 89499.28222996516,
+      "ns_low": 88551.33449477352,
+      "ns_high": 90385.92334494773,
+      "rate": "357.54 K items/s",
+      "ratio_vs_primary": 0.9960942698157853,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.986576135192073,
-      "aa_high": 1.013423864807927,
+      "aa_low": 0.9915631765257094,
+      "aa_high": 1.0084368234742906,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -142,16 +142,16 @@
       "case_id": "kernel_def_eq_whnf/scale=depth_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 90194.9014778325,
-      "ns_low": 90082.50246305419,
-      "ns_high": 90384.24876847291,
-      "rate": "354.79 K calls/s",
-      "ratio_vs_primary": 0.999896711821663,
+      "ns_per_call": 89141.48333333334,
+      "ns_low": 88938.0738095238,
+      "ns_high": 99048.00238095238,
+      "rate": "358.98 K calls/s",
+      "ratio_vs_primary": 0.9996677229362726,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.998095560008494,
-      "aa_high": 1.0019044399915062,
+      "aa_low": 0.9475577786962156,
+      "aa_high": 1.0524422213037843,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -159,16 +159,16 @@
       "case_id": "lk_python_compile/scale=mod_8@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 265480.6511627907,
-      "ns_low": 264577.0348837209,
-      "ns_high": 267026.0581395349,
-      "rate": "30.13 K items/s",
-      "ratio_vs_primary": 1.0019239940084679,
+      "ns_per_call": 265180.2588235294,
+      "ns_low": 263489.37647058826,
+      "ns_high": 266559.1058823529,
+      "rate": "30.17 K items/s",
+      "ratio_vs_primary": 0.9996571100915651,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9962575318959928,
-      "aa_high": 1.0037424681040072,
+      "aa_low": 0.9939970224208223,
+      "aa_high": 1.0060029775791777,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -176,16 +176,16 @@
       "case_id": "lk_resugar_lift/scale=decls_16@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 33487.664495114004,
-      "ns_low": 33353.87622149837,
-      "ns_high": 33623.95439739414,
-      "rate": "477.79 K items/s",
-      "ratio_vs_primary": 0.9994784097367019,
+      "ns_per_call": 33546.504322766574,
+      "ns_low": 33473.81700288184,
+      "ns_high": 33649.38040345821,
+      "rate": "476.95 K items/s",
+      "ratio_vs_primary": 1.0005763495573905,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9936781207666041,
-      "aa_high": 1.0063218792333959,
+      "aa_low": 0.996056349750657,
+      "aa_high": 1.0039436502493428,
       "verdict_vs_primary": "within noise",
       "aux": {}
     }

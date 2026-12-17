@@ -68,7 +68,10 @@ type JsonValue = (
 type JsonObject = dict[str, JsonValue]
 
 
+__version__ = "0.1.0"
+
 __all__ = [
+    "__version__",
     "U64",
     "BitVec",
     "CheckReport",
@@ -145,27 +148,27 @@ class CounterexampleError(LeankerError, AssertionError):
         self.counterexample = counterexample
 
 
-class ProofRejectedError(LeankerError):
-    pass
-
-
-class PolicyViolationError(LeankerError):
-    pass
-
-
-class UnsupportedFormatError(LeankerError):
-    pass
-
-
-class MissingImportError(LeankerError):
-    pass
-
-
-class EngineInternalError(LeankerError):
-    pass
-
-
 class VerifyError(LeankerError):
+    pass
+
+
+class ProofRejectedError(VerifyError):
+    pass
+
+
+class PolicyViolationError(VerifyError):
+    pass
+
+
+class UnsupportedFormatError(VerifyError):
+    pass
+
+
+class MissingImportError(VerifyError):
+    pass
+
+
+class EngineInternalError(VerifyError):
     pass
 
 
@@ -230,7 +233,8 @@ def _find_cdylib() -> Path:
         if sys.platform == "win32"
         else ".so"
     )
-    bundled = Path(__file__).resolve().parent / f"libleanker_ffi{ext}"
+    lib_name = "leanker_ffi.dll" if sys.platform == "win32" else f"libleanker_ffi{ext}"
+    bundled = Path(__file__).resolve().parent / lib_name
     if bundled.exists():
         return bundled
     override = os.environ.get("LEANKER_FFI_LIB")
@@ -238,7 +242,7 @@ def _find_cdylib() -> Path:
         return Path(override)
     root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
-        candidate = root / "target" / profile / f"libleanker_ffi{ext}"
+        candidate = root / "target" / profile / lib_name
         if candidate.exists():
             return candidate
     raise FileNotFoundError("libleanker_ffi shared library not found")
@@ -277,14 +281,41 @@ def run_cmd(payload: JsonObject) -> JsonObject:
     return result
 
 
+def _policy_options(
+    jobs: int | None,
+    allowed_axioms: Sequence[str] | None,
+    require: Sequence[str] | None,
+    olean_roots: Sequence[str | Path] | None,
+) -> JsonObject:
+    """Serialize only explicitly provided policy options."""
+    result: JsonObject = {}
+    if jobs is not None:
+        result["jobs"] = jobs
+    if allowed_axioms is not None:
+        result["allowed_axioms"] = list(allowed_axioms)
+    if require is not None:
+        result["require"] = list(require)
+    if olean_roots is not None:
+        result["olean_roots"] = [str(path) for path in olean_roots]
+    return result
+
+
 def check(
     sources: Sequence[str | Path] | None = None,
     *,
     inline_sources: Sequence[str] | None = None,
     foundation_ndjson: str | Path | None = None,
     withhold: Sequence[str] | None = None,
+    jobs: int | None = None,
+    allowed_axioms: Sequence[str] | None = None,
+    require: Sequence[str] | None = None,
+    olean_roots: Sequence[str | Path] | None = None,
 ) -> JsonObject:
-    request: JsonObject = {"cmd": "check"}
+    """Check source files and return the engine response."""
+    request: JsonObject = {
+        "cmd": "check",
+        **_policy_options(jobs, allowed_axioms, require, olean_roots),
+    }
     if sources:
         request["sources"] = [str(x) for x in sources]
     if inline_sources:
@@ -296,15 +327,26 @@ def check(
     return run_cmd(request)
 
 
-def verify(sources: Sequence[str | Path], **options: JsonValue) -> JsonObject:
+def verify(
+    sources: Sequence[str | Path] | None = None,
+    *,
+    inline_sources: Sequence[str] | None = None,
+    jobs: int | None = None,
+    allowed_axioms: Sequence[str] | None = None,
+    require: Sequence[str] | None = None,
+    olean_roots: Sequence[str | Path] | None = None,
+) -> JsonObject:
+    """Verify sources and raise a typed error when verification fails."""
     request: JsonObject = {
         "cmd": "verify",
-        "sources": [str(x) for x in sources],
-        **options,
+        **_policy_options(jobs, allowed_axioms, require, olean_roots),
     }
+    if sources is not None:
+        request["sources"] = [str(x) for x in sources]
+    if inline_sources is not None:
+        request["inline_sources"] = list(inline_sources)
     result = run_cmd(request)
-    if not result.get("ok", False):
-        raise VerifyError(json.dumps(result))
+    _raise_response(result)
     return result
 
 
@@ -353,8 +395,16 @@ class Session:
         inline_sources: Sequence[str] | None = None,
         foundation_ndjson: str | Path | None = None,
         withhold: Sequence[str] | None = None,
+        jobs: int | None = None,
+        allowed_axioms: Sequence[str] | None = None,
+        require: Sequence[str] | None = None,
+        olean_roots: Sequence[str | Path] | None = None,
     ) -> JsonObject:
-        request: JsonObject = {"cmd": "check", "session_id": self.session_id}
+        request: JsonObject = {
+            "cmd": "check",
+            "session_id": self.session_id,
+            **_policy_options(jobs, allowed_axioms, require, olean_roots),
+        }
         if sources:
             request["sources"] = [str(x) for x in sources]
         if inline_sources:
@@ -365,15 +415,28 @@ class Session:
             request["withhold"] = list(withhold)
         return run_cmd(request)
 
-    def verify(self, sources: Sequence[str | Path], **options: JsonValue) -> JsonObject:
-        return run_cmd(
-            {
-                "cmd": "verify",
-                "sources": [str(x) for x in sources],
-                "session_id": self.session_id,
-                **options,
-            }
-        )
+    def verify(
+        self,
+        sources: Sequence[str | Path] | None = None,
+        *,
+        inline_sources: Sequence[str] | None = None,
+        jobs: int | None = None,
+        allowed_axioms: Sequence[str] | None = None,
+        require: Sequence[str] | None = None,
+        olean_roots: Sequence[str | Path] | None = None,
+    ) -> JsonObject:
+        request: JsonObject = {
+            "cmd": "verify",
+            "session_id": self.session_id,
+            **_policy_options(jobs, allowed_axioms, require, olean_roots),
+        }
+        if sources is not None:
+            request["sources"] = [str(x) for x in sources]
+        if inline_sources is not None:
+            request["inline_sources"] = list(inline_sources)
+        result = run_cmd(request)
+        _raise_response(result)
+        return result
 
     def close(self) -> None:
         result = run_cmd({"cmd": "session_close", "session_id": self.session_id})
@@ -401,8 +464,19 @@ class ClaimSet:
         )
         self.require = list(require)
 
-    def verify(self, **options: JsonValue) -> JsonObject:
-        return run_cmd(
+    def verify(
+        self,
+        *,
+        strict: bool = False,
+        jobs: int | None = None,
+        allowed_axioms: Sequence[str] | None = None,
+        require: Sequence[str] | None = None,
+        olean_roots: Sequence[str | Path] | None = None,
+    ) -> JsonObject:
+        options = _policy_options(jobs, allowed_axioms, require, olean_roots)
+        if require is not None:
+            options["require"] = list(require)
+        result = run_cmd(
             {
                 "cmd": "audit_claims",
                 "against": self.against,
@@ -411,3 +485,6 @@ class ClaimSet:
                 **options,
             }
         )
+        if strict:
+            _raise_response(result)
+        return result

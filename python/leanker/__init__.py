@@ -29,6 +29,8 @@ from .carriers import (
     Rat,
     Real,
     Struct,
+    WitnessedProp,
+    finite_horizon,
 )
 from .proof import (
     calc,
@@ -78,6 +80,9 @@ __all__ = [
     "FinVal",
     "Finset",
     "Formula",
+    "WitnessedProp",
+    "finite_horizon",
+    "CounterexampleError",
     "GoalHole",
     "Int",
     "LeankerError",
@@ -132,6 +137,12 @@ __all__ = [
 
 class LeankerError(RuntimeError):
     pass
+
+
+class CounterexampleError(LeankerError, AssertionError):
+    def __init__(self, message: str, *, counterexample: Mapping[str, object]) -> None:
+        super().__init__(message)
+        self.counterexample = counterexample
 
 
 class ProofRejectedError(LeankerError):
@@ -338,6 +349,35 @@ class Session:
         )
         _raise_response(result)
         self.session_id = _json_int(result["session_id"])
+
+    def check(
+        self,
+        sources: Sequence[str | Path] | None = None,
+        *,
+        inline_sources: Sequence[str] | None = None,
+        foundation_ndjson: str | Path | None = None,
+        withhold: Sequence[str] | None = None,
+    ) -> JsonObject:
+        request: JsonObject = {"cmd": "check", "session_id": self.session_id}
+        if sources:
+            request["sources"] = [str(x) for x in sources]
+        if inline_sources:
+            request["inline_sources"] = list(inline_sources)
+        if foundation_ndjson is not None:
+            request["foundation_ndjson"] = str(foundation_ndjson)
+        if withhold:
+            request["withhold"] = list(withhold)
+        return run_cmd(request)
+
+    def verify(self, sources: Sequence[str | Path], **options: JsonValue) -> JsonObject:
+        return run_cmd(
+            {
+                "cmd": "verify",
+                "sources": [str(x) for x in sources],
+                "session_id": self.session_id,
+                **options,
+            }
+        )
 
     def close(self) -> None:
         result = run_cmd({"cmd": "session_close", "session_id": self.session_id})

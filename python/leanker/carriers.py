@@ -5,7 +5,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field
 from fractions import Fraction
 from types import MappingProxyType
 from typing import Generic, TypeVar, dataclass_transform, final
@@ -23,7 +24,44 @@ class Formula:
         raise TypeError("a symbolic Formula is not a concrete proposition")
 
 
-Prop = bool | Formula
+@final
+@dataclass(frozen=True)
+class WitnessedProp:
+    truth: bool
+    witness: object = None
+    bindings: Mapping[str, object] = field(default_factory=dict)
+
+    def __bool__(self) -> bool:
+        return self.truth
+
+
+Prop = bool | Formula | WitnessedProp
+
+DEFAULT_FINITE_HORIZON = 64
+_finite_horizon: ContextVar[int] = ContextVar(
+    "leanker_finite_horizon", default=DEFAULT_FINITE_HORIZON
+)
+
+
+@final
+class _FiniteHorizon:
+    def __init__(self, limit: int) -> None:
+        if limit < 0:
+            raise ValueError("finite horizon must be non-negative")
+        self._token: Token[int] | None = None
+        self._limit = limit
+
+    def __enter__(self) -> None:
+        self._token = _finite_horizon.set(self._limit)
+
+    def __exit__(self, *_: object) -> None:
+        if self._token is not None:
+            _finite_horizon.reset(self._token)
+            self._token = None
+
+
+def finite_horizon(limit: int) -> _FiniteHorizon:
+    return _FiniteHorizon(limit)
 
 
 @final
@@ -68,10 +106,8 @@ class Nat(int, metaclass=DomainMeta):
 
     @classmethod
     def _domain_iter(cls) -> Iterator[Nat]:
-        n = 0
-        while True:
+        for n in range(_finite_horizon.get()):
             yield cls(n)
-            n += 1
 
 
 class Int(int):

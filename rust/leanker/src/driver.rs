@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use flexser::{Error as SerError, ErrorCode, JsonCursor};
-
 use crate::env::{EnvMark, Environment};
 use crate::io::equiv::{
     ComparatorConfig, audit_against_challenge_ndjson, audit_strict_olean_equivalence,
@@ -20,6 +18,8 @@ use crate::io::resugar::generate_pyi_stubs;
 use crate::lang::{CompileMode, compile_module_in_session};
 use crate::syntax::{NameId, format_name};
 
+mod exports;
+mod req;
 mod session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,22 +69,6 @@ impl Drop for SessionLease {
     }
 }
 
-struct DriverReq {
-    cmd: String,
-    foundation_ndjson: Option<String>,
-    withhold: Vec<String>,
-    lift_targets: Vec<String>,
-    lift_out_path: Option<String>,
-    sources: Vec<String>,
-    inline_sources: Vec<String>,
-    challenge_ndjson: Option<String>,
-    comparator_json: Option<String>,
-    oracle_oleans: Vec<String>,
-    check_withheld_equiv: bool,
-    session_id: Option<u64>,
-    allowed_axioms: Option<Vec<String>>,
-}
-
 /// Executes a UTF-8 JSON command (`"check"`, `"verify"`, `"lift"`, or `"stubgen"`)
 /// and returns a UTF-8 JSON response.
 pub fn run_json_cmd(req_json: &str) -> String {
@@ -92,116 +76,10 @@ pub fn run_json_cmd(req_json: &str) -> String {
         Ok(json) => json,
         Err(err) => format!(
             "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
-            session::json_str(if err.contains("session") {
-                "engine_internal"
-            } else if err.starts_with("policy_violation:") {
-                "policy_violation"
-            } else if err.starts_with("missing_import:")
-                || err.contains("reading Python module")
-                || err.contains("foundation load error")
-            {
-                "missing_import"
-            } else {
-                "proof_rejected"
-            }),
+            session::json_str(exports::classify_error_kind(&err)),
             session::json_str(&err)
         ),
     }
-}
-
-fn parse_req(req_json: &str) -> Result<DriverReq, String> {
-    let mut scratch = Vec::with_capacity(128);
-    let mut cur = JsonCursor::new(req_json.as_bytes(), &mut scratch);
-    let mut req = DriverReq {
-        cmd: "verify".to_owned(),
-        foundation_ndjson: None,
-        withhold: Vec::new(),
-        lift_targets: Vec::new(),
-        lift_out_path: None,
-        sources: Vec::new(),
-        inline_sources: Vec::new(),
-        challenge_ndjson: None,
-        comparator_json: None,
-        oracle_oleans: Vec::new(),
-        check_withheld_equiv: false,
-        session_id: None,
-        allowed_axioms: None,
-    };
-    cur.read_object(|k, c| match k {
-        "cmd" => {
-            req.cmd = c.read_str()?.as_str().to_owned();
-            Ok(())
-        }
-        "base" | "foundation_ndjson" => {
-            if req_json.contains(r#""base":null"#) {
-                c.skip_value()
-            } else {
-                let value = c.read_str()?.as_str().to_owned();
-                if value != "core" {
-                    req.foundation_ndjson = Some(value);
-                }
-                Ok(())
-            }
-        }
-        "withhold" => c.read_array(|c2| {
-            req.withhold.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "lift_targets" => c.read_array(|c2| {
-            req.lift_targets.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "lift_out_path" => {
-            req.lift_out_path = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "sources" => c.read_array(|c2| {
-            req.sources.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "inline_sources" => c.read_array(|c2| {
-            req.inline_sources.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "challenge_ndjson" => {
-            req.challenge_ndjson = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "comparator_json" => {
-            req.comparator_json = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "oracle_oleans" => c.read_array(|c2| {
-            req.oracle_oleans.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "allowed_axioms" => {
-            req.allowed_axioms = Some(Vec::new());
-            c.read_array(|c2| {
-                req.allowed_axioms
-                    .as_mut()
-                    .unwrap()
-                    .push(c2.read_str()?.as_str().to_owned());
-                Ok(())
-            })
-        }
-        "session_id" => {
-            req.session_id = Some(c.read_u64()?);
-            Ok(())
-        }
-        "check_withheld_equiv" => {
-            req.check_withheld_equiv = c.read_bool()?;
-            Ok(())
-        }
-        _ => c.skip_value(),
-    })
-    .map_err(|se: SerError| {
-        format!(
-            "malformed driver request JSON ({:?}): {se}",
-            ErrorCode::InvalidSyntax
-        )
-    })?;
-    Ok(req)
 }
 
 fn build_session(
@@ -274,9 +152,12 @@ fn acquire_session(
 }
 
 fn run_inner(req_json: &str) -> Result<String, String> {
-    let req = parse_req(req_json)?;
+    let req = req::parse_req(req_json)?;
     if req.cmd == "audit_claims" {
-        return crate::io::claims::run_audit_claims(req_json);
+        return exports::dispatch_audit_claims(req_json);
+    }
+    for path in &req.sources {
+        exports::validate_path(path)?;
     }
     if req.cmd == "verify_vectors" {
         return crate::io::vectors::run_verify_vectors(req_json);
@@ -356,6 +237,30 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         ));
     }
 
+    let standalone: Vec<String> = req
+        .sources
+        .iter()
+        .filter(|p| !p.ends_with(".py"))
+        .cloned()
+        .collect();
+    let python_sources: Vec<String> = req
+        .sources
+        .iter()
+        .filter(|p| p.ends_with(".py"))
+        .cloned()
+        .collect();
+    let roots: Vec<PathBuf> = req.olean_roots.iter().map(PathBuf::from).collect();
+    let standalone_report = if standalone.is_empty() {
+        None
+    } else {
+        Some(exports::check_standalone(
+            &standalone,
+            &roots,
+            req.jobs,
+            req.allowed_axioms.clone(),
+            &req.require,
+        )?)
+    };
     let mode = if req.cmd == "check" {
         CompileMode::Check
     } else {
@@ -366,7 +271,7 @@ fn run_inner(req_json: &str) -> Result<String, String> {
     let mut compiled_all = Vec::new();
     let mut compiled_decls_all = Vec::new();
     let mut has_todo_holes = false;
-    for spath in &req.sources {
+    for spath in &python_sources {
         let src = fs::read_to_string(spath)
             .map_err(|e| format!("failed reading Python module `{spath}`: {e}"))?;
         let rep = compile_module_in_session(
@@ -393,6 +298,21 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         has_todo_holes |= rep.has_todo_holes;
         compiled_all.extend(rep.compiled_constants);
         compiled_decls_all.extend(rep.compiled_decls);
+    }
+    if !python_sources.is_empty() || !req.inline_sources.is_empty() {
+        let (_, _, _, standalone_names) = standalone_report.as_ref().cloned().unwrap_or_default();
+        for required in &req.require {
+            let standalone_found = standalone_names.contains(required);
+            let session_found = s.env.declarations().any(|d| {
+                format_name(&s.env.names, d.name) == *required
+                    && (req.cmd == "check"
+                        || (d.safety == crate::env::Safety::Safe
+                            && !matches!(d.kind, crate::env::DeclKind::Axiom)))
+            });
+            if !standalone_found && !session_found {
+                return Err(format!("policy_violation: missing required {required}"));
+            }
+        }
     }
     if req.cmd != "check" {
         session::validate_allowed_axioms(
@@ -482,9 +402,18 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         );
     }
 
+    let (standalone_constants, standalone_declarations, standalone_axioms, _) =
+        standalone_report.unwrap_or_default();
+    let constants = standalone_constants + compiled_all.len();
+    let declarations = standalone_declarations + compiled_decls_all.len();
+    let mut all_axioms = standalone_axioms;
+    all_axioms.extend(s.env.axiom_names());
+    all_axioms.sort();
+    all_axioms.dedup();
     Ok(format!(
-        "{{\"ok\":{},\"sessionHit\":{session_hit},\"hasTodoHoles\":{has_todo_holes},\"compiledConstants\":{},\"liftedDecls\":{lifted_decls},\"liftedLines\":{lifted_lines},\"loadMs\":{load_ms:.2},\"liftMs\":{lift_ms:.2},\"compileMs\":{compile_ms:.2},\"auditMs\":{audit_ms:.2},\"audit\":{audit_json},\"oleanEquiv\":{olean_equiv_json}}}",
+        "{{\"ok\":{},\"sessionHit\":{session_hit},\"hasTodoHoles\":{has_todo_holes},\"constants\":{constants},\"declarations\":{declarations},\"axioms\":{},\"compiledConstants\":{},\"liftedDecls\":{lifted_decls},\"liftedLines\":{lifted_lines},\"loadMs\":{load_ms:.2},\"liftMs\":{lift_ms:.2},\"compileMs\":{compile_ms:.2},\"auditMs\":{audit_ms:.2},\"audit\":{audit_json},\"oleanEquiv\":{olean_equiv_json}}}",
         if overall_ok { "true" } else { "false" },
+        session::fmt_str_array(&all_axioms),
         session::fmt_str_array(&compiled_all)
     ))
 }

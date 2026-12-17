@@ -903,6 +903,10 @@ impl<'a> LowerCtx<'a> {
                     self.using_dicts.truncate(saved_using);
                 }
                 Stmt::Expr { expr } => {
+                    if is_lk_call(expr, "have") {
+                        self.lower_have(expr, "_have", acc)?;
+                        continue;
+                    }
                     if matches!(expr, Expr::StrLit(_, _) | Expr::Ellipsis(_)) {
                         if matches!(expr, Expr::Ellipsis(_)) {
                             acc.saw_ellipsis = true;
@@ -984,6 +988,8 @@ impl<'a> LowerCtx<'a> {
                         let dom = self.lower_expr_expected(ty_ast, None)?;
                         let pid = intern_name_str(&mut self.env.names, 0, target);
                         self.push_binder(target.clone(), pid, bi, dom);
+                    } else if is_lk_call(value, "have") {
+                        self.lower_have(value, target, acc)?;
                     } else {
                         acc.saw_let_binding = true;
                         let e = self.lower_expr_expected(value, None)?;
@@ -1036,13 +1042,29 @@ impl<'a> LowerCtx<'a> {
                             "empty `return` is not permitted in `lk` declarations",
                         ));
                     };
-                    let exp = self.expected_goal_bvar(
+                    let mut exp = self.expected_goal_bvar(
                         decl_kind,
                         implements_closed,
                         formal_ret,
                         acc.in_body_goal_ty,
                         *span,
                     );
+                    if is_lk_call(v_ast, "qed")
+                        && let Expr::Call { args, .. } = v_ast
+                        && let Some(goal) = args.iter().find_map(|a| {
+                            if let CallArg::Pos(g) = a {
+                                Some(g)
+                            } else {
+                                None
+                            }
+                        })
+                        && exp.is_none_or(|ty| matches!(self.env.exprs.kind(ty), ExprKind::Sort(_)))
+                    {
+                        let sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                        let goal_e = self.lower_expr_expected(goal, Some(sort))?;
+                        acc.final_assert_ty = Some(goal_e);
+                        exp = Some(goal_e);
+                    }
                     acc.final_val = Some(self.lower_expr_expected(v_ast, exp)?);
                 }
                 Stmt::Match {
@@ -1060,6 +1082,72 @@ impl<'a> LowerCtx<'a> {
                     acc.final_val = Some(self.lower_match_stmt(subject, arms, exp, *span)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn lower_have(
+        &mut self,
+        call: &Expr,
+        target: &str,
+        acc: &mut BodyAcc,
+    ) -> Result<(), CompileError> {
+        let Expr::Call { args, span, .. } = call else {
+            unreachable!()
+        };
+        let prop = args
+            .iter()
+            .find_map(|a| {
+                if let CallArg::Pos(e) = a {
+                    Some(e)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| span_err(*span, "`lk.have` expects a proposition"))?;
+        let sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+        let prop_e = self.lower_expr_expected(prop, Some(sort))?;
+        let proof = args
+            .iter()
+            .find_map(|a| match a {
+                CallArg::Kw { name, value } if name == "by" => Some(value),
+                _ => None,
+            })
+            .or_else(|| {
+                args.iter()
+                    .filter_map(|a| {
+                        if let CallArg::Pos(e) = a {
+                            Some(e)
+                        } else {
+                            None
+                        }
+                    })
+                    .nth(1)
+            });
+        let pf_e = if let Some(p) = proof {
+            self.lower_expr_expected(p, Some(prop_e))?
+        } else {
+            let mut result = None;
+            for solver in ["refl", "decide", "simp", "ring", "omega"] {
+                if let Ok(p) = self.invoke_solver(solver, &[], Some(prop_e), *span) {
+                    result = Some(p);
+                    break;
+                }
+            }
+            result.ok_or_else(|| {
+                span_err(*span, "no certifying solver proved `lk.have` proposition")
+            })?
+        };
+        let hid = intern_name_str(&mut self.env.names, 0, target);
+        acc.let_wrappers.push((hid, prop_e, pf_e));
+        acc.saw_let_binding = true;
+        self.push_binder(target.to_owned(), hid, BinderInfo::Default, prop_e);
+        self.using_dicts.push(UsingDict {
+            expr: self.env.exprs.mk_bvar(0),
+            def_depth: self.depth,
+        });
+        if let Some(frame) = self.binder_frames.last_mut() {
+            frame.let_val = Some(pf_e);
         }
         Ok(())
     }

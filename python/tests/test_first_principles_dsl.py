@@ -26,7 +26,13 @@ def h_ufreq_card(
 class FirstPrinciplesDslTests(unittest.TestCase):
     def test_public_sdk_modules_contain_zero_any(self) -> None:
         root = Path(__file__).parents[1] / "leanker"
-        for name in ("__init__.py", "carriers.py", "proof.py", "experimental.py"):
+        for name in (
+            "__init__.py",
+            "carriers.py",
+            "proof.py",
+            "experimental.py",
+            "env.py",
+        ):
             tree = ast.parse((root / name).read_text())
             for node in ast.walk(tree):
                 self.assertFalse(
@@ -37,6 +43,11 @@ class FirstPrinciplesDslTests(unittest.TestCase):
                     isinstance(node, ast.alias) and node.name == "Any",
                     f"{name} contains alias(name='Any')",
                 )
+
+    def test_env_symbol_call(self) -> None:
+        from leanker.env import Sym
+
+        self.assertIsInstance(Sym("Nat.add")(1, 2), Sym)
 
     def test_finite_depth_collapse_model(self) -> None:
         keys = lk.finset(i for i in lk.Fin(4))

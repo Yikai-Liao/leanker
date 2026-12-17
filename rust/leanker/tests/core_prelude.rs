@@ -3,7 +3,7 @@
 //! Kernel checks for the core logic and equality prelude.
 
 use leanker::io::prelude::build_core_prelude;
-use leanker::syntax::{LEVEL_ONE, lookup_dotted_name};
+use leanker::syntax::{LEVEL_ONE, LEVEL_ZERO, lookup_dotted_name};
 use leanker::{BinderInfo, add_theorem_checked};
 
 fn id(env: &mut leanker::Environment, s: &str) -> u32 {
@@ -32,6 +32,14 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         "Decidable",
         "Nat.add",
         "Nat.mul",
+        "Option",
+        "Option.none",
+        "Option.some",
+        "Prod",
+        "Prod.mk",
+        "List",
+        "List.nil",
+        "List.cons",
     ] {
         let name = lookup_dotted_name(&env.names, ty).expect("interned type");
         assert!(env.contains(name), "missing {ty}");
@@ -75,6 +83,37 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         .mk_app_many(intro, &[true_c, true_c, true_intro, true_intro]);
     let theorem = id(&mut env, "test_and_intro");
     add_theorem_checked(&mut env, theorem, vec![], and_ty, and_proof).unwrap();
+
+    let option = c(&mut env, "Option", &[LEVEL_ZERO]);
+    let option_nat = env.exprs.mk_app(option, nat);
+    let some = c(&mut env, "Option.some", &[LEVEL_ZERO]);
+    let some_nat_zero = env.exprs.mk_app_many(some, &[nat, zero]);
+    let theorem = id(&mut env, "test_option_some");
+    let proof = env.exprs.mk_app_many(refl, &[option_nat, some_nat_zero]);
+    let proposition = env
+        .exprs
+        .mk_app_many(eq, &[option_nat, some_nat_zero, some_nat_zero]);
+    add_theorem_checked(&mut env, theorem, vec![], proposition, proof).unwrap();
+
+    let prod = c(&mut env, "Prod", &[LEVEL_ZERO, LEVEL_ZERO]);
+    let prod_nat = env.exprs.mk_app_many(prod, &[nat, nat]);
+    let prod_mk = c(&mut env, "Prod.mk", &[LEVEL_ZERO, LEVEL_ZERO]);
+    let pair = env.exprs.mk_app_many(prod_mk, &[nat, nat, zero, zero]);
+    let theorem = id(&mut env, "test_prod_mk");
+    let proof = env.exprs.mk_app_many(refl, &[prod_nat, pair]);
+    let proposition = env.exprs.mk_app_many(eq, &[prod_nat, pair, pair]);
+    add_theorem_checked(&mut env, theorem, vec![], proposition, proof).unwrap();
+
+    let list = c(&mut env, "List", &[LEVEL_ZERO]);
+    let list_nat = env.exprs.mk_app(list, nat);
+    let nil = c(&mut env, "List.nil", &[LEVEL_ZERO]);
+    let cons = c(&mut env, "List.cons", &[LEVEL_ZERO]);
+    let tail = env.exprs.mk_app(nil, nat);
+    let values = env.exprs.mk_app_many(cons, &[nat, zero, tail]);
+    let theorem = id(&mut env, "test_list_cons");
+    let proof = env.exprs.mk_app_many(refl, &[list_nat, values]);
+    let proposition = env.exprs.mk_app_many(eq, &[list_nat, values, values]);
+    add_theorem_checked(&mut env, theorem, vec![], proposition, proof).unwrap();
 
     let false_c = c(&mut env, "False", &[]);
     let not = c(&mut env, "Not", &[]);

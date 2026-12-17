@@ -59,9 +59,9 @@ class FirstPrinciplesDslTests(unittest.TestCase):
         self.assertEqual((keys & frequent).card, lk.Nat(2))
         self.assertTrue(lk.forall(i.value < 4 for i in keys))
         self.assertTrue(lk.exists(i.value == 2 for i in keys))
-        self.assertEqual(
+        self.assertIsInstance(
             lk.calc(lk.Rat(0), ("<=", half, lk.refl()), ("<=", weighted, lk.refl())),
-            weighted,
+            lk.Proof,
         )
         self.assertEqual(lk.double_count(model="DepthCollapse").name, "double_count")
         pins = (lk.FinVal(0), lk.FinVal(0), lk.FinVal(1), lk.FinVal(2))

@@ -131,9 +131,14 @@ def ensures(goal: Prop) -> None:
         raise _counterexample("ensures goal is false", (goal,))
 
 
+def _as_proof(by: Proof | _Hint | None) -> Proof | None:
+    return Proof(by.name) if isinstance(by, _Hint) else by
+
+
 def have(
-    prop_or_fn: Prop | Callable[P, Proof], *, by: Proof | None = None
+    prop_or_fn: Prop | Callable[P, Proof], *, by: Proof | _Hint | None = None
 ) -> Proof | Callable[P, Proof]:
+    by = _as_proof(by)
     if callable(prop_or_fn) and by is None:
         fn = prop_or_fn
 
@@ -171,6 +176,12 @@ def _counterexample(message: str, props: Iterable[Prop]) -> AssertionError:
 
 
 def obtain(hex_or_pair: object) -> tuple[object, Proof]:
+    if (
+        isinstance(hex_or_pair, Proof)
+        and hex_or_pair.facts
+        and isinstance(hex_or_pair.facts[0], WitnessedProp)
+    ):
+        hex_or_pair = hex_or_pair.facts[0]
     if isinstance(hex_or_pair, WitnessedProp):
         if not hex_or_pair.truth:
             from . import CounterexampleError
@@ -195,7 +206,7 @@ def obtain(hex_or_pair: object) -> tuple[object, Proof]:
     return hex_or_pair, Proof("obtain", (cast(Prop, hex_or_pair),))
 
 
-def calc(start: T, *steps: tuple[str, T, object]) -> T:
+def calc(start: T, *steps: tuple[str, T, object]) -> Proof:
     current = start
     for step in steps:
         if len(step) < 2:
@@ -214,14 +225,15 @@ def calc(start: T, *steps: tuple[str, T, object]) -> T:
         if not ok:
             raise AssertionError(f"calc step failed: {current!r} {relation} {rhs!r}")
         current = rhs
-    return current
+    return Proof("calc")
 
 
 def induct(n: Nat | int, start: int = 0) -> range:
     return range(start, int(n) + 1)
 
 
-def qed(goal: Prop | None = None, *, by: Proof | None = None) -> Proof:
+def qed(goal: Prop | None = None, *, by: Proof | _Hint | None = None) -> Proof:
+    by = _as_proof(by)
     if goal is not None:
         ensures(goal)
     return by if by is not None else Proof("qed")

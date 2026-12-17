@@ -157,7 +157,13 @@ impl<'a> LowerCtx<'a> {
         expected_ty: Option<ExprId>,
     ) -> Result<ExprId, CompileError> {
         match ast {
-            Expr::Ident(name, sp) => self.resolve_ident(name, *sp),
+            Expr::Ident(name, sp) => {
+                if name == "Proof" {
+                    Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO))
+                } else {
+                    self.resolve_ident(name, *sp)
+                }
+            }
             Expr::BoolLit(b, _) => {
                 let cname = if *b { "Bool.true" } else { "Bool.false" };
                 self.mk_const_dotted(cname, &[])
@@ -178,7 +184,9 @@ impl<'a> LowerCtx<'a> {
             Expr::Attr { base, attr, span } => {
                 if let Some(tag) = lk_attr_name(ast) {
                     return match tag {
-                        "prop" | "Prop" => Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO)),
+                        "prop" | "Prop" | "Proof" => {
+                            Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO))
+                        }
                         "Type" | "type_" => Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ONE)),
                         "nat" | "Nat" => self.mk_const_dotted("Nat", &[]),
                         "int" | "Int" | "int_" => self.mk_const_dotted("Int", &[]),

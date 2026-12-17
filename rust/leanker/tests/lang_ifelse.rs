@@ -16,6 +16,9 @@ import leanker as lk
 def choose(flag: Bool) -> lk.Nat:
     return 7 if flag else 3
 
+def choose_py_bool(flag: bool) -> lk.Nat:
+    return 7 if flag else 3
+
 @lk.theorem
 def choose_true():
     assert choose(Bool.true) == 7, lk.refl()
@@ -23,6 +26,10 @@ def choose_true():
 @lk.theorem
 def choose_false():
     assert choose(Bool.false) == 3, lk.refl()
+
+@lk.theorem
+def choose_py_bool_true():
+    assert choose_py_bool(True) == 7, lk.refl()
 "#,
     )
     .unwrap();

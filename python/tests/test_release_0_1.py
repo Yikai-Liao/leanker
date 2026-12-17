@@ -108,6 +108,33 @@ class ReleaseTests(unittest.TestCase):
                 0,
             )
 
+    def test_macos_wheel_tags(self) -> None:
+        pep517_path = Path(__file__).resolve().parents[1] / "_pep517.py"
+        spec = importlib.util.spec_from_file_location("_pep517_tag_check", pep517_path)
+        if spec is None or spec.loader is None:
+            self.fail("unable to load _pep517 module")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = (
+            (None, "arm64", "macosx_11_0_arm64"),
+            (None, "x86_64", "macosx_11_0_x86_64"),
+            ("15.8", "x86_64", "macosx_15_0_x86_64"),
+            ("26.7", "arm64", "macosx_26_0_arm64"),
+            ("10.15", "x86_64", "macosx_10_15_x86_64"),
+        )
+        for target, machine, expected in cases:
+            with (
+                self.subTest(target=target, machine=machine),
+                patch.object(mod.sys, "platform", "darwin"),
+                patch.object(mod.platform, "machine", return_value=machine),
+                patch.dict(
+                    mod.os.environ,
+                    {} if target is None else {"MACOSX_DEPLOYMENT_TARGET": target},
+                    clear=True,
+                ),
+            ):
+                self.assertEqual(mod._tag(), expected)
+
     def test_sdist_contents(self) -> None:
         pep517_path = Path(__file__).resolve().parents[1] / "_pep517.py"
         if not pep517_path.exists():

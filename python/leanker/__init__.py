@@ -121,6 +121,7 @@ __all__ = [
     "theorem",
     "todo",
     "verify",
+    "verify_vectors",
 ]
 
 
@@ -292,6 +293,28 @@ def verify(sources: Sequence[str | Path], **options: object) -> dict[str, Any]:
     if not result.get("ok", False):
         raise VerifyError(json.dumps(result))
     return result
+
+
+def verify_vectors(
+    assertions: Sequence[str],
+    *,
+    source: str | Path | None = None,
+    inline_source: str | None = None,
+) -> VectorReport:
+    payload: dict[str, Any] = {
+        "cmd": "verify_vectors",
+        "assertions": list(assertions),
+    }
+    if source is not None:
+        payload["source"] = str(source)
+    if inline_source is not None:
+        payload["inline_source"] = inline_source
+    res = run_cmd(payload)
+    _raise_response(res)
+    return VectorReport(
+        checked=int(res["checked"]),
+        assurance_level=str(res["assurance_level"]),
+    )
 
 
 class Session:

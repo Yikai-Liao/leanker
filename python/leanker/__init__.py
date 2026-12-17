@@ -8,10 +8,9 @@ import ctypes
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from .carriers import (
     U64,
@@ -60,6 +59,12 @@ from .proof import (
     theorem,
     todo,
 )
+
+type JsonValue = (
+    None | bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue]
+)
+type JsonObject = dict[str, JsonValue]
+
 
 __all__ = [
     "U64",
@@ -162,15 +167,6 @@ _ERROR_TYPES: dict[str, type[LeankerError]] = {
 }
 
 
-class _RawNamespace:
-    def __getattr__(self, name: str) -> Any:
-        def raw(*args: object, **kwargs: object) -> Formula:
-            _ = (args, kwargs)
-            return Formula(name)
-
-        return raw
-
-
 @dataclass(frozen=True)
 class GoalHole:
     line: int
@@ -185,7 +181,7 @@ class CheckReport:
     constants: int = 0
     declarations: tuple[str, ...] = ()
     holes: tuple[GoalHole, ...] = ()
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: JsonObject = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -194,7 +190,7 @@ class VerificationReport:
     declarations: tuple[str, ...] = ()
     axioms: tuple[str, ...] = ()
     elapsed_ms: float = 0.0
-    raw: dict[str, Any] = field(default_factory=dict)
+    raw: JsonObject = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -203,7 +199,13 @@ class VectorReport:
     assurance_level: str
 
 
-def _raise_response(res: dict[str, Any]) -> None:
+def _json_int(value: JsonValue) -> int:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    raise VerifyError(f"expected integer response value, got {value!r}")
+
+
+def _raise_response(res: JsonObject) -> None:
     if res.get("ok") is False:
         kind = str(res.get("error_kind", "engine_internal"))
         raise _ERROR_TYPES.get(kind, EngineInternalError)(str(res.get("error", res)))
@@ -249,7 +251,7 @@ def _get_lib() -> ctypes.CDLL:
     return _lib_cache[0]
 
 
-def run_cmd(payload: dict[str, Any]) -> dict[str, Any]:
+def run_cmd(payload: JsonObject) -> JsonObject:
     raw = json.dumps(payload, separators=(",", ":")).encode()
     lib = _get_lib()
     length = ctypes.c_size_t()
@@ -260,7 +262,7 @@ def run_cmd(payload: dict[str, Any]) -> dict[str, Any]:
         response = ctypes.string_at(ptr, length.value)
     finally:
         lib.lk_free_buf(ptr, length.value)
-    result: dict[str, Any] = json.loads(response.decode())
+    result: JsonObject = json.loads(response.decode())
     return result
 
 
@@ -270,8 +272,8 @@ def check(
     inline_sources: Sequence[str] | None = None,
     foundation_ndjson: str | Path | None = None,
     withhold: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    request: dict[str, Any] = {"cmd": "check"}
+) -> JsonObject:
+    request: JsonObject = {"cmd": "check"}
     if sources:
         request["sources"] = [str(x) for x in sources]
     if inline_sources:
@@ -283,8 +285,8 @@ def check(
     return run_cmd(request)
 
 
-def verify(sources: Sequence[str | Path], **options: object) -> dict[str, Any]:
-    request: dict[str, Any] = {
+def verify(sources: Sequence[str | Path], **options: JsonValue) -> JsonObject:
+    request: JsonObject = {
         "cmd": "verify",
         "sources": [str(x) for x in sources],
         **options,
@@ -301,7 +303,7 @@ def verify_vectors(
     source: str | Path | None = None,
     inline_source: str | None = None,
 ) -> VectorReport:
-    payload: dict[str, Any] = {
+    payload: JsonObject = {
         "cmd": "verify_vectors",
         "assertions": list(assertions),
     }
@@ -312,7 +314,7 @@ def verify_vectors(
     res = run_cmd(payload)
     _raise_response(res)
     return VectorReport(
-        checked=int(res["checked"]),
+        checked=_json_int(res["checked"]),
         assurance_level=str(res["assurance_level"]),
     )
 
@@ -335,7 +337,7 @@ class Session:
             }
         )
         _raise_response(result)
-        self.session_id = int(result["session_id"])
+        self.session_id = _json_int(result["session_id"])
 
     def close(self) -> None:
         result = run_cmd({"cmd": "session_close", "session_id": self.session_id})
@@ -363,7 +365,7 @@ class ClaimSet:
         )
         self.require = list(require)
 
-    def verify(self, **options: object) -> dict[str, Any]:
+    def verify(self, **options: JsonValue) -> JsonObject:
         return run_cmd(
             {
                 "cmd": "audit_claims",

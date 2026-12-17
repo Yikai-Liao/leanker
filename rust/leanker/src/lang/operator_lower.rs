@@ -251,12 +251,12 @@ impl<'a> LowerCtx<'a> {
                 let rhs = self.lower_expr_expected(rhs_ast, Some(nat_ty))?;
                 let u_sort = self.infer_sort_bvar(ty, sp)?;
                 let u_ty = pred_level(&self.env.levels, u_sort);
-                let pow_cls = self.mk_const_dotted("Pow", &[u_ty, LEVEL_ZERO])?;
-                let pow_target = self.env.exprs.mk_app_many(pow_cls, &[ty, nat_ty]);
-                if let (Ok(hpow), Ok(ih)) = (
+                if let (Ok(pow_cls), Ok(hpow), Ok(ih)) = (
+                    self.mk_const_dotted("Pow", &[u_ty, LEVEL_ZERO]),
                     self.mk_const_dotted("HPow.hPow", &[u_ty, LEVEL_ZERO, u_ty]),
                     self.mk_const_dotted("instHPow", &[u_ty, LEVEL_ZERO]),
                 ) && let Ok(pinst) = self.run_in_open_tc(|sess, using_dicts, cur_depth| {
+                    let pow_target = sess.tc.exprs.mk_app_many(pow_cls, &[ty, nat_ty]);
                     let t_open = sess.open_bvars(pow_target);
                     let io = resolve_instance_open(sess, using_dicts, cur_depth, t_open, sp)?;
                     Ok::<_, CompileError>(sess.close_to_bvars(io))

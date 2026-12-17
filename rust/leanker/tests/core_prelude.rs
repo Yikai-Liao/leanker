@@ -35,6 +35,13 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         "Nat.pred",
         "Nat.sub",
         "Nat.beq",
+        "Nat.pow",
+        "Nat.ble",
+        "Nat.blt",
+        "Nat.le",
+        "Nat.lt",
+        "Nat.succ_le_of_lt",
+        "Nat.lt_of_succ_le",
         "Option",
         "Option.none",
         "Option.some",
@@ -149,4 +156,21 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
     let not_proof = env.exprs.mk_lam(0, BinderInfo::Default, false_c, b0);
     let theorem = id(&mut env, "test_not");
     add_theorem_checked(&mut env, theorem, vec![], not_ty, not_proof).unwrap();
+
+    for source in [
+        "@lk.theorem\ndef pow_five() -> lk.Proof:\n    lk.ensures(2 ** 5 == 32)\n    return lk.qed()\n",
+        "@lk.theorem\ndef pow_compare() -> lk.Proof:\n    lk.ensures(3 * 5 + 4 < 2 ** 5)\n    return lk.qed()\n",
+        "@lk.theorem\ndef pow_compare_large() -> lk.Proof:\n    lk.ensures(3 * (5 + 1) + 2 ** 3 < 2 ** (3 + 5))\n    return lk.qed()\n",
+        "@lk.theorem\ndef le_four_five() -> lk.Proof:\n    lk.ensures(4 <= 5)\n    return lk.qed()\n",
+        "@lk.theorem\ndef le_five_five() -> lk.Proof:\n    lk.ensures(5 <= 5)\n    return lk.qed()\n",
+    ] {
+        leanker::lang::compile_module(&mut env, source).expect("computable Nat order theorem");
+    }
+    assert!(
+        leanker::lang::compile_module(
+            &mut env,
+            "@lk.theorem\ndef false_lt() -> lk.Proof:\n    lk.ensures(32 < 19)\n    return lk.qed()\n",
+        )
+        .is_err()
+    );
 }

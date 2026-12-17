@@ -11,6 +11,7 @@ pub mod equiv;
 pub mod lift;
 mod lift_parse;
 pub mod mangle;
+mod nat_order;
 pub mod prelude;
 pub mod resugar;
 /// Kernel-verified computational vector checks.

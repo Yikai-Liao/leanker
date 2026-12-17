@@ -7,12 +7,13 @@ from __future__ import annotations
 import builtins
 import functools
 import operator
+import types
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import ParamSpec, TypeVar, cast
+from typing import ParamSpec, TypeVar, cast, overload
 
-from .carriers import Finset, Formula, Int, Nat, Proof, Prop, Rat
+from .carriers import Finset, Formula, Int, Nat, Proof, Prop, Rat, WitnessedProp
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -23,12 +24,46 @@ def _truth(value: Prop) -> bool:
     return value if isinstance(value, bool) else bool(value)
 
 
-def forall(gen: Iterable[Prop]) -> bool:
-    return all(_truth(x) for x in gen)
+def _bindings(it: object) -> dict[str, object]:
+    if isinstance(it, types.GeneratorType) and it.gi_frame is not None:
+        return {k: v for k, v in it.gi_frame.f_locals.items() if not k.startswith(".")}
+    return {}
 
 
-def exists(gen: Iterable[Prop]) -> bool:
-    return any(_truth(x) for x in gen)
+def forall(gen: Iterable[Prop]) -> WitnessedProp:
+    it = iter(gen)
+    for item in it:
+        if not _truth(item):
+            bindings = (
+                dict(item.bindings)
+                if isinstance(item, WitnessedProp)
+                else _bindings(it)
+            )
+            return WitnessedProp(False, next(iter(bindings.values()), None), bindings)
+    return WitnessedProp(True)
+
+
+@overload
+def exists(gen_or_domain: Iterable[Prop], /) -> WitnessedProp: ...
+
+
+@overload
+def exists(
+    gen_or_domain: Iterable[T], pred: Callable[[T], Prop], /
+) -> WitnessedProp: ...
+
+
+def exists(
+    gen_or_domain: Iterable[object], pred: Callable[..., Prop] | None = None
+) -> WitnessedProp:
+    it = iter(gen_or_domain)
+    for item in it:
+        result = pred(item) if pred is not None else cast(Prop, item)
+        if _truth(result):
+            bindings = _bindings(it)
+            witness = item if pred is not None else next(iter(bindings.values()), None)
+            return WitnessedProp(True, witness, bindings)
+    return WitnessedProp(False)
 
 
 def finset(gen: Iterable[T]) -> Finset[T]:
@@ -87,13 +122,13 @@ def theorem(fn: Callable[P, Proof]) -> Callable[P, Proof]:
 def given(*hyps: Prop, **named: Prop) -> Proof:
     facts = tuple(hyps) + tuple(named.values())
     if not all(_truth(x) for x in facts):
-        raise AssertionError("given hypothesis is false")
+        raise _counterexample("given hypothesis is false", facts)
     return Proof("given", facts)
 
 
 def ensures(goal: Prop) -> None:
     if not _truth(goal):
-        raise AssertionError("ensures goal is false")
+        raise _counterexample("ensures goal is false", (goal,))
 
 
 def have(
@@ -112,12 +147,52 @@ def have(
         return checked
     prop = cast(Prop, prop_or_fn)
     if not _truth(prop):
-        raise AssertionError("have proposition is false")
+        raise _counterexample("have proposition is false", (prop,))
     return Proof("have", (prop,) + (() if by is None else by.facts))
 
 
-def obtain(witness_or_fact: T) -> T:
-    return witness_or_fact
+def _counterexample(message: str, props: Iterable[Prop]) -> AssertionError:
+    from . import CounterexampleError
+
+    prop = next(
+        (
+            x
+            for x in props
+            if isinstance(x, WitnessedProp) and not x.truth and x.bindings
+        ),
+        None,
+    )
+    if isinstance(prop, WitnessedProp):
+        return CounterexampleError(
+            f"{message}; counterexample: {dict(prop.bindings)!r}",
+            counterexample=prop.bindings,
+        )
+    return AssertionError(message)
+
+
+def obtain(hex_or_pair: object) -> tuple[object, Proof]:
+    if isinstance(hex_or_pair, WitnessedProp):
+        if not hex_or_pair.truth:
+            from . import CounterexampleError
+
+            raise CounterexampleError(
+                "existential witness does not exist",
+                counterexample=hex_or_pair.bindings,
+            )
+        return hex_or_pair.witness, Proof("obtain", (hex_or_pair,))
+    if (
+        isinstance(hex_or_pair, tuple)
+        and len(hex_or_pair) == 2
+        and isinstance(hex_or_pair[1], Proof)
+    ):
+        return hex_or_pair
+    if hex_or_pair is False:
+        from . import CounterexampleError
+
+        raise CounterexampleError(
+            "existential witness does not exist", counterexample={}
+        )
+    return hex_or_pair, Proof("obtain", (cast(Prop, hex_or_pair),))
 
 
 def calc(start: T, *steps: tuple[str, T, object]) -> T:

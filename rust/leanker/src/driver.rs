@@ -4,7 +4,6 @@
 //! backed by `Environment` `EnvMark` rollback.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,6 +36,7 @@ struct VerifierSession {
     base_axiom_names: Vec<String>,
     base_axioms_len: usize,
     const_axiom_masks: HashMap<NameId, u32>,
+    allowed_axioms: Option<Vec<String>>,
 }
 
 impl VerifierSession {
@@ -82,6 +82,7 @@ struct DriverReq {
     oracle_oleans: Vec<String>,
     check_withheld_equiv: bool,
     session_id: Option<u64>,
+    allowed_axioms: Option<Vec<String>>,
 }
 
 /// Executes a UTF-8 JSON command (`"check"`, `"verify"`, `"lift"`, or `"stubgen"`)
@@ -91,7 +92,7 @@ pub fn run_json_cmd(req_json: &str) -> String {
         Ok(json) => json,
         Err(err) => format!(
             "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
-            json_str(if err.contains("session") {
+            session::json_str(if err.contains("session") {
                 "engine_internal"
             } else if err.starts_with("policy_violation:") {
                 "policy_violation"
@@ -103,7 +104,7 @@ pub fn run_json_cmd(req_json: &str) -> String {
             } else {
                 "proof_rejected"
             }),
-            json_str(&err)
+            session::json_str(&err)
         ),
     }
 }
@@ -124,6 +125,7 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
         oracle_oleans: Vec::new(),
         check_withheld_equiv: false,
         session_id: None,
+        allowed_axioms: None,
     };
     cur.read_object(|k, c| match k {
         "cmd" => {
@@ -173,6 +175,16 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
             req.oracle_oleans.push(c2.read_str()?.as_str().to_owned());
             Ok(())
         }),
+        "allowed_axioms" => {
+            req.allowed_axioms = Some(Vec::new());
+            c.read_array(|c2| {
+                req.allowed_axioms
+                    .as_mut()
+                    .unwrap()
+                    .push(c2.read_str()?.as_str().to_owned());
+                Ok(())
+            })
+        }
         "session_id" => {
             req.session_id = Some(c.read_u64()?);
             Ok(())
@@ -192,7 +204,10 @@ fn parse_req(req_json: &str) -> Result<DriverReq, String> {
     Ok(req)
 }
 
-fn build_session(key: SessionKey) -> Result<(VerifierSession, f64), String> {
+fn build_session(
+    key: SessionKey,
+    allowed_axioms: Option<Vec<String>>,
+) -> Result<(VerifierSession, f64), String> {
     let t_load = Instant::now();
     let (mut env, extracted, base_axiom_names, const_axiom_masks) =
         if let Some(ref fpath) = key.foundation_ndjson {
@@ -218,16 +233,22 @@ fn build_session(key: SessionKey) -> Result<(VerifierSession, f64), String> {
         base_axiom_names,
         base_axioms_len,
         const_axiom_masks,
+        allowed_axioms,
     };
     Ok((sess, t_load.elapsed().as_secs_f64() * 1000.0))
 }
 
-fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String> {
+fn acquire_session(
+    key: SessionKey,
+    allowed_axioms: Option<Vec<String>>,
+) -> Result<(SessionLease, bool, f64), String> {
     let t_load = Instant::now();
     if let Ok(mut guard) = CACHED_SESSION.lock()
         && let Some(cached) = guard.take()
     {
         if cached.key == key {
+            let mut cached = cached;
+            cached.allowed_axioms = allowed_axioms;
             let ms = t_load.elapsed().as_secs_f64() * 1000.0;
             return Ok((
                 SessionLease {
@@ -241,7 +262,7 @@ fn acquire_session(key: SessionKey) -> Result<(SessionLease, bool, f64), String>
         drop(cached);
     }
 
-    let (sess, load_ms) = build_session(key)?;
+    let (sess, load_ms) = build_session(key, allowed_axioms)?;
     Ok((
         SessionLease {
             sess: Some(sess),
@@ -265,7 +286,7 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         withhold: req.withhold.clone(),
     };
     if req.cmd == "session_open" {
-        return session::open(build_session(key)?.0);
+        return session::open(build_session(key, req.allowed_axioms.clone())?.0);
     }
     if req.cmd == "session_close" {
         return session::close(req.session_id);
@@ -281,7 +302,7 @@ fn run_inner(req_json: &str) -> Result<String, String> {
             0.0,
         )
     } else {
-        acquire_session(key)?
+        acquire_session(key, req.allowed_axioms.clone())?
     };
     let s = lease.sess.as_mut().expect("active session");
 
@@ -373,6 +394,14 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         compiled_all.extend(rep.compiled_constants);
         compiled_decls_all.extend(rep.compiled_decls);
     }
+    if req.cmd != "check" {
+        session::validate_allowed_axioms(
+            s.allowed_axioms.as_ref(),
+            req.allowed_axioms.as_ref(),
+            &s.env.axiom_names(),
+            &run_axiom_names,
+        )?;
+    }
     let compile_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
 
     let mut audit_json = String::from("null");
@@ -395,11 +424,15 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         audit_ms += t_aud.elapsed().as_secs_f64() * 1000.0;
         overall_ok &= rep.ok;
 
-        let verified_arr = fmt_str_array(&rep.verified_theorems);
-        let viol_arr = fmt_str_array(&rep.violations);
+        let verified_arr = session::fmt_str_array(&rep.verified_theorems);
+        let viol_arr = session::fmt_str_array(&rep.violations);
         let mut fp_entries = Vec::new();
         for (thm, axs) in &rep.axiom_footprints {
-            fp_entries.push(format!("{}:{}", json_str(thm), fmt_str_array(axs)));
+            fp_entries.push(format!(
+                "{}:{}",
+                session::json_str(thm),
+                session::fmt_str_array(axs)
+            ));
         }
         audit_json = format!(
             "{{\"ok\":{},\"verifiedTheorems\":{verified_arr},\"axiomFootprints\":{{{}}},\"violations\":{viol_arr}}}",
@@ -431,8 +464,8 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         for c in &eq_rep.decl_certs {
             cert_strs.push(format!(
                 "{{\"name\":{},\"kind\":{},\"typeDefEq\":{},\"valueDefEq\":{},\"typeAlphaEq\":{},\"valueAlphaEq\":{},\"exactExprIdEq\":{}}}",
-                json_str(&c.name),
-                json_str(&c.kind),
+                session::json_str(&c.name),
+                session::json_str(&c.kind),
                 c.type_def_eq,
                 c.value_def_eq,
                 c.type_alpha_eq,
@@ -443,40 +476,15 @@ fn run_inner(req_json: &str) -> Result<String, String> {
         olean_equiv_json = format!(
             "{{\"ok\":{},\"verifiedBinaryOleanDecls\":{},\"declCerts\":[{}],\"violations\":{}}}",
             eq_rep.ok,
-            fmt_str_array(&eq_rep.verified_binary_olean_decls),
+            session::fmt_str_array(&eq_rep.verified_binary_olean_decls),
             cert_strs.join(","),
-            fmt_str_array(&eq_rep.violations)
+            session::fmt_str_array(&eq_rep.violations)
         );
     }
 
     Ok(format!(
         "{{\"ok\":{},\"sessionHit\":{session_hit},\"hasTodoHoles\":{has_todo_holes},\"compiledConstants\":{},\"liftedDecls\":{lifted_decls},\"liftedLines\":{lifted_lines},\"loadMs\":{load_ms:.2},\"liftMs\":{lift_ms:.2},\"compileMs\":{compile_ms:.2},\"auditMs\":{audit_ms:.2},\"audit\":{audit_json},\"oleanEquiv\":{olean_equiv_json}}}",
         if overall_ok { "true" } else { "false" },
-        fmt_str_array(&compiled_all)
+        session::fmt_str_array(&compiled_all)
     ))
-}
-
-fn json_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn fmt_str_array(items: &[String]) -> String {
-    let inner: Vec<String> = items.iter().map(|s| json_str(s)).collect();
-    format!("[{}]", inner.join(","))
 }

@@ -6,6 +6,7 @@
 //! 21 kernel `TypeChecker` caches across scopes) and returns an explicit CIC proof [`ExprId`]
 //! verified directly by `TypeChecker` with zero trusted-axiom shortcuts.
 
+pub mod decide;
 pub mod linarith;
 pub mod ring;
 pub mod simp;
@@ -13,14 +14,13 @@ pub mod simp;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::env::Environment;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view,
-    lookup_dotted_name,
 };
 use crate::tc::ScopedTcSession;
 
+pub use decide::prove_decide;
 pub use linarith::prove_linarith;
 pub use ring::prove_ring;
 pub use simp::prove_simp;
@@ -76,62 +76,7 @@ pub fn prove_refl(tc: &mut ScopedTcSession<'_>, goal_bvar: ExprId) -> Result<Exp
     Ok(tc.close_to_bvars(pf_open))
 }
 
-pub(crate) fn open_hyps(tc: &mut ScopedTcSession<'_>, hyps: &[HypEntry]) -> Vec<HypEntry> {
-    hyps.iter()
-        .map(|h| HypEntry {
-            name: h.name,
-            expr: tc.open_bvars(h.expr),
-            ty: tc.open_bvars(h.ty),
-        })
-        .collect()
-}
-
-pub(crate) fn lookup_const(env: &Environment, dotted: &str) -> Option<NameId> {
-    let id = lookup_dotted_name(&env.names, dotted)?;
-    env.contains(id).then_some(id)
-}
-
-pub(crate) fn mk_const_open(
-    tc: &mut ScopedTcSession<'_>,
-    dotted: &str,
-    us: &[LevelId],
-) -> Result<ExprId, SolveError> {
-    let id = lookup_const(tc.tc.env, dotted)
-        .ok_or_else(|| SolveError::new(format!("missing kernel constant `{dotted}`")))?;
-    Ok(tc.tc.mk_const(id, us))
-}
-
-pub(crate) fn as_eq_open(
-    tc: &mut ScopedTcSession<'_>,
-    e_open: ExprId,
-) -> Option<(LevelId, ExprId, ExprId, ExprId)> {
-    if let Some(t) = match_eq_raw(tc, e_open) {
-        return Some(t);
-    }
-    let w = tc.whnf_open(e_open).ok()?;
-    match_eq_raw(tc, w)
-}
-
-fn match_eq_raw(
-    tc: &mut ScopedTcSession<'_>,
-    e: ExprId,
-) -> Option<(LevelId, ExprId, ExprId, ExprId)> {
-    let mut args = Vec::new();
-    let head = tc.tc.exprs.unfold_apps(e, &mut args);
-    if args.len() != 3 {
-        return None;
-    }
-    let ExprKind::Const(cname, sl) = tc.tc.exprs.kind(head) else {
-        return None;
-    };
-    if lookup_const(tc.tc.env, "Eq") != Some(cname) {
-        return None;
-    }
-    let &[u] = tc.tc.exprs.level_slice(sl) else {
-        return None;
-    };
-    Some((u, args[0], args[1], args[2]))
-}
+pub(crate) use decide::{as_eq_open, lookup_const, mk_const_open, open_hyps};
 
 pub(crate) fn mk_eq_app(
     tc: &mut ScopedTcSession<'_>,

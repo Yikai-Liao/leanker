@@ -965,7 +965,7 @@ impl Environment {
     }
 
     /// Inserts a newly verified [`ConstantInfo`], rejecting duplicate declarations.
-    pub fn insert(&mut self, mut info: ConstantInfo) -> Result<(), KernelError> {
+    pub(crate) fn insert(&mut self, mut info: ConstantInfo) -> Result<(), KernelError> {
         if self.contains(info.name) {
             return Err(KernelError::new(
                 Some(format_name(&self.names, info.name)),

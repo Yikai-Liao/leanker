@@ -378,7 +378,7 @@ impl ResugarLiftKernel {
                     reducibility: Reducibility::Regular(1),
                 },
             };
-            env.insert(info.clone()).expect("insert lift_fn");
+            leanker::add_decl_checked(&mut env, info.clone()).unwrap();
             decls.push(ExtractedDecl {
                 info,
                 value: Some(val),

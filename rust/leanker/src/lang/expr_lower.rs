@@ -241,6 +241,32 @@ impl<'a> LowerCtx<'a> {
                     "unsupported subscript expression",
                 ))
             }
+            Expr::IfExpr {
+                cond,
+                then_branch,
+                else_branch,
+                span,
+            } => {
+                let bool_ty = self.mk_const_dotted("Bool", &[])?;
+                let cond_e = self.lower_expr_expected(cond, Some(bool_ty))?;
+                let then_e = self.lower_expr_expected(then_branch, expected_ty)?;
+                let res_ty = match expected_ty {
+                    Some(ty) if !matches!(self.env.exprs.kind(ty), ExprKind::Sort(_)) => ty,
+                    _ => self.infer_type_bvar(then_e, *span)?,
+                };
+                let else_e = self.lower_expr_expected(else_branch, Some(res_ty))?;
+                let u = self.infer_sort_bvar(res_ty, *span)?;
+                let motive_body = self.env.exprs.lift_loose_bvars(res_ty, 0, 1);
+                let motive = self
+                    .env
+                    .exprs
+                    .mk_lam(0, BinderInfo::Default, bool_ty, motive_body);
+                let rec = self.mk_const_dotted("Bool.rec", &[u])?;
+                Ok(self
+                    .env
+                    .exprs
+                    .mk_app_many(rec, &[motive, else_e, then_e, cond_e]))
+            }
             Expr::Call { func, args, span } => self.lower_call(func, args, expected_ty, *span),
             Expr::Unary { op, operand, span } => self.lower_unary(*op, operand, expected_ty, *span),
             Expr::Binary { op, lhs, rhs, span } => {

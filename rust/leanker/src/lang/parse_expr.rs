@@ -7,17 +7,45 @@ use crate::lang::CompileError;
 use crate::lang::lexer::TokenKind;
 
 impl<'a> Parser<'a> {
+    pub(super) fn parse_gencomp(
+        &mut self,
+        body: Expr,
+        span: crate::lang::Span,
+    ) -> Result<Expr, CompileError> {
+        self.expect(&TokenKind::For)?;
+        let (var, _) = self.expect_ident()?;
+        self.expect(&TokenKind::In)?;
+        let domain = self.parse_bitor()?;
+        let guard = if matches!(self.peek_kind(), TokenKind::If) {
+            self.bump();
+            Some(Box::new(self.parse_or()?))
+        } else {
+            None
+        };
+        Ok(Expr::GenComp {
+            body: Box::new(body),
+            var,
+            domain: Box::new(domain),
+            guard,
+            span,
+        })
+    }
     pub(super) fn parse_expr(&mut self) -> Result<Expr, CompileError> {
         if matches!(self.peek_kind(), TokenKind::Lambda) {
             return self.parse_lambda();
         }
         let body = self.parse_or()?;
         if matches!(self.peek_kind(), TokenKind::If) {
-            let sp = self.bump().span;
-            return Err(CompileError::new(
-                Some(sp),
-                "conditional `if ... else ...` expressions are outside the static `lk` subset",
-            ));
+            let span = self.bump().span;
+            let cond = self.parse_or()?;
+            self.expect(&TokenKind::Else)?;
+            let else_branch = self.parse_expr()?;
+            return Ok(Expr::IfExpr {
+                cond: Box::new(cond),
+                then_branch: Box::new(body),
+                else_branch: Box::new(else_branch),
+                span,
+            });
         }
         Ok(body)
     }
@@ -370,8 +398,25 @@ impl<'a> Parser<'a> {
             TokenKind::LParen => {
                 self.bump();
                 let inner = self.parse_expr()?;
-                self.expect(&TokenKind::RParen)?;
-                Ok(inner)
+                if matches!(self.peek_kind(), TokenKind::For) {
+                    let comp = self.parse_gencomp(inner, sp)?;
+                    self.expect(&TokenKind::RParen)?;
+                    Ok(comp)
+                } else if matches!(self.peek_kind(), TokenKind::Comma) {
+                    let mut items = vec![inner];
+                    while matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                        if matches!(self.peek_kind(), TokenKind::RParen) {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect(&TokenKind::RParen)?;
+                    Ok(Expr::Tuple(items, sp))
+                } else {
+                    self.expect(&TokenKind::RParen)?;
+                    Ok(inner)
+                }
             }
             other => Err(CompileError::new(
                 Some(sp),

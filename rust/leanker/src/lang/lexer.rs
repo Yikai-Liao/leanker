@@ -28,6 +28,8 @@ pub(crate) enum TokenKind {
     Not,
     If,
     Else,
+    For,
+    In,
     Newline,
     Indent,
     Dedent,
@@ -297,6 +299,8 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                     "not" => TokenKind::Not,
                     "if" => TokenKind::If,
                     "else" => TokenKind::Else,
+                    "for" => TokenKind::For,
+                    "in" => TokenKind::In,
                     _ => TokenKind::Ident(word.to_owned()),
                 };
                 out.push(Token { kind, span: sp });

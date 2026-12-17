@@ -32,6 +32,9 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         "Decidable",
         "Nat.add",
         "Nat.mul",
+        "Nat.pred",
+        "Nat.sub",
+        "Nat.beq",
         "Option",
         "Option.none",
         "Option.some",
@@ -71,6 +74,30 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         let proof = env.exprs.mk_app_many(refl, &[nat, value]);
         let theorem = id(&mut env, name);
         add_theorem_checked(&mut env, theorem, vec![], eq_ty, proof).unwrap();
+    }
+
+    for (name, op, a, b, result) in [
+        ("test_nat_sub_5_2", "Nat.sub", five, two, three),
+        ("test_nat_sub_2_5", "Nat.sub", two, five, zero),
+    ] {
+        let op = c(&mut env, op, &[]);
+        let value = env.exprs.mk_app_many(op, &[a, b]);
+        let proposition = env.exprs.mk_app_many(eq, &[nat, value, result]);
+        let proof = env.exprs.mk_app_many(refl, &[nat, value]);
+        let theorem = id(&mut env, name);
+        add_theorem_checked(&mut env, theorem, vec![], proposition, proof).unwrap();
+    }
+    let bool_ty = c(&mut env, "Bool", &[]);
+    let beq = c(&mut env, "Nat.beq", &[]);
+    for (name, a, b, result) in [
+        ("test_nat_beq_2_2", two, two, c(&mut env, "Bool.true", &[])),
+        ("test_nat_beq_1_2", one, two, c(&mut env, "Bool.false", &[])),
+    ] {
+        let value = env.exprs.mk_app_many(beq, &[a, b]);
+        let proposition = env.exprs.mk_app_many(eq, &[bool_ty, value, result]);
+        let proof = env.exprs.mk_app_many(refl, &[bool_ty, value]);
+        let theorem = id(&mut env, name);
+        add_theorem_checked(&mut env, theorem, vec![], proposition, proof).unwrap();
     }
 
     let true_c = c(&mut env, "True", &[]);

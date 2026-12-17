@@ -48,13 +48,20 @@ def _metadata() -> bytes:
     ).encode()
 
 
+def _macos_target() -> str:
+    """Return the macOS deployment target used for native builds and tags."""
+    return os.environ.get("MACOSX_DEPLOYMENT_TARGET") or "11.0"
+
+
 def _tag() -> str:
     """Return the current platform's wheel platform tag."""
     machine = platform.machine()
     if sys.platform == "darwin":
-        version = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or platform.mac_ver()[0]
-        major, minor = version.split(".")[:2]
-        return f"macosx_{major}_{minor}_{machine}"
+        parts = _macos_target().split(".")
+        major = int(parts[0])
+        minor = 0 if major >= 11 else int(parts[1] if len(parts) > 1 else 0)
+        arch = "arm64" if machine.lower() in ("arm64", "aarch64") else "x86_64"
+        return f"macosx_{major}_{minor}_{arch}"
     if sys.platform == "win32":
         arch = machine.lower()
         return (
@@ -88,9 +95,13 @@ def build_wheel(
     _ = (config_settings, metadata_directory)
     project = _project()
     name, version = str(project["name"]), str(project["version"])
+    env = os.environ.copy()
+    if sys.platform == "darwin":
+        env.setdefault("MACOSX_DEPLOYMENT_TARGET", _macos_target())
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "-p", "leanker-ffi"],
         cwd=ROOT,
+        env=env,
         check=True,
     )
     ext = (

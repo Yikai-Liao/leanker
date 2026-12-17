@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use super::decl_meta::{parse_decl_meta_kwargs, reject_reserved_kernel_primitive};
 use crate::env::{
     ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Reducibility, Safety,
 };
@@ -13,7 +14,7 @@ use crate::io::lift::expr_axiom_mask;
 use crate::io::mangle::decode_name;
 use crate::lang::have_usage::expr_uses_bvar;
 use crate::lang::inductive::{InductiveRegistry, lower_struct_def, lower_type_union_def};
-use crate::lang::parser::{CallArg, Decorator, Expr, FnDef, Item, Module, Stmt};
+use crate::lang::parser::{CallArg, Expr, FnDef, Item, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
@@ -319,6 +320,7 @@ fn lower_fn_def(
         intern_dotted_name(&mut env.names, &fdef.name)
     };
     let export_str = format_name(&env.names, decl_name_id);
+    reject_reserved_kernel_primitive(env, decl_name_id, &export_str, fdef.span)?;
     if env.contains(decl_name_id) {
         return Err(span_err(
             fdef.span,
@@ -669,50 +671,6 @@ fn compute_regular_height(env: &Environment, root: ExprId) -> Reducibility {
         }
     }
     Reducibility::Regular(max_h.saturating_add(1))
-}
-
-fn parse_decl_meta_kwargs(
-    dec: &Decorator,
-    export_name: &mut Option<String>,
-    levels: &mut Vec<String>,
-    red: &mut Option<Reducibility>,
-    implements_ast: &mut Option<Expr>,
-) -> Result<(), CompileError> {
-    for arg in &dec.args {
-        if let CallArg::Kw { name, value } = arg {
-            match name.as_str() {
-                "export_name" => {
-                    if let Expr::StrLit(s, _) = value {
-                        *export_name = Some(s.clone());
-                    }
-                }
-                "levels" => {
-                    if let Expr::List(items, _) = value {
-                        for it in items {
-                            if let Expr::StrLit(s, _) = it {
-                                levels.push(s.clone());
-                            }
-                        }
-                    }
-                }
-                "reducibility" => match value {
-                    Expr::StrLit(s, _) if s == "abbrev" => *red = Some(Reducibility::Abbrev),
-                    Expr::StrLit(s, _) if s == "opaque" => *red = Some(Reducibility::Opaque),
-                    Expr::IntLit(n, _) => {
-                        if let Ok(h) = n.parse::<u32>() {
-                            *red = Some(Reducibility::Regular(h));
-                        }
-                    }
-                    _ => {}
-                },
-                "implements" if !matches!(value, Expr::NoneLit(_)) => {
-                    *implements_ast = Some(value.clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
 }
 
 fn unwrap_param_binder(ty: &Expr) -> (BinderInfo, &Expr) {

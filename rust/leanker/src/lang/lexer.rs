@@ -49,6 +49,11 @@ pub(crate) enum TokenKind {
     Star,
     Pow,
     Slash,
+    SlashSlash,
+    Percent,
+    Caret,
+    Shl,
+    Shr,
     EqEq,
     NotEq,
     Lt,
@@ -252,6 +257,12 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                     pos += 1;
                     col += 1;
                 }
+                if pos + 1 < bytes.len() && bytes[pos] == b'.' && bytes[pos + 1].is_ascii_digit() {
+                    return Err(CompileError::new(
+                        Some(sp),
+                        "floating-point literals are unsupported; use `lk.Rat(p, q)` instead of IEEE-754 floats",
+                    ));
+                }
                 out.push(Token {
                     kind: TokenKind::Int(num),
                     span: sp,
@@ -310,6 +321,9 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                 let (kind, width) = match (b, next) {
                     (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
                     (b'*', Some(b'*')) => (TokenKind::Pow, 2),
+                    (b'/', Some(b'/')) => (TokenKind::SlashSlash, 2),
+                    (b'<', Some(b'<')) => (TokenKind::Shl, 2),
+                    (b'>', Some(b'>')) => (TokenKind::Shr, 2),
                     (b'=', Some(b'=')) => (TokenKind::EqEq, 2),
                     (b'!', Some(b'=')) => (TokenKind::NotEq, 2),
                     (b'<', Some(b'=')) => (TokenKind::Le, 2),
@@ -323,6 +337,8 @@ pub(crate) fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
                     (b'-', _) => (TokenKind::Minus, 1),
                     (b'*', _) => (TokenKind::Star, 1),
                     (b'/', _) => (TokenKind::Slash, 1),
+                    (b'%', _) => (TokenKind::Percent, 1),
+                    (b'^', _) => (TokenKind::Caret, 1),
                     (b'<', _) => (TokenKind::Lt, 1),
                     (b'>', _) => (TokenKind::Gt, 1),
                     (b'&', _) => (TokenKind::Amp, 1),

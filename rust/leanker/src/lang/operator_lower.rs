@@ -25,6 +25,21 @@ impl<'a> LowerCtx<'a> {
                 let not_c = self.mk_const_dotted("Not", &[])?;
                 Ok(self.env.exprs.mk_app(not_c, e))
             }
+            UnaryOp::BitNot => {
+                let e = self.lower_expr_expected(operand_ast, expected_ty)?;
+                let ty = self.infer_type_bvar(e, sp)?;
+                if let Some(app) = self
+                    .try_carrier_prim(ty, "complement", &[e])
+                    .or_else(|| self.try_carrier_prim(ty, "not", &[e]))
+                {
+                    return Ok(app);
+                }
+                let u_sort = self.infer_sort_bvar(ty, sp)?;
+                let u_ty = pred_level(&self.env.levels, u_sort);
+                let inst = self.resolve_named_class_bvar("Complement", ty, u_ty, sp)?;
+                let f = self.mk_const_dotted("Complement.complement", &[u_ty])?;
+                Ok(self.env.exprs.mk_app_many(f, &[ty, inst, e]))
+            }
             UnaryOp::Neg => {
                 let e = self.lower_expr_expected(operand_ast, expected_ty)?;
                 let ty = match expected_ty {
@@ -89,6 +104,43 @@ impl<'a> LowerCtx<'a> {
                 let c = self.mk_const_dotted(cname, &[])?;
                 Ok(self.env.exprs.mk_app_many(c, &[lhs, rhs]))
             }
+            BinOp::BitAnd | BinOp::BitOr => {
+                let prop_sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                let is_prop_hint = expected_ty == Some(prop_sort);
+                let lhs = self.lower_expr_expected(lhs_ast, None)?;
+                let lhs_ty = self.infer_type_bvar(lhs, sp)?;
+                let is_prop_lhs =
+                    matches!(self.env.exprs.kind(lhs_ty), ExprKind::Sort(l) if l == LEVEL_ZERO);
+                if is_prop_hint || is_prop_lhs {
+                    let lhs = self.lower_expr_expected(lhs_ast, Some(prop_sort))?;
+                    let rhs = self.lower_expr_expected(rhs_ast, Some(prop_sort))?;
+                    let c =
+                        self.mk_const_dotted(if op == BinOp::BitAnd { "And" } else { "Or" }, &[])?;
+                    return Ok(self.env.exprs.mk_app_many(c, &[lhs, rhs]));
+                }
+                let (lhs, rhs, ty) =
+                    self.lower_binary_operands_bidir(lhs_ast, rhs_ast, expected_ty, sp)?;
+                let (cls, method, prim) = if op == BinOp::BitAnd {
+                    ("And", "HAnd.hAnd", "land")
+                } else {
+                    ("Or", "HOr.hOr", "lor")
+                };
+                if let Some(app) = self.try_carrier_prim(ty, prim, &[lhs, rhs]) {
+                    return Ok(app);
+                }
+                let u_sort = self.infer_sort_bvar(ty, sp)?;
+                let u_ty = pred_level(&self.env.levels, u_sort);
+                let inst = self.resolve_named_class_bvar(cls, ty, u_ty, sp);
+                if let (Ok(f), Ok(i)) = (self.mk_const_dotted(method, &[u_ty, u_ty, u_ty]), inst) {
+                    return Ok(self.env.exprs.mk_app_many(f, &[ty, ty, ty, i, lhs, rhs]));
+                }
+                self.try_carrier_prim(ty, prim, &[lhs, rhs]).ok_or_else(|| {
+                    CompileError::new(
+                        Some(sp),
+                        format!("missing `{cls}` bitwise operation on carrier"),
+                    )
+                })
+            }
             BinOp::Eq | BinOp::Ne => {
                 let (lhs, rhs, ty) =
                     self.lower_binary_operands_bidir(lhs_ast, rhs_ast, None, sp)?;
@@ -134,7 +186,15 @@ impl<'a> LowerCtx<'a> {
                     format!("missing `{cls}` instance on comparison carrier"),
                 ))
             }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::FloorDiv
+            | BinOp::Mod
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr => {
                 let (lhs, rhs, ty) =
                     self.lower_binary_operands_bidir(lhs_ast, rhs_ast, expected_ty, sp)?;
                 let u_sort = self.infer_sort_bvar(ty, sp)?;
@@ -143,7 +203,21 @@ impl<'a> LowerCtx<'a> {
                     BinOp::Add => ("Add", "instHAdd", "HAdd.hAdd", "add"),
                     BinOp::Sub => ("Sub", "instHSub", "HSub.hSub", "sub"),
                     BinOp::Mul => ("Mul", "instHMul", "HMul.hMul", "mul"),
-                    BinOp::Div => ("Div", "instHDiv", "HDiv.hDiv", "div"),
+                    BinOp::Div | BinOp::FloorDiv => ("Div", "instHDiv", "HDiv.hDiv", "div"),
+                    BinOp::Mod => ("Mod", "instHMod", "HMod.hMod", "mod"),
+                    BinOp::BitXor => ("Xor", "instHXor", "HXor.hXor", "xor"),
+                    BinOp::Shl => (
+                        "ShiftLeft",
+                        "instHShiftLeft",
+                        "HShiftLeft.hShiftLeft",
+                        "shiftLeft",
+                    ),
+                    BinOp::Shr => (
+                        "ShiftRight",
+                        "instHShiftRight",
+                        "HShiftRight.hShiftRight",
+                        "shiftRight",
+                    ),
                     _ => unreachable!(),
                 };
                 if let (Ok(hop), Ok(ih), Ok(binst)) = (

@@ -125,6 +125,7 @@ pub(crate) enum UnaryOp {
     Pos,
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +143,13 @@ pub(crate) enum BinOp {
     Ge,
     And,
     Or,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shl,
+    Shr,
+    FloorDiv,
+    Mod,
 }
 
 #[derive(Clone, Debug)]
@@ -508,7 +516,18 @@ impl<'a> Parser<'a> {
         loop {
             let (vname, vsp) = self.expect_ident()?;
             let mut fields = Vec::new();
-            if matches!(self.peek_kind(), TokenKind::LParen) {
+            if matches!(self.peek_kind(), TokenKind::LBracket) {
+                self.bump();
+                while !matches!(self.peek_kind(), TokenKind::RBracket | TokenKind::Eof) {
+                    fields.push((None, self.parse_expr()?));
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket)?;
+            } else if matches!(self.peek_kind(), TokenKind::LParen) {
                 self.bump();
                 for arg in self.parse_call_args()? {
                     match arg {

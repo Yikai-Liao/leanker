@@ -160,6 +160,8 @@ impl<'a> LowerCtx<'a> {
             Expr::Ident(name, sp) => {
                 if name == "Proof" {
                     Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO))
+                } else if name == "bool" {
+                    self.mk_const_dotted("Bool", &[])
                 } else {
                     self.resolve_ident(name, *sp)
                 }
@@ -189,6 +191,7 @@ impl<'a> LowerCtx<'a> {
                         }
                         "Type" | "type_" => Ok(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ONE)),
                         "nat" | "Nat" => self.mk_const_dotted("Nat", &[]),
+                        "bool" | "Bool" => self.mk_const_dotted("Bool", &[]),
                         "int" | "Int" | "int_" => self.mk_const_dotted("Int", &[]),
                         other => Err(CompileError::new(
                             Some(*span),

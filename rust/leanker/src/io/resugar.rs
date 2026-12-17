@@ -17,80 +17,42 @@ use crate::env::{DeclKind, Environment, ParamMeta, Reducibility};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
-use crate::syntax::{
-    LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view, lookup_dotted_name,
-    nat_div_rem,
-};
+use crate::syntax::{LEVEL_ZERO, LevelId, LevelView, NatLit, format_name, level_view, nat_div_rem};
+use pyi::collect_stub_params;
+
+mod pyi;
+pub use pyi::generate_pyi_stubs;
 
 const STRUCTURED_NODE_CAP: usize = 96;
 
-/// Decompiles extracted kernel declarations into resugared, lossless Python 3.12+ `lk` source.
-pub fn lift_decls_resugared(env: &Environment, decls: &[ExtractedDecl]) -> String {
-    let mut out = String::from(
-        "# SPDX-License-Identifier: BSD-2-Clause\n# pyright: strict\nfrom __future__ import annotations\n\nfrom typing import Any\nimport leanker as lk\n\n",
-    );
+/// Decompiles extracted declarations, optionally rejecting raw DAG fallback output.
+pub fn lift_decls_surface(
+    env: &Environment,
+    decls: &[ExtractedDecl],
+    allow_raw_fallback: bool,
+) -> Result<String, String> {
+    let mut body = String::new();
     for decl in decls {
-        resugar_single_decl(env, decl, &mut out);
-        out.push('\n');
+        resugar_single_decl(env, decl, &mut body);
+        body.push('\n');
     }
-    out
-}
-
-/// Generates `# pyright: strict`-valid `.pyi` declaration stubs from `ConstantInfo` + `DeclSigMeta`.
-pub fn generate_pyi_stubs(env: &Environment, targets: &[String]) -> String {
+    if !allow_raw_fallback && body.contains("lk._raw.") {
+        return Err("declaration requires raw DAG fallback".to_owned());
+    }
     let mut out = String::from(
-        "# SPDX-License-Identifier: BSD-2-Clause\n# pyright: strict\nfrom __future__ import annotations\n\nfrom typing import Any\nimport leanker as lk\n\n",
+        "# SPDX-License-Identifier: BSD-2-Clause\n# pyright: strict\nfrom __future__ import annotations\n\n",
     );
-    let names_to_emit: Vec<String> = if targets.is_empty() {
-        env.axiom_names()
-    } else {
-        targets.to_vec()
-    };
-    for raw in &names_to_emit {
-        let Some(nid) = lookup_dotted_name(&env.names, raw) else {
-            continue;
-        };
-        let Some(info) = env.get(nid) else {
-            continue;
-        };
-        let ident = sanitize_py_ident(&encode_name(&env.names, nid), 0, &mut HashSet::new());
-        let params = collect_stub_params(env, nid, info.ty);
-        let _ = writeln!(
-            out,
-            "def {ident}({}) -> Any:\n    \"\"\"Lean constant `{}`.\"\"\"\n    ...\n",
-            params.join(", "),
-            escape_docstring(raw)
-        );
+    if body.contains("Any") {
+        out.push_str("from typing import Any\n");
     }
-    out
+    out.push_str("import leanker as lk\n\n");
+    out.push_str(&body);
+    Ok(out)
 }
 
-fn collect_stub_params(env: &Environment, nid: NameId, mut ty: ExprId) -> Vec<String> {
-    let meta = env.get_sig_meta(nid);
-    let mut used = HashSet::new();
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while let ExprKind::Pi(p_name, p_bi, _dom, body) = env.exprs.kind(ty) {
-        let (nm_id, bi) = meta
-            .and_then(|m| m.params.get(idx).copied())
-            .map_or((p_name, p_bi), |pm| (pm.name, pm.bi));
-        let raw = if nm_id != 0 {
-            format_name(&env.names, nm_id)
-        } else {
-            format!("arg_{idx}")
-        };
-        let py_nm = sanitize_py_ident(&raw, idx, &mut used);
-        let ann = match bi {
-            BinderInfo::Default => "Any",
-            BinderInfo::Implicit => "lk.Impl[Any]",
-            BinderInfo::StrictImplicit => "lk.StrictImpl[Any]",
-            BinderInfo::InstImplicit => "lk.Inst[Any]",
-        };
-        out.push(format!("{py_nm}: {ann} = ..."));
-        ty = body;
-        idx += 1;
-    }
-    out
+/// Decompiles extracted kernel declarations into resugared Python source.
+pub fn lift_decls_resugared(env: &Environment, decls: &[ExtractedDecl]) -> String {
+    lift_decls_surface(env, decls, true).unwrap()
 }
 
 fn resugar_single_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
@@ -379,7 +341,7 @@ fn resugar_dag_decl(env: &Environment, decl: &ExtractedDecl, out: &mut String) {
         _ => return,
     }
     let _ = writeln!(out, "def {fn_ident}() -> Any:");
-    let sig_params = collect_stub_params(env, decl.info.name, decl.info.ty);
+    let (sig_params, _) = collect_stub_params(env, decl.info.name, decl.info.ty);
     if !sig_params.is_empty() {
         let _ = writeln!(
             out,

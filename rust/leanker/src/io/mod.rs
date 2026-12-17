@@ -13,3 +13,5 @@ mod lift_parse;
 pub mod mangle;
 pub mod prelude;
 pub mod resugar;
+/// Kernel-verified computational vector checks.
+pub mod vectors;

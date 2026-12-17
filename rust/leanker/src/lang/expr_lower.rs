@@ -504,7 +504,7 @@ impl<'a> LowerCtx<'a> {
         Ok(cur)
     }
 
-    fn invoke_solver(
+    pub(super) fn invoke_solver(
         &mut self,
         solver: &str,
         extra_args: &[&Expr],
@@ -647,6 +647,33 @@ impl<'a> LowerCtx<'a> {
                 self.invoke_solver(method, &pos, expected_ty, sp)
             }
             "todo" => self.lower_todo_hole(expected_ty, sp),
+            "qed" => {
+                let sort = self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO);
+                let target = if let Some(goal) = pos.first() {
+                    self.lower_expr_expected(goal, Some(sort))?
+                } else {
+                    expected_ty.ok_or_else(|| {
+                        CompileError::new(Some(sp), "`lk.qed()` requires a target proposition")
+                    })?
+                };
+                if let Some(proof) = args.iter().find_map(|a| match a {
+                    CallArg::Kw { name, value } if name == "by" => Some(value),
+                    _ => None,
+                }) {
+                    self.lower_expr_expected(proof, Some(target))
+                } else {
+                    let mut last = None;
+                    for solver in ["refl", "decide", "simp", "ring", "omega"] {
+                        match self.invoke_solver(solver, &[], Some(target), sp) {
+                            Ok(p) => return Ok(p),
+                            Err(e) => last = Some(e),
+                        }
+                    }
+                    Err(last.unwrap_or_else(|| {
+                        CompileError::new(Some(sp), "no certifying solver proved `lk.qed` goal")
+                    }))
+                }
+            }
             "bvar" => {
                 let [Expr::IntLit(s, _)] = pos.as_slice() else {
                     return Err(CompileError::new(

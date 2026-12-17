@@ -643,6 +643,7 @@ impl<'a> LowerCtx<'a> {
             .collect();
 
         match method {
+            "calc" => self.lower_calc(&pos, expected_ty, sp),
             "refl" | "simp" | "ring" | "linarith" | "decide" | "omega" | "linear" => {
                 self.invoke_solver(method, &pos, expected_ty, sp)
             }

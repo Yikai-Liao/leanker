@@ -35,3 +35,9 @@
 3. **Anti-masking equivalence auditing (`io/equiv.rs`)**:
    - `audit_against_challenge_ndjson` loads the trusted challenge environment independently, imports the candidate's target type into the verified solution environment, checks `is_def_eq(candidate_ty, target_ty)` across a fresh `TypeChecker`, verifies `DeclKind::Theorem` and `Safety::Safe`, and checks that the transitive axiom bitmask is a subset of `permitted_axioms` (`sorryAx` and `UNSAFE_OR_PARTIAL_BIT` are unconditionally rejected).
    - `audit_strict_olean_equivalence` decodes upstream Lean 4 `.olean` binaries directly and certifies `typeDefEq` and `valueDefEq` for every target and withheld declaration.
+
+## 5. Claim Audits and Driver Error Classification
+
+The public `ClaimSet` contract is shared by standalone exports (`audit.rs`) and Python specifications (`io/claims.rs` with equivalence checks in `io/equiv.rs`). Audits pin referenced definitions, inductive constructors, and allowed-axiom types so candidate imports cannot silently change their meaning. With an empty `require`, the specification's theorems become the required claims. A `Session`'s `allowed_axioms` policy only narrows: later requests intersect with the session policy and cannot widen it.
+
+Driver failures map deterministically to five categories: `ProofRejectedError`, `PolicyViolationError`, `UnsupportedFormatError`, `MissingImportError`, and `EngineInternalError`. Each is a `VerifyError` / `LeankerError` subtype. The trusted computing boundary is `S0..S2` above; drivers, decoders, and producers do not extend it.

@@ -1,12 +1,11 @@
 # Roadmap
 
-This page tracks unfinished work and explicit acceptance criteria. Current behavior belongs in [`docs/guide/getting-started.md`](docs/guide/getting-started.md), [`docs/design/engine.md`](docs/design/engine.md), and [`conformance/semantics.md`](conformance/semantics.md).
+This page owns unfinished post-0.1 work. Current behavior belongs in the [getting-started guide](docs/guide/getting-started.md) and [conformance semantics](conformance/semantics.md).
 
-## Python 0.1
+Leanker 0.1.0 ships a Lean 4 kernel and CLI, Python C-ABI wheels, standalone export checking, claim audits, and dual-executable theorem verification. See the [getting-started guide](docs/guide/getting-started.md) and [semantics contract](conformance/semantics.md).
 
-The Python package provides a C-ABI interface for checking and verifying exports. Wheel support depends on platform and is built from the Rust workspace; proof authoring and proof search remain experimental. See the [getting-started guide](docs/guide/getting-started.md).
+## 0.2 milestones
 
-1. **First wheel candidate.** Build a wheel from a clean checkout with pinned dependencies. Provide typed `check` and `verify` entry points over the same checker, with explicit worker and axiom policies. Distinguish a rejected proof, unsupported format, missing import and operational failure. Test installation outside the repository without a Rust or Lean installation for standalone exports.
-2. **Public 0.1.** Publish the supported Python, OS, ISA, input format and Lean toolchain matrix. Exercise each advertised wheel on a clean runner. Compare accepted and rejected exports against a pinned upstream Lean toolchain and the CLI, including malformed inputs, imports, failed sessions and multi-worker checks. Document the trust boundary and verify that the installed example succeeds and its negative control fails. Rehearse a clean install of the exact candidate wheel before publishing.
-3. **First audited consumer.** Extend [statement audits](conformance/semantics.md#claim-audits) to [artifact binding and dependency evidence](docs/design/checked-claims.md). Require a fixed proposition to reject a same-name substitution, a changed definition, a new unauthorized axiom behind an unchanged interface, a stale execution record and a swapped compilation. Verify that a different valid proof under the same policy can still pass. Make no claim of application correctness from a name-only check.
-4. **Authoring.** Demonstrate a single-source Python theorem, a rejected variant with a replayable counterexample, and rechecking of the compiled term in upstream Lean. Expand certifying search only after the corresponding domain passes independent checks.
+1. Complete the `S0..S2` legacy root-module quarantine retirement and meet the `<= 5,400` TCB SLOC target.
+2. Emit binary `.olean` files directly from Python modules and add incremental `iface_digest` workspace caching for multi-hundred-module workspaces.
+3. Translate polyglot host programs to `LkIR` and validate the translation.

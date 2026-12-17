@@ -452,6 +452,23 @@ files = [
   "rust/leanker/src/io/cone_scan.rs",
   "rust/leanker/src/io/lift_parse.rs",
   "rust/leanker/src/io/resugar.rs",
+  "rust/leanker/src/io/axioms.rs",
+  "rust/leanker/src/io/claims.rs",
+  "rust/leanker/src/io/vectors.rs",
+  "rust/leanker/src/io/nat_order.rs",
+  "rust/leanker/src/io/lift/**/*.rs",
+  "rust/leanker/src/io/resugar/**/*.rs",
+  "rust/leanker/src/lang/calc.rs",
+  "rust/leanker/src/lang/comprehension.rs",
+  "rust/leanker/src/lang/have_usage.rs",
+  "rust/leanker/src/lang/motive.rs",
+  "rust/leanker/src/lang/obtain.rs",
+  "rust/leanker/src/lang/operator_lower.rs",
+  "rust/leanker/src/lang/parse_expr.rs",
+  "rust/leanker/src/lang/report.rs",
+  "rust/leanker/src/solve/decide.rs",
+  "rust/leanker/src/solve/omega.rs",
+  "rust/leanker/src/driver/**/*.rs",
   "rust/leanker/src/solve/simp.rs",
   "rust/leanker/src/lang/synth.rs",
   "rust/leanker/src/lang/inductive.rs",
@@ -459,6 +476,12 @@ files = [
 ]
 max_lines = 750
 reason = "Every non-TCB S3 subsystem module is capped at <= 750 Production SLOC."
+
+[[max_loc]]
+name = "s3-prelude-ratchet"
+files = ["rust/leanker/src/io/prelude.rs"]
+max_lines = 788
+reason = "Ratchets the existing io/prelude.rs module at its current production SLOC pending modularization."
 
 [[max_loc]]
 name = "test-suite-file-cap"

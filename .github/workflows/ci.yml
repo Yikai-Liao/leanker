@@ -13,12 +13,33 @@ permissions:
   pull-requests: write
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|Cargo\.|policy\.toml|\.github/workflows/ci\.yml)'; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
   governance:
     uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
     with:
       language: rust
 
   test:
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -45,8 +66,8 @@ jobs:
           "${{ runner.temp }}/leanker-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests"
 
   pr-benchmarks:
-    if: github.event_name == 'pull_request'
-    needs: [governance, test]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
+    needs: [changes, governance, test]
     uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
     with:
       language: rust

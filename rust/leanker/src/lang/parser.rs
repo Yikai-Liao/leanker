@@ -83,6 +83,12 @@ pub(crate) struct MatchArm {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Stmt {
+    Obtain {
+        witness: String,
+        hyp: String,
+        value: Expr,
+        span: Span,
+    },
     Assign {
         target: String,
         ty: Option<Expr>,
@@ -833,6 +839,20 @@ impl<'a> Parser<'a> {
                     test,
                     proof,
                     span: sp,
+                })
+            }
+            TokenKind::Ident(_) if matches!(self.peek_at(1), TokenKind::Comma) => {
+                let (witness, span) = self.expect_ident()?;
+                self.bump();
+                let (hyp, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Assign)?;
+                let value = self.parse_expr()?;
+                self.expect(&TokenKind::Newline)?;
+                Ok(Stmt::Obtain {
+                    witness,
+                    hyp,
+                    value,
+                    span,
                 })
             }
             TokenKind::Ident(_)

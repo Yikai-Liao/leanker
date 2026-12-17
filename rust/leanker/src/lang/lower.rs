@@ -816,63 +816,6 @@ impl<'a> LowerCtx<'a> {
         self.depth -= 1;
     }
 
-    fn expected_goal_bvar(
-        &mut self,
-        decl_kind: FnDeclKind,
-        implements_closed: Option<ExprId>,
-        (formal_ret_ty, formal_param_count): (Option<ExprId>, u32),
-        in_body_goal_ty: Option<ExprId>,
-        sp: Span,
-    ) -> Option<ExprId> {
-        if decl_kind == FnDeclKind::Prop {
-            return Some(self.env.exprs.mk_sort(&self.env.levels, LEVEL_ZERO));
-        }
-        if let Some(g) = in_body_goal_ty {
-            return Some(g);
-        }
-        if let Some(imp) = implements_closed {
-            return self.peel_closed_pi_to_current_depth(imp, sp).ok();
-        }
-        formal_ret_ty.map(|rt| {
-            let extra = self.depth - formal_param_count;
-            if extra > 0 {
-                self.env.exprs.lift_loose_bvars(rt, 0, extra)
-            } else {
-                rt
-            }
-        })
-    }
-
-    fn peel_closed_pi_to_current_depth(
-        &mut self,
-        closed_ty: ExprId,
-        sp: Span,
-    ) -> Result<ExprId, CompileError> {
-        let frames = self.binder_frames.clone();
-        self.env
-            .with_scoped_tc(|sess| -> Result<ExprId, CompileError> {
-                let mut cur_open = closed_ty;
-                for frame in &frames {
-                    let dom_open = sess.open_bvars(frame.ty);
-                    let (_fv, fv_e) = {
-                        let val_open = frame.let_val.map(|v| sess.open_bvars(v));
-                        sess.push_binder_open(dom_open, val_open)
-                    };
-                    cur_open = sess
-                        .whnf_open(cur_open)
-                        .map_err(|e| span_err(sp, format!("WHNF error: {e}")))?;
-                    let ExprKind::Pi(_, _, _, body) = sess.tc.exprs.kind(cur_open) else {
-                        return Err(span_err(
-                            sp,
-                            "too many telescope binders for `implements=...` target type",
-                        ));
-                    };
-                    cur_open = sess.tc.exprs.instantiate1(body, fv_e);
-                }
-                Ok(sess.close_to_bvars(cur_open))
-            })
-    }
-
     pub(super) fn lower_stmts(
         &mut self,
         stmts: &[Stmt],
@@ -983,6 +926,27 @@ impl<'a> LowerCtx<'a> {
                             "unsupported standalone expression statement in `lk` body",
                         ));
                     }
+                }
+                Stmt::Obtain {
+                    witness,
+                    hyp,
+                    value,
+                    span,
+                } => {
+                    acc.final_val = Some(crate::lang::obtain::lower_obtain(
+                        self,
+                        stmts,
+                        idx,
+                        decl_kind,
+                        implements_closed,
+                        formal_ret,
+                        witness,
+                        hyp,
+                        value,
+                        *span,
+                        acc,
+                    )?);
+                    break;
                 }
                 Stmt::Assign {
                     target,

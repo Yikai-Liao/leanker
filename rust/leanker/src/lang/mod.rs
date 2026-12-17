@@ -10,6 +10,7 @@ pub mod inductive;
 pub mod lexer;
 pub mod lower;
 mod motive;
+mod obtain;
 mod operator_lower;
 mod parse_expr;
 pub mod parser;

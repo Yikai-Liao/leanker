@@ -5,6 +5,7 @@
 mod calc;
 mod comprehension;
 mod expr_lower;
+mod have_usage;
 pub mod inductive;
 pub mod lexer;
 pub mod lower;

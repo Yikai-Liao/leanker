@@ -36,6 +36,31 @@ class SdkTests(unittest.TestCase):
         with patch.object(leanker, "run_cmd", return_value={"ok":True}) as run:
             leanker.ClaimSet("spec", "candidate", ["thm"]).verify()
             self.assertEqual(run.call_args.args[0], {"cmd":"audit_claims","against":"spec","candidate":"candidate","require":["thm"]})
+    def test_verify_vectors_wire(self) -> None:
+        response = {"ok": True, "checked": 2, "assurance_level": "kernel_whnf_decide"}
+        with patch.object(leanker, "run_cmd", return_value=response) as run:
+            report = leanker.verify_vectors(
+                ["1 == 1", "2 == 2"], source="vectors.lk", inline_source="def x: Nat = 1"
+            )
+            self.assertEqual(
+                run.call_args.args[0],
+                {
+                    "cmd": "verify_vectors",
+                    "assertions": ["1 == 1", "2 == 2"],
+                    "source": "vectors.lk",
+                    "inline_source": "def x: Nat = 1",
+                },
+            )
+        self.assertEqual(report, leanker.VectorReport(2, "kernel_whnf_decide"))
+
+    def test_verify_vectors_error(self) -> None:
+        with patch.object(
+            leanker,
+            "run_cmd",
+            return_value={"ok": False, "error_kind": "missing_import", "error": "no"},
+        ), self.assertRaises(MissingImportError):
+            leanker.verify_vectors(["1 == 1"])
+
     def test_live_ffi(self) -> None:
         result = leanker.run_cmd({"cmd":"check"})
         self.assertIsInstance(result, dict)

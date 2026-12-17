@@ -2,7 +2,7 @@
 
 //! Direct-on-`ExprArena` single-pass DAG resugarer and `# pyright: strict` `.pyi` stub generator.
 //!
-//! Operates directly over [`Environment`] and [`DeclSigMeta`] without constructing a secondary IR:
+//! Operates directly over [`Environment`] and [`crate::env::DeclSigMeta`] without constructing a secondary IR:
 //! - Small structured declarations peel outer `(Pi, Lam)` telescopes using `DeclSigMeta` binder
 //!   names and emit idiomatic Python 3.12+ `lk` (`def`, `lk.param`, `lk.requires`, `==`, `~`, `&`,
 //!   `|`, `lk.implies`, `lk.forall`, `lambda`).

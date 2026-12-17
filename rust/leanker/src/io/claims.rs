@@ -114,6 +114,39 @@ pub fn run_audit_claims(req_json: &str) -> Result<String, String> {
             return Err(format!("policy_violation: unpermitted axiom {ax}"));
         }
     }
+    for ax in &axioms {
+        let sn = intern_dotted_name(&mut spec.names, ax);
+        let cn = intern_dotted_name(&mut cand.names, ax);
+        let oracle = spec.get(sn).cloned();
+        let candidate = cand.get(cn).cloned();
+        let pinned = match (oracle, candidate) {
+            (Some(oracle), Some(candidate))
+                if matches!(oracle.kind, DeclKind::Axiom)
+                    && oracle.safety == Safety::Safe
+                    && matches!(candidate.kind, DeclKind::Axiom)
+                    && candidate.level_params.len() == oracle.level_params.len() =>
+            {
+                let mut x = Xfer {
+                    src: &spec,
+                    dst: &mut cand,
+                    verified: HashSet::new(),
+                    active: HashSet::new(),
+                };
+                x.expr(
+                    oracle.ty,
+                    (&oracle.level_params, &candidate.level_params),
+                    &mut HashMap::new(),
+                )
+                .is_ok_and(|ty| def_eq_typed(x.dst, ty, candidate.ty))
+            }
+            _ => false,
+        };
+        if !pinned {
+            return Err(format!(
+                "policy_violation: axiom {ax} missing or changed type vs specification"
+            ));
+        }
+    }
     let mut x = Xfer {
         src: &spec,
         dst: &mut cand,

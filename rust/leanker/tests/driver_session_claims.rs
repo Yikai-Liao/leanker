@@ -232,3 +232,45 @@ fn named_session_rejects_axioms_disallowed_at_open() {
     }
     run_json_cmd(&format!(r#"{{"cmd":"session_close","session_id":{sid}}}"#));
 }
+
+#[test]
+fn audit_claims_rejects_redefined_struct_used_by_specification() {
+    let spec = write_claim_file(
+        "claims-struct-spec.py",
+        "import leanker as lk\nclass S(lk.Struct):\n    value: lk.Nat\n@lk.theorem\ndef claim(x: S) -> lk.Prop:\n    lk.goal_type(x.value == x.value)\n    return lk.refl()\n",
+    );
+    let candidate = write_claim_file(
+        "claims-struct-candidate.py",
+        "import leanker as lk\nclass S(lk.Struct):\n    value: lk.Nat\n    other: lk.Nat\n@lk.theorem\ndef claim(x: S) -> lk.Prop:\n    lk.goal_type(x.value == x.value)\n    return lk.refl()\n",
+    );
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"audit_claims","against":{},"candidate":{},"require":["claim"]}}"#,
+        quote(&spec),
+        quote(&candidate)
+    ));
+    assert!(
+        result.contains("\"error_kind\":\"policy_violation\""),
+        "{result}"
+    );
+}
+
+#[test]
+fn audit_claims_rejects_allowed_axiom_with_changed_type() {
+    let spec = write_claim_file(
+        "claims-pinned-axiom-spec.py",
+        "import leanker as lk\n@lk.axiom\ndef premise() -> lk.Prop: ...\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(1 == 1)\n    return lk.refl()\n",
+    );
+    let candidate = write_claim_file(
+        "claims-pinned-axiom-candidate.py",
+        "import leanker as lk\n@lk.axiom\ndef premise() -> lk.Nat: ...\n@lk.theorem\ndef claim() -> lk.Prop:\n    lk.goal_type(1 == 1)\n    return lk.refl()\n",
+    );
+    let result = run_json_cmd(&format!(
+        r#"{{"cmd":"audit_claims","against":{},"candidate":{},"require":["claim"],"allowed_axioms":["premise"]}}"#,
+        quote(&spec),
+        quote(&candidate)
+    ));
+    assert!(
+        result.contains("\"error_kind\":\"policy_violation\""),
+        "{result}"
+    );
+}

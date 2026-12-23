@@ -42,6 +42,15 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
         "Nat.lt",
         "Nat.succ_le_of_lt",
         "Nat.lt_of_succ_le",
+        "Nat.zero_lt_one",
+        "Nat.zero_le",
+        "Nat.le_refl",
+        "Nat.le_trans",
+        "Nat.add_le_add",
+        "Nat.le_of_lt",
+        "Nat.lt_of_lt_of_le",
+        "Nat.lt_of_le_of_lt",
+        "Nat.le_antisymm",
         "Option",
         "Option.none",
         "Option.some",
@@ -158,6 +167,9 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
     add_theorem_checked(&mut env, theorem, vec![], not_ty, not_proof).unwrap();
 
     for source in [
+        "@lk.theorem\ndef weaken(x: lk.Nat) -> lk.Proof:\n    lk.given(h=(x <= 254))\n    lk.ensures(x <= 255)\n    return lk.qed()\n",
+        "@lk.theorem\ndef increment(x: lk.Nat) -> lk.Proof:\n    lk.given(h=(x <= 254))\n    lk.ensures(x + 1 <= 255)\n    return lk.qed()\n",
+        "@lk.theorem\ndef max_ground() -> lk.Proof:\n    lk.ensures(254 <= 18446744073709551615)\n    return lk.decide()\n",
         "@lk.theorem\ndef pow_five() -> lk.Proof:\n    lk.ensures(2 ** 5 == 32)\n    return lk.qed()\n",
         "@lk.theorem\ndef pow_compare() -> lk.Proof:\n    lk.ensures(3 * 5 + 4 < 2 ** 5)\n    return lk.qed()\n",
         "@lk.theorem\ndef pow_compare_large() -> lk.Proof:\n    lk.ensures(3 * (5 + 1) + 2 ** 3 < 2 ** (3 + 5))\n    return lk.qed()\n",

@@ -32,32 +32,46 @@ def test_false_postcondition_is_not_admitted() -> None:
     assert receipt["guard_elision_authorized"] is False
 
 
-def test_primir_guard_pred_is_kernel_admitted() -> None:
+@pytest.mark.parametrize(
+    ("operator", "bound", "admitted"),
+    [("<=", "18446744073709551615", True), ("<=", "254", True), (">=", "1", False)],
+)
+def test_primir_u64_width_from_entry(operator: str, bound: str, admitted: bool) -> None:
     source = (
         "def guarded_id(x: int) -> int:\n"
-        "    lk.given(x >= 1)\n"
+        f"    lk.given(x {operator} {bound})\n"
         "    lk.ensures(result == x)\n"
         "    return x\n"
     )
     primir: leanker.JsonObject = {
         "flat_ssa": [
             {"id": 1, "op": "constant", "rep": "u64", "value": "x"},
-            {"id": 2, "op": "constant", "rep": "u64", "value": "1"},
+            {"id": 2, "op": "constant", "rep": "u64", "value": bound},
             {
                 "id": 3,
                 "op": "compare",
                 "rep": "bool_",
                 "args": [1, 2],
-                "operator": ">=",
+                "operator": operator,
             },
-            {"id": 4, "op": "guard_pred", "rep": "bool_", "args": [3]},
+            {
+                "id": 4,
+                "op": "guard_pred",
+                "rep": "bool_",
+                "args": [3],
+                "guard_kind": "entry",
+            },
             {"id": 5, "op": "constant", "rep": "u64", "value": "x"},
         ]
     }
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
-    assert receipt["kernel_admitted"] is False
+    assert receipt["kernel_admitted"] is admitted
     assert receipt["guard_elision_authorized"] is False
     assert receipt["internal_guards_redundant"] is False
+    if not admitted:
+        assert receipt["diagnostics"] == [
+            "PrimIR parameter width bounds not proved by entry guards"
+        ]
 
 
 def test_primir_u8_underflow_guard_is_rejected() -> None:
@@ -128,7 +142,60 @@ def test_primir_u8_addition_overflow(admitted: bool) -> None:
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
     assert receipt["kernel_admitted"] is admitted
     assert receipt["guard_elision_authorized"] is False
+    assert receipt["internal_guards_redundant"] is admitted
     assert receipt["guards"]
+
+
+@pytest.mark.parametrize("kind", ["entry", "internal"])
+def test_primir_only_entry_guards_can_prove_redundancy(kind: str) -> None:
+    source = (
+        "def f(x: int) -> int:\n"
+        "    lk.given(x <= 255)\n"
+        "    lk.given(x <= 254)\n"
+        "    lk.ensures(result == x + 1)\n"
+        "    return x + 1\n"
+    )
+    primir: leanker.JsonObject = {
+        "flat_ssa": [
+            {"id": 1, "op": "constant", "rep": "u8", "value": "x"},
+            {"id": 2, "op": "constant", "rep": "u8", "value": "255"},
+            {
+                "id": 3,
+                "op": "compare",
+                "rep": "bool_",
+                "args": [1, 2],
+                "operator": "<=",
+            },
+            {
+                "id": 4,
+                "op": "guard_pred",
+                "rep": "bool_",
+                "args": [3],
+                "guard_kind": "entry",
+            },
+            {"id": 5, "op": "constant", "rep": "u8", "value": "254"},
+            {
+                "id": 6,
+                "op": "compare",
+                "rep": "bool_",
+                "args": [1, 5],
+                "operator": "<=",
+            },
+            {
+                "id": 7,
+                "op": "guard_pred",
+                "rep": "bool_",
+                "args": [6],
+                "guard_kind": kind,
+            },
+            {"id": 8, "op": "constant", "rep": "u8", "value": "1"},
+            {"id": 9, "op": "binary", "rep": "u8", "args": [1, 8], "operator": "+"},
+        ]
+    }
+    receipt = leanker.polyglot_verify(source, language="python", primir=primir)
+    assert receipt["kernel_admitted"] is (kind == "entry")
+    assert receipt["internal_guards_redundant"] is (kind == "entry")
+    assert receipt["guard_elision_authorized"] is False
 
 
 def test_primir_ssa_exhaustion_fails_closed() -> None:
@@ -207,7 +274,9 @@ def test_primir_duplicate_guard_obligation_multiplicity_fails_closed() -> None:
         leanker.VerifyError,
         match="PrimIR guards do not correspond to source obligations",
     ):
-        leanker.polyglot_verify(one_obligation, language="python", primir=duplicate_guard)
+        leanker.polyglot_verify(
+            one_obligation, language="python", primir=duplicate_guard
+        )
 
     duplicate_obligations = (
         "def guarded_id(x: int) -> int:\n"

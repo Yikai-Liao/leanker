@@ -82,8 +82,40 @@ fn positive_guard_primir_is_kernel_admitted() {
 #[test]
 fn primir_entry_only_redundancy_and_width_fail_closed() {
     let source = "def guarded_id(x: int) -> int:\n    lk.given(x <= 254)\n    lk.given(x <= 255)\n    lk.ensures(result == x + 1)\n    return x + 1\n";
-    let anti_circular = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"x"},{"id":2,"op":"constant","rep":"u8","value":"254"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},{"id":5,"op":"constant","rep":"u8","value":"255"},{"id":6,"op":"compare","rep":"bool_","args":[1,5],"operator":"<="},{"id":7,"op":"guard_pred","rep":"bool_","args":[6],"guard_kind":"entry"},{"id":8,"op":"constant","rep":"u8","value":"1"},{"id":9,"op":"binary","rep":"u8","args":[1,8],"operator":"+"}]}"#;
-    let receipt = verify_primir(source, anti_circular);
+    let multiple = r#"{"flat_ssa":[
+        {"id":1,"op":"constant","rep":"u8","value":"x"},
+        {"id":2,"op":"constant","rep":"u8","value":"255"},
+        {"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},
+        {"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},
+        {"id":5,"op":"constant","rep":"u8","value":"254"},
+        {"id":6,"op":"compare","rep":"bool_","args":[1,5],"operator":"<="},
+        {"id":7,"op":"guard_pred","rep":"bool_","args":[6],"guard_kind":"entry"},
+        {"id":8,"op":"constant","rep":"u8","value":"1"},
+        {"id":9,"op":"binary","rep":"u8","args":[1,8],"operator":"+"}
+    ]}"#;
+    let receipt = verify_primir(source, multiple);
+    assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
+    assert!(
+        receipt.contains("\"internal_guards_redundant\":true"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
+        "{receipt}"
+    );
+
+    // Move the stronger bound to an internal guard. The source still requires
+    // it, but neither that requirement nor the guard can prove redundancy.
+    let internal = multiple.replace(
+        r#"[6],"guard_kind":"entry""#,
+        r#"[6],"guard_kind":"internal""#,
+    );
+    let receipt = verify_primir(source, &internal);
+    assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
+    assert!(
+        receipt.contains("Internal guard redundancy was not established"),
+        "{receipt}"
+    );
     assert!(
         receipt.contains("\"internal_guards_redundant\":false"),
         "{receipt}"
@@ -95,6 +127,16 @@ fn primir_entry_only_redundancy_and_width_fail_closed() {
 
     let missing_width = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
     let ir = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let wide_source = missing_width.replace(">= 1", "<= 18446744073709551615");
+    let wide_ir = ir
+        .replace(">=", "<=")
+        .replace(r#""value":"1""#, r#""value":"18446744073709551615""#);
+    let receipt = verify_primir(&wide_source, &wide_ir);
+    assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
+        "{receipt}"
+    );
     let receipt = verify_primir(missing_width, ir);
     assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
     assert!(

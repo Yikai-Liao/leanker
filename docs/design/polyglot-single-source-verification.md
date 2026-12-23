@@ -53,6 +53,12 @@ The current VC compiler can deny some otherwise well-typed boolean-negation or c
 
 The current VC integer representation is natural-valued, which is why native signed/platform types are rejected. Surface receipts use `correspondence_tier == "surface_source_unverified"` and cannot authorize guard elision. Caller-supplied PrimIR receipts use `correspondence_tier == "caller_supplied_primir_unauthenticated"` and `guard_elision_authorized == false`. Compiler correctness and full source-to-IR equivalence remain separate obligations.
 
+### Entry-only implications
+
+The verifier generates separate theorem batches for the contract, PrimIR parameter widths, and dominated internal guards. The contract can assume source requirements and entry guards. The other two batches can assume only entry guards, introduced as named `lk.given` premises. They cannot assume a source requirement, a previously proved width, or another internal guard. Every conclusion needs a kernel-checked proof.
+
+For example, `x <= 254` proves both the `u8` input bound `x <= 255` and the addition bound `x + 1 <= 255`. A second entry guard `x <= 255` does not invalidate the proof. But if only `x <= 255` holds at entry and `x <= 254` is internal, the stronger bound cannot justify itself. Likewise `x >= 1` is not an upper bound for a `u64` input. A failed implication denies admission; a successful one does not authorize guard elision.
+
 ### PrimIR source-guard correspondence
 
 Before adding compiler-lowering obligations, the extractor collects source obligations from preconditions and source guards. Normalization removes whitespace and strips an outer pair of parentheses only when the opening parenthesis at byte zero matches the final closing parenthesis. For example, `(a)==(b)` remains intact.

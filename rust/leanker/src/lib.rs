@@ -29,6 +29,7 @@ pub mod olean {
     pub use crate::io::olean::*;
 }
 pub mod perf;
+pub mod polyglot;
 pub mod solve;
 pub mod syntax;
 /// Compatibility exports for type checking and persistent sessions.

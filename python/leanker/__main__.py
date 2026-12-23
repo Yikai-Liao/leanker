@@ -7,8 +7,9 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
+from pathlib import Path
 
-from . import ClaimSet, __version__, check, verify
+from . import ClaimSet, __version__, check, polyglot_verify, verify
 
 
 def _split_csv(items: Sequence[str] | None) -> list[str] | None:
@@ -40,7 +41,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     audit.add_argument("--require", action="append")
     audit.add_argument("--olean-root", action="append")
     audit.add_argument("--json", action="store_true")
+    polyglot = sub.add_parser("polyglot")
+    polyglot.add_argument("source")
+    polyglot.add_argument("--language", required=True, choices=("python", "rust", "cpp"))
+    polyglot.add_argument("--assurance-level", default="prove", choices=("prove", "instance", "concolic"))
+    polyglot.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "polyglot":
+        try:
+            receipt = polyglot_verify(
+                Path(args.source).read_text(),
+                language=args.language,
+                assurance_level=args.assurance_level,
+            )
+            print(json.dumps(receipt))
+            return 0 if receipt.get("kernel_admitted") else 1
+        except Exception as error:
+            print(json.dumps({"ok": False, "error": str(error)}))
+            return 1
     axioms = _split_csv(args.allow_axioms)
     required = _split_csv(args.require)
     try:

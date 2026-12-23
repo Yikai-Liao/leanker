@@ -61,6 +61,7 @@ io = [
 open = ["rust/leanker/src/open/**/*.rs"]
 solve = ["rust/leanker/src/solve/**/*.rs"]
 lang = ["rust/leanker/src/lang/**/*.rs"]
+polyglot = ["rust/leanker/src/polyglot/**/*.rs"]
 driver = [
   "rust/leanker/src/lib.rs",
   "rust/leanker/src/driver.rs",
@@ -91,6 +92,13 @@ dir = "rust/leanker/src/check"
 extensions = [".rs"]
 allow_files = ["admission.rs", "api.rs", "checker.rs", "conv.rs", "delta.rs", "infer.rs", "mod.rs", "neutral.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs", "context.rs"]
 reason = "Refactor-phase check contains the enumerated CIC judgment modules plus mod.rs."
+
+[[directory_allowlists]]
+name = "s3-polyglot-allowlist"
+dir = "rust/leanker/src/polyglot"
+extensions = [".rs"]
+allow_files = ["mod.rs", "extract.rs", "hash.rs", "ir.rs", "verify.rs"]
+reason = "Restricted source and SSA extraction with checked kernel admission."
 
 [[directory_allowlists]]
 name = "s3-open-allowlist"
@@ -425,6 +433,7 @@ reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (rat
 [[max_loc]]
 name = "s3-modular-cap"
 files = [
+  "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/io/import/**/*.rs",
   "rust/leanker/src/io/olean/**/*.rs",
   "rust/leanker/src/open/**/*.rs",

@@ -153,6 +153,9 @@ fn acquire_session(
 
 fn run_inner(req_json: &str) -> Result<String, String> {
     let req = req::parse_req(req_json)?;
+    if req.cmd == "verify_polyglot" {
+        return crate::polyglot::verify_json(req_json);
+    }
     if req.cmd == "audit_claims" {
         return exports::dispatch_audit_claims(req_json);
     }

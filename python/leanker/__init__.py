@@ -32,6 +32,7 @@ from .carriers import (
     WitnessedProp,
     finite_horizon,
 )
+from .polyglot import polyglot_verify
 from .proof import (
     calc,
     decide,
@@ -123,6 +124,7 @@ __all__ = [
     "nlinear",
     "obtain",
     "omega",
+    "polyglot_verify",
     "prod",
     "qed",
     "refl",

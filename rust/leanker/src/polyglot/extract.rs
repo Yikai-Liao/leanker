@@ -14,11 +14,7 @@ pub(super) struct Extracted {
     pub result: String,
 }
 
-pub(super) fn expression(
-    e: &Expr,
-    vars: &BTreeMap<String, String>,
-    guards: &mut Vec<String>,
-) -> Result<String, String> {
+fn expression(e: &Expr, vars: &BTreeMap<String, String>) -> Result<String, String> {
     Ok(match e {
         Expr::Ident(n, _) => vars
             .get(n)
@@ -33,11 +29,11 @@ pub(super) fn expression(
                 UnaryOp::Not => "not ",
                 _ => return Err("unsupported unary operator".into()),
             };
-            format!("({op}{})", expression(operand, vars, guards)?)
+            format!("({op}{})", expression(operand, vars)?)
         }
         Expr::Binary { op, lhs, rhs, .. } => {
-            let a = expression(lhs, vars, guards)?;
-            let b = expression(rhs, vars, guards)?;
+            let a = expression(lhs, vars)?;
+            let b = expression(rhs, vars)?;
             let op = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => return Err("unsupported subtraction semantics".into()),
@@ -65,9 +61,9 @@ pub(super) fn expression(
             ..
         } => format!(
             "({} if {} else {})",
-            expression(then_branch, vars, guards)?,
-            expression(cond, vars, guards)?,
-            expression(else_branch, vars, guards)?
+            expression(then_branch, vars)?,
+            expression(cond, vars)?,
+            expression(else_branch, vars)?
         ),
         _ => return Err("unsupported expression node".into()),
     })
@@ -80,8 +76,7 @@ pub(super) fn parse(source: &str, language: &str) -> Result<Extracted, String> {
     if language != "python" {
         return Err("unsupported language".into());
     }
-    let text = source;
-    let tokens = crate::lang::lexer::tokenize(&text).map_err(|e| e.to_string())?;
+    let tokens = crate::lang::lexer::tokenize(source).map_err(|e| e.to_string())?;
     let module = crate::lang::parser::parse_module(&tokens).map_err(|e| e.to_string())?;
     let mut functions = Vec::new();
     for item in module.items {
@@ -132,12 +127,10 @@ pub(super) fn parse(source: &str, language: &str) -> Result<Extracted, String> {
         }
         match s {
             Stmt::Assign { target, value, .. } => {
-                let v = expression(&value, &vars, &mut out.guards)?;
+                let v = expression(&value, &vars)?;
                 vars.insert(target, v);
             }
-            Stmt::Return { value: Some(v), .. } => {
-                out.result = expression(&v, &vars, &mut out.guards)?
-            }
+            Stmt::Return { value: Some(v), .. } => out.result = expression(&v, &vars)?,
             Stmt::Expr {
                 expr: Expr::Call { func, args, .. },
             } => {
@@ -155,7 +148,7 @@ pub(super) fn parse(source: &str, language: &str) -> Result<Extracted, String> {
                         CallArg::Pos(e) | CallArg::Kw { value: e, .. } => e,
                     };
                     if name == "given" {
-                        out.requires.push(expression(&e, &vars, &mut out.guards)?);
+                        out.requires.push(expression(&e, &vars)?);
                     } else {
                         posts.push(e);
                     }
@@ -169,7 +162,7 @@ pub(super) fn parse(source: &str, language: &str) -> Result<Extracted, String> {
     }
     vars.insert("result".into(), out.result.clone());
     for e in posts {
-        out.ensures.push(expression(&e, &vars, &mut out.guards)?);
+        out.ensures.push(expression(&e, &vars)?);
     }
     Ok(out)
 }
@@ -392,11 +385,7 @@ mod native {
                     _ => Expr::Ident(self.ident()?),
                 }
             };
-            loop {
-                let op = match self.tokens.get(self.at) {
-                    Some(Token::Sym(s)) => s.clone(),
-                    _ => break,
-                };
+            while let Some(Token::Sym(op)) = self.tokens.get(self.at) {
                 let prec = match op.as_str() {
                     "||" => 1,
                     "&&" => 2,
@@ -410,7 +399,7 @@ mod native {
                     break;
                 }
                 self.at += 1;
-                left = Expr::Binary(op, Box::new(left), Box::new(self.expr(prec + 1)?));
+                left = Expr::Binary(op.clone(), Box::new(left), Box::new(self.expr(prec + 1)?));
             }
             Ok(left)
         }
@@ -530,10 +519,10 @@ mod native {
                     let num = n
                         .parse::<u64>()
                         .map_err(|_| "integer literal out of range")?;
-                    if let Ty::Unsigned(w) = ty {
-                        if u128::from(num) > ((1u128 << w) - 1) {
-                            return Err("integer literal exceeds unsigned bitwidth".into());
-                        }
+                    if let Ty::Unsigned(w) = ty
+                        && u128::from(num) > ((1u128 << w) - 1)
+                    {
+                        return Err("integer literal exceeds unsigned bitwidth".into());
                     }
                     Value {
                         ty,

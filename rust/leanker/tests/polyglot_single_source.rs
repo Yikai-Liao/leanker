@@ -52,6 +52,10 @@ fn positive_guard_primir_is_kernel_admitted() {
     let receipt = leanker::driver::run_json_cmd(&request);
     assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
     assert!(
+        receipt.contains("\"correspondence_tier\":\"formal_compiler_ir\""),
+        "{receipt}"
+    );
+    assert!(
         receipt.contains("\"guard_elision_authorized\":true"),
         "{receipt}"
     );
@@ -148,6 +152,152 @@ fn fixed_width_overflow_and_ssa_exhaustion_fail_closed() {
         quote(ir)
     );
     assert!(leanker::driver::run_json_cmd(&request).contains("SSA id overflow after u64::MAX"));
+}
+
+#[test]
+fn native_ast_positive_cases() {
+    for (lang, source) in [
+        (
+            "rust",
+            "#[lk::ensures(result == x)] fn f(x: u8, flag: bool) -> u8 { if flag { return x; } else { x } }",
+        ),
+        (
+            "cpp",
+            "[[leanker::ensures(result == x)]] uint8_t f(uint8_t x, bool flag) { if (flag) { return x; } else { return x; } }",
+        ),
+        (
+            "rust",
+            "/// @ensures: result == true_val\nfn f(true_val: bool) -> bool { let local: bool = true_val; local }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == true_val\nbool f(bool true_val) { const bool local = true_val; return local; }",
+        ),
+        (
+            "rust",
+            "/// @requires: x <= 254\n/// @ensures: result == x + 1\nfn f(x: u8) -> u8 { x + 1 }",
+        ),
+        (
+            "cpp",
+            "// @requires: x <= 254\n// @ensures: result == x + 1\nuint8_t f(uint8_t x) { return x + 1; }",
+        ),
+    ] {
+        let receipt = verify(lang, source, "prove");
+        assert!(
+            receipt.contains("\"kernel_admitted\":true"),
+            "{source}\n{receipt}"
+        );
+        assert!(
+            receipt.contains("\"guard_elision_authorized\":false"),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("\"correspondence_tier\":\"surface_source_unverified\""),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains("cannot authorize guard elision"),
+            "{receipt}"
+        );
+        if source.contains("x + 1") {
+            assert!(!receipt.contains("\"guards\":[]"), "{receipt}");
+        }
+    }
+}
+
+#[test]
+fn native_ast_rejects_unsupported_and_ill_typed_programs() {
+    for (lang, sig, bodies) in [
+        (
+            "rust",
+            "fn f(x: u8) -> u8",
+            vec![
+                "let mut y = x; y",
+                "x = x + 1; x",
+                "while true { x }",
+                "for y in x { x }",
+                "&x",
+                "x as u64",
+                "if true { x }",
+                "return x; x",
+                "if true { x } else { x } x",
+                "let x = 1; x",
+                "let y: bool = x; x",
+                "256",
+                "x + true",
+                "x - 1",
+                "x / 1",
+                "x % 1",
+                "x(1)",
+                "x[0]",
+                "x.field",
+                "let y = x; let y = x; y",
+                "return x; return x;",
+                "if true { let y = x; } else { x }",
+                "1u8",
+                "\"text\"",
+                "x++",
+                "x--",
+                "x += 1; x",
+            ],
+        ),
+        (
+            "cpp",
+            "uint8_t f(uint8_t x)",
+            vec![
+                "uint8_t y = x; return y;",
+                "x = x + 1; return x;",
+                "while (true) {} return x;",
+                "for (;;) {} return x;",
+                "return &x;",
+                "return static_cast<uint8_t>(x);",
+                "if (true) { return x; }",
+                "return x; return x;",
+                "if (true) { return x; } else {}",
+                "return x + true;",
+                "return 256;",
+                "return x / 1;",
+                "return x * false;",
+            ],
+        ),
+    ] {
+        for body in bodies {
+            let source = format!("// @ensures: result == x\n{sig} {{ {body} }}");
+            let receipt = verify(lang, &source, "prove");
+            assert!(receipt.contains("\"ok\":false"), "{source}\n{receipt}");
+        }
+    }
+    for (lang, source) in [
+        (
+            "rust",
+            "// @ensures: result == x\nfn f(x: i64) -> i64 { x + 1 }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == x\nint f(int x) { return x + 1; }",
+        ),
+    ] {
+        let receipt = verify(lang, source, "prove");
+        assert!(
+            receipt.contains("unsupported signed/overflowing arithmetic semantics"),
+            "{receipt}"
+        );
+    }
+    for prefix in [
+        "// unknown\n",
+        "/* comment */",
+        "#[unknown(x)]",
+        "#[lk::ensures(x)\n",
+    ] {
+        assert!(
+            verify(
+                "rust",
+                &format!("{prefix} fn f(x: u8) -> u8 {{ x }}"),
+                "prove"
+            )
+            .contains("\"ok\":false")
+        );
+    }
 }
 
 #[test]

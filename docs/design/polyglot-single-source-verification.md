@@ -20,7 +20,7 @@ This follows Rattle's useful architectural idea of validating compiler-produced 
 
 ### Assurance levels
 
-- **prove** means the extracted universal proposition is admitted by the `leanker` kernel through checked declarations/theorems and a `ClaimSet`. Authorization is tied to the artifact hash, extractor version, and normalized VC hash. Only this level can authorize guard elision, and only for the exact artifact and guards covered by the proof.
+- **prove** means the extracted universal proposition is admitted by the `leanker` kernel through checked declarations/theorems and a `ClaimSet`. Authorization is tied to the artifact hash, extractor version, and normalized VC hash. Only this level can authorize guard elision. Authorization additionally requires supplied, validated `PrimIR`, `correspondence_tier == "formal_compiler_ir"`, a nonempty guard set, and empty diagnostics. The receipt binds `source_sha256`, `ir_sha256`, and `vc_sha256` to the exact artifact and guards covered by the proof. Surface-source proofs without `PrimIR` always report `correspondence_tier == "surface_source_unverified"` and `guard_elision_authorized == false`, even when kernel admission succeeds and unsigned arithmetic generated guards.
 - **instance** means a concrete input and output satisfy the extracted contract. It is evidence for that instance and never authorizes universal guard elision.
 - **concolic** means concrete execution is paired with extracted path conditions. It can find counterexamples and guide proof attempts. It does not itself establish universal safety.
 
@@ -36,9 +36,26 @@ A `guard_pred` may be elided only after a universal kernel proof covers its prec
 
 All three paths lower into the same closed VC representation and call the existing checked kernel admission path. Extractors must not introduce axioms or bypass `add_decl_checked`, `add_theorem_checked`, or `ClaimSet`.
 
+### Rust and C++ surface grammar
+
+A dedicated lexer and recursive-descent parser construct an AST before typed VC lowering. Contracts are parsed as expressions through the same parser. Accepted markers are `/// @requires: ...`, `/// @ensures: ...`, their `//` forms, Rust `#[lk::requires(...)]` / `#[lk::ensures(...)]`, and C++ `[[leanker::requires(...)]]` / `[[leanker::ensures(...)]]`. Unknown comments, characters, string literals, malformed attributes, and integer suffixes are errors. Boolean keywords are complete tokens, so identifiers such as `true_val` are preserved.
+
+Each input contains exactly one function with explicitly typed parameters and return type. Rust uses `fn name(parameters) -> Ty { ... }`. C++ uses `Ty name(parameters) { ... }`. Generics, qualifiers, pointers, references, and extra items are rejected.
+
+- Types include `bool`, Rust `u8/u16/u32/u64`, C++ `uint8_t/uint16_t/uint32_t/uint64_t`, Rust `i8/i16/i32/i64`, and C++ `int`, `long`, and `int8_t/int16_t/int32_t/int64_t`.
+- Blocks contain immutable Rust `let name [: Ty] = expr;` or C++ `const Ty name = expr;`, followed by `return expr;` or a Rust tail expression. Shadowing, reassignment, mutable declarations, and unreachable statements are errors.
+- `if condition { ... } else { ... }` requires both branches to produce a well-typed value. C++ conditions require parentheses and branch values use explicit returns. Nested branches are supported. Missing `else` and fallthrough branches are errors.
+- Expressions include decimal integers, boolean literals, identifiers, parentheses, `!`, comparisons, equality, `&&`, `||`, and unsigned `+`/`*`. Operand types must agree. Unsigned literals must fit their width. Each unsigned addition or multiplication generates an explicit mathematical result bound `expr <= 2^width - 1`. Parameter bounds become hypotheses. Branch overflow obligations are conservatively unconditional, which can reject safe path-dependent programs.
+- Signed/platform integers support pure value flow, equality, and comparisons. Arithmetic `+`, `-`, `*`, `/`, `%`, and unary `-` fails with `unsupported signed/overflowing arithmetic semantics`. Unsigned subtraction, division, and remainder are also rejected pending exact lowering.
+- Loops, calls, indexing, field access, casts, and address/dereference operations are rejected.
+
+The current VC compiler can deny some otherwise well-typed boolean-negation or conditional propositions. Such failures return denial receipts and never authorize elision. Identical typed branches are collapsed before VC generation.
+
+The current VC integer representation is natural-valued, including the surface model of signed inputs. Surface receipts therefore make no source-correspondence claim and cannot authorize guard elision. Supplied `PrimIR` continues through the existing SSA-order, representation, bound, and overflow validation in `ir::extract`. Its `formal_compiler_ir` receipt tier identifies that validated IR path. Compiler correctness and source-to-IR equivalence remain separate obligations.
+
 ### Required outcomes
 
-Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, and `guard_elision_authorized` boolean. The boolean is true only for a successful universal proof bound to the exact guard and artifact hashes.
+Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, and `guard_elision_authorized` boolean. The boolean is true only for a successful universal proof with validated formal compiler IR, a nonempty guard set, empty diagnostics, and the exact source/IR/VC hashes. Surface proofs always leave it false and include a caveat that surface extraction without formal compiler IR (`PrimIR`) cannot authorize guard elision.
 
 ### Trust boundary and limitations
 

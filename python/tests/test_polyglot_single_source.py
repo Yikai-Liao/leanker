@@ -49,6 +49,7 @@ def test_primir_guard_pred_is_kernel_admitted() -> None:
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
     assert receipt["kernel_admitted"] is True
     assert receipt["guard_elision_authorized"] is True
+    assert receipt["correspondence_tier"] == "formal_compiler_ir"
     assert receipt["guards"]
     assert receipt["ir_sha256"]
     assert receipt["diagnostics"] == []
@@ -104,6 +105,59 @@ def test_primir_u8_addition_overflow(first: str, admitted: bool) -> None:
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
     assert receipt["kernel_admitted"] is admitted
     assert receipt["guard_elision_authorized"] is admitted
+
+
+@pytest.mark.parametrize(
+    ("language", "source"),
+    [
+        ("rust", "#[lk::ensures(result == x)] fn f(x: u8, flag: bool) -> u8 { if flag { x } else { return x; } }"),
+        ("cpp", "[[leanker::ensures(result == x)]] uint8_t f(uint8_t x, bool flag) { if (flag) { return x; } else { return x; } }"),
+        ("rust", "/// @ensures: result == true_val\nfn f(true_val: bool) -> bool { let v: bool = true_val; v }"),
+        ("cpp", "// @ensures: result == true_val\nbool f(bool true_val) { const bool v = true_val; return v; }"),
+        ("rust", "/// @requires: x <= 254\n/// @ensures: result == x + 1\nfn f(x: u8) -> u8 { x + 1 }"),
+        ("cpp", "// @requires: x <= 254\n// @ensures: result == x + 1\nuint8_t f(uint8_t x) { return x + 1; }"),
+    ],
+)
+def test_native_surface_proofs_never_authorize(language: str, source: str) -> None:
+    receipt = leanker.polyglot_verify(source, language=language)
+    assert receipt["kernel_admitted"] is True
+    assert receipt["guard_elision_authorized"] is False
+    assert receipt["correspondence_tier"] == "surface_source_unverified"
+    assert receipt["ir_sha256"] is None
+    caveats = receipt["caveats"]
+    assert isinstance(caveats, list)
+    assert any(isinstance(c, str) and "cannot authorize guard elision" in c for c in caveats)
+    if "x + 1" in source:
+        assert receipt["guards"]
+
+
+@pytest.mark.parametrize(
+    ("language", "signature", "body"),
+    [
+        ("rust", "fn f(x: u8) -> u8", body)
+        for body in [
+            "let mut y = x; y", "x = x + 1; x", "while true { x }",
+            "for y in x { x }", "&x", "x as u64", "if true { x }",
+            "return x; x", "let x = 1; x", "x + true", "256", "1u8",
+            "x - 1", "x / 1", "x % 1", "x(1)", "x[0]", "x.field",
+        ]
+    ] + [
+        ("cpp", "uint8_t f(uint8_t x)", body)
+        for body in [
+            "uint8_t y = x; return y;", "x = x + 1; return x;",
+            "while (true) {} return x;", "for (;;) {} return x;", "return &x;",
+            "return static_cast<uint8_t>(x);", "if (true) { return x; }",
+            "return x; return x;", "return x + true;", "return 256;",
+        ]
+    ] + [
+        ("rust", "fn f(x: i64) -> i64", "x + 1"),
+        ("cpp", "int f(int x)", "return x + 1;"),
+    ],
+)
+def test_native_parser_fails_closed(language: str, signature: str, body: str) -> None:
+    source = f"// @ensures: result == x\n{signature} {{ {body} }}"
+    with pytest.raises(leanker.VerifyError):
+        leanker.polyglot_verify(source, language=language)
 
 
 def test_primir_unknown_opcode_is_explicitly_rejected() -> None:

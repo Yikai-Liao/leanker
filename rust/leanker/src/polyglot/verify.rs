@@ -76,10 +76,18 @@ pub fn verify_json(request: &str) -> Result<String, String> {
         .map(|s| quote(&sha256(s)))
         .unwrap_or_else(|| "null".into());
     let mut diagnostics = Vec::new();
-    let caveats = vec![
+    let correspondence_tier = if primir.is_some() {
+        "formal_compiler_ir"
+    } else {
+        "surface_source_unverified"
+    };
+    let mut caveats = vec![
         "Extractor correspondence, machine overflow, and compiler correctness are outside the kernel TCB"
             .to_owned(),
     ];
+    if primir.is_none() {
+        caveats.push("Surface source extraction without a formal compiler IR (PrimIR) cannot authorize guard elision".into());
+    }
     let mut admitted = false;
     let mut theorem = String::new();
     if assurance == "prove" {
@@ -157,12 +165,18 @@ pub fn verify_json(request: &str) -> Result<String, String> {
         .map(|s| quote(s))
         .collect::<Vec<_>>()
         .join(",");
+    let guard_elision_authorized = admitted
+        && assurance == "prove"
+        && primir.is_some()
+        && correspondence_tier == "formal_compiler_ir"
+        && !extracted.guards.is_empty()
+        && diagnostics.is_empty();
     Ok(format!(
-        "{{\"ok\":true,\"source_sha256\":{},\"ir_sha256\":{ir_hash},\"extractor_version\":\"leanker-polyglot-0.1\",\"vc_sha256\":{},\"assurance_level\":{},\"kernel_admitted\":{admitted},\"theorem_name\":{},\"guard_elision_authorized\":{},\"guards\":[{guards}],\"caveats\":[{caveat}],\"diagnostics\":[{diag}]}}",
+        "{{\"ok\":true,\"source_sha256\":{},\"ir_sha256\":{ir_hash},\"extractor_version\":\"leanker-polyglot-0.1\",\"vc_sha256\":{},\"assurance_level\":{},\"kernel_admitted\":{admitted},\"theorem_name\":{},\"correspondence_tier\":\"{correspondence_tier}\",\"guard_elision_authorized\":{},\"guards\":[{guards}],\"caveats\":[{caveat}],\"diagnostics\":[{diag}]}}",
         quote(&source_hash),
         quote(&vc_hash),
         quote(&assurance),
         quote(&theorem),
-        admitted && assurance == "prove" && !extracted.guards.is_empty() && diagnostics.is_empty()
+        guard_elision_authorized
     ))
 }

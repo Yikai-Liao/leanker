@@ -262,6 +262,42 @@ def test_signed_native_parameters_fail_closed_through_ffi(
         leanker.polyglot_verify(source, language=language)
 
 
+@pytest.mark.parametrize("ty", ["i8", "i16", "i32", "i64", "i128", "isize"])
+def test_every_rust_signed_spelling_fails_closed(ty: str) -> None:
+    source = f"// @ensures: result == x\nfn f(x: {ty}) -> {ty} {{ x }}"
+    with pytest.raises(
+        leanker.VerifyError, match="unsupported signed/overflowing integer type"
+    ):
+        leanker.polyglot_verify(source, language="rust")
+
+
+@pytest.mark.parametrize(
+    "ty",
+    [
+        "int",
+        "long",
+        "short",
+        "signed",
+        "char",
+        "signed char",
+        "signed int",
+        "short int",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "intptr_t",
+        "ssize_t",
+    ],
+)
+def test_every_cpp_signed_spelling_fails_closed(ty: str) -> None:
+    source = f"// @ensures: result == x\n{ty} f({ty} x) {{ return x; }}"
+    with pytest.raises(
+        leanker.VerifyError, match="unsupported signed/overflowing integer type"
+    ):
+        leanker.polyglot_verify(source, language="cpp")
+
+
 def test_primir_guard_tail_is_rejected() -> None:
     source = "def f(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n"
     primir: leanker.JsonObject = {

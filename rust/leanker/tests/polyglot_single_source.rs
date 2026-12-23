@@ -412,6 +412,45 @@ fn native_ast_rejects_unsupported_and_ill_typed_programs() {
 }
 
 #[test]
+fn every_rust_signed_spelling_fails_closed() {
+    for ty in ["i8", "i16", "i32", "i64", "i128", "isize"] {
+        let source = format!("// @ensures: result == x\nfn f(x: {ty}) -> {ty} {{ x }}");
+        let receipt = verify("rust", &source, "prove");
+        assert!(
+            receipt.contains("unsupported signed/overflowing integer type"),
+            "{source}\n{receipt}"
+        );
+    }
+}
+
+#[test]
+fn every_cpp_signed_spelling_fails_closed() {
+    for ty in [
+        "int",
+        "long",
+        "short",
+        "signed",
+        "char",
+        "signed char",
+        "signed int",
+        "short int",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "intptr_t",
+        "ssize_t",
+    ] {
+        let source = format!("// @ensures: result == x\n{ty} f({ty} x) {{ return x; }}");
+        let receipt = verify("cpp", &source, "prove");
+        assert!(
+            receipt.contains("unsupported signed/overflowing integer type"),
+            "{source}\n{receipt}"
+        );
+    }
+}
+
+#[test]
 fn unsupported_source_fails_closed() {
     for (lang, source) in [
         ("python", "def f(x: int):\n    while True:\n        pass\n"),

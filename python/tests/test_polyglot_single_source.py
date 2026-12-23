@@ -82,6 +82,30 @@ def test_primir_out_of_order_ids_are_rejected() -> None:
         leanker.polyglot_verify(source, language="python", primir=primir)
 
 
+@pytest.mark.parametrize(("first", "admitted"), [("255", False), ("x", True)])
+def test_primir_u8_addition_overflow(first: str, admitted: bool) -> None:
+    source = (
+        "def f(x: int) -> int:\n"
+        "    lk.given(x <= 254)\n"
+        "    lk.ensures(result == x)\n"
+        "    return x\n"
+    )
+    primir: leanker.JsonObject = {
+        "flat_ssa": [
+            {"id": 1, "op": "constant", "rep": "u8", "value": first},
+            {"id": 2, "op": "constant", "rep": "u8", "value": "1"},
+            {"id": 3, "op": "binary", "rep": "u8", "args": [1, 2], "operator": "+"},
+            {"id": 4, "op": "constant", "rep": "u8", "value": "0"},
+            {"id": 5, "op": "compare", "rep": "bool_", "args": [1, 1] if admitted else [3, 4], "operator": "==" if admitted else ">"},
+            {"id": 6, "op": "guard_pred", "rep": "bool_", "args": [5]},
+            {"id": 7, "op": "constant", "rep": "u8", "value": "x"},
+        ]
+    }
+    receipt = leanker.polyglot_verify(source, language="python", primir=primir)
+    assert receipt["kernel_admitted"] is admitted
+    assert receipt["guard_elision_authorized"] is admitted
+
+
 def test_primir_unknown_opcode_is_explicitly_rejected() -> None:
     source = "def identity(x: int) -> int:\n    lk.ensures(result == x)\n    return x\n"
     primir: leanker.JsonObject = {

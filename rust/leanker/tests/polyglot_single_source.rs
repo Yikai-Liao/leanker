@@ -119,6 +119,38 @@ fn source_underflow_is_rejected() {
     assert!(receipt.contains("\"ok\":false"), "{receipt}");
 }
 #[test]
+fn fixed_width_overflow_and_ssa_exhaustion_fail_closed() {
+    let source = "def f(x: int) -> int:\n    lk.given(x <= 254)\n    lk.ensures(result == x)\n    return x\n";
+    for (first, admitted) in [("255", false), ("x", true)] {
+        let (left, right, op) = if admitted { (1, 1, "==") } else { (3, 4, ">") };
+        let ir = format!(
+            r#"{{"flat_ssa":[{{"id":1,"op":"constant","rep":"u8","value":"{first}"}},{{"id":2,"op":"constant","rep":"u8","value":"1"}},{{"id":3,"op":"binary","rep":"u8","args":[1,2],"operator":"+"}},{{"id":4,"op":"constant","rep":"u8","value":"0"}},{{"id":5,"op":"compare","rep":"bool_","args":[{left},{right}],"operator":"{op}"}},{{"id":6,"op":"guard_pred","rep":"bool_","args":[5]}},{{"id":7,"op":"constant","rep":"u8","value":"x"}}]}}"#
+        );
+        let request = format!(
+            "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
+            quote(source),
+            quote(&ir)
+        );
+        let receipt = leanker::driver::run_json_cmd(&request);
+        assert!(
+            receipt.contains(&format!("\"kernel_admitted\":{admitted}")),
+            "{receipt}"
+        );
+        assert!(
+            receipt.contains(&format!("\"guard_elision_authorized\":{admitted}")),
+            "{receipt}"
+        );
+    }
+    let ir = r#"{"flat_ssa":[{"id":18446744073709551615,"op":"constant","rep":"u8","value":"0"},{"id":1,"op":"constant","rep":"u8","value":"0"}]}"#;
+    let request = format!(
+        "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
+        quote(source),
+        quote(ir)
+    );
+    assert!(leanker::driver::run_json_cmd(&request).contains("SSA id overflow after u64::MAX"));
+}
+
+#[test]
 fn unsupported_source_fails_closed() {
     for (lang, source) in [
         ("python", "def f(x: int):\n    while True:\n        pass\n"),

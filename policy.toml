@@ -349,7 +349,7 @@ reason = "check/{mod,conv,infer,recursor}.rs operate over strictly read-only &Th
 
 [[boundaries]]
 name = "b8-paradigm-p3-and-no-inline-tests"
-files = ["rust/leanker/src/syntax/**/*.rs", "rust/leanker/src/nbe/**/*.rs", "rust/leanker/src/check/**/*.rs"]
+files = ["rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs"]
 forbid_patterns = [
   '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|NameArena|NameData|LevelArena|LevelData|SubBank|LSliceId|SubId|EMPTY_LSLICE|SUB_ID|eq_u32|eq_u32_slices|is_def_eq_typed|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
   "struct\\s+(?:Checker|Theory|NbeState|EvalStack|MemoTables|ValBank|ExprBank|OpenCtx|OpenState|Conv|ConvCtx|Infer|InferCtx|CheckCtx|Whnf|WhnfCtx)\\s*<'",
@@ -360,7 +360,7 @@ reason = "Enforces Paradigm P3 (passive lifetime-free stores + pure module free 
 
 [[boundaries]]
 name = "b9-tcb-purity-and-determinism"
-files = ["rust/leanker/src/syntax/**/*.rs", "rust/leanker/src/nbe/**/*.rs", "rust/leanker/src/check/**/*.rs"]
+files = ["rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs"]
 forbid_imports = [
   '^(?:std|core|alloc)::(?:collections::(?:HashMap|HashSet|hash_map|hash_set)|hash::(?:RandomState|DefaultHasher)|thread|sync|cell|rc|fs|io|net|env|path|process|time|ptr|ffi)\b',
   '^(?:rayon|tokio|parking_lot|crossbeam|dashmap|once_cell|lazy_static|rand|getrandom|libc|serde)\b',

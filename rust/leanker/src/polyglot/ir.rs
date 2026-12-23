@@ -57,6 +57,22 @@ const OPS: &[&str] = &[
     "stream_kernel",
 ];
 
+enum ExpectedId {
+    Any,
+    Exact(u64),
+    Exhausted,
+}
+
+fn unsigned_max(rep: &str) -> Option<u128> {
+    match rep {
+        "u8" => Some(u8::MAX as u128),
+        "u16" => Some(u16::MAX as u128),
+        "u32" => Some(u32::MAX as u128),
+        "u64" => Some(u64::MAX as u128),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Row {
     id: Option<u64>,
@@ -108,23 +124,33 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
     }
     let mut values: BTreeMap<u64, String> = BTreeMap::new();
     let mut result = None;
-    let mut expected_id = None;
+    let mut expected_id = ExpectedId::Any;
     for r in rows {
         let id = r.id.ok_or("missing SSA id")?;
+        match expected_id {
+            ExpectedId::Exhausted => return Err("SSA id overflow after u64::MAX".into()),
+            ExpectedId::Exact(expected) if id != expected => {
+                return Err("non-sequential SSA id".into());
+            }
+            _ => {}
+        }
         if values.contains_key(&id) {
             return Err("duplicate SSA id".into());
         }
-        if let Some(expected) = expected_id {
-            if id != expected {
-                return Err("non-sequential SSA id".into());
-            }
-        }
-        expected_id = id.checked_add(1);
+        expected_id = match id.checked_add(1) {
+            Some(next) => ExpectedId::Exact(next),
+            None => ExpectedId::Exhausted,
+        };
         if !REPS.contains(&r.rep.as_str()) {
             return Err(format!("unknown PrimIR rep {}", r.rep));
         }
         if !OPS.contains(&r.op.as_str()) {
             return Err(format!("unknown PrimIR op {}", r.op));
+        }
+        if matches!(r.op.as_str(), "constant" | "binary" | "compare")
+            && matches!(r.rep.as_str(), "i8" | "i16" | "i32" | "i64")
+        {
+            return Err("unsupported signed fixed-width arithmetic semantics".into());
         }
         let args = r
             .args
@@ -144,6 +170,14 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
                 {
                     return Err("unsupported SSA constant".into());
                 }
+                if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
+                    if let Some(max) = unsigned_max(&r.rep) {
+                        let value = v.parse::<u128>().map_err(|_| "SSA constant out of range")?;
+                        if value > max {
+                            return Err("SSA constant out of range".into());
+                        }
+                    }
+                }
                 v
             }
             "binary" | "compare" if args.len() == 2 => {
@@ -154,7 +188,13 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
                 if !["+", "*", "==", "!=", "<", "<=", ">", ">="].contains(&op.as_str()) {
                     return Err("unsupported SSA operator".into());
                 }
-                format!("({} {op} {})", args[0], args[1])
+                let expr = format!("({} {op} {})", args[0], args[1]);
+                if r.op == "binary" && matches!(op.as_str(), "+" | "*") {
+                    if let Some(max) = unsigned_max(&r.rep) {
+                        out.guards.push(format!("({expr} <= {max})"));
+                    }
+                }
+                expr
             }
             "guard_pred" if args.len() == 1 => {
                 out.guards.push(args[0].clone());

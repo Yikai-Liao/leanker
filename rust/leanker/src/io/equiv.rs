@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use flexser::JsonCursor;
 
-use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::expr::{ExprId, ExprKind};
 use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
+use crate::io::olean::decode_olean_path_decls;
 use crate::lang::CompiledDecl;
-use crate::olean::decode_olean_path_decls;
+use crate::syntax::theory::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, LevelView, NameBank, NameId, NameView, format_name, intern_level_imax,
     intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,

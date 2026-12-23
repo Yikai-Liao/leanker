@@ -2,7 +2,6 @@
 
 //! Bidirectional expression, operator, HOAS binder, and certifying solver lowering for `lk`.
 
-use crate::env::{ConstantInfo, DeclKind, Safety};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::lang::lower::{LocalSlot, LowerCtx, lk_attr_name};
 use crate::lang::parser::{CallArg, Expr};
@@ -13,6 +12,7 @@ use crate::lang::{CompileError, CompileMode, Span, TODO_HOLE_BIT};
 use crate::solve::{
     HypEntry, linarith::prove_linarith, prove_omega, prove_refl, ring::prove_ring, simp::prove_simp,
 };
+use crate::syntax::theory::{ConstantInfo, DeclKind, Safety};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, NatLit, format_name, intern_dotted_name,
     intern_level_imax, intern_level_max, intern_level_param, intern_level_succ, intern_name_str,

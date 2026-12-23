@@ -15,11 +15,11 @@ pub mod simp;
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, LevelView, NameId, NatLit, format_name, level_view,
 };
-use crate::tc::ScopedTcSession;
 
 pub use decide::prove_decide;
 pub use linarith::prove_linarith;

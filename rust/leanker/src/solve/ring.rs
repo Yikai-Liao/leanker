@@ -12,13 +12,13 @@ use std::collections::HashMap;
 
 use super::project_ring_class;
 
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
 use crate::syntax::LevelId;
-use crate::tc::ScopedTcSession;
 
 type PolyId = u32;
 

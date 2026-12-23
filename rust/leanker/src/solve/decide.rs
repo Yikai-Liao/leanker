@@ -2,11 +2,11 @@
 
 //! Kernel-certified ground decision procedure.
 
-use crate::env::Environment;
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{ExprId, ExprKind};
 use crate::solve::{HypEntry, SolveError, mk_eq_refl};
+use crate::syntax::theory::Environment;
 use crate::syntax::{LevelId, NameId, lookup_dotted_name};
-use crate::tc::ScopedTcSession;
 
 /// Prove an equality goal when its sides are definitionally equal.
 pub fn prove_decide(

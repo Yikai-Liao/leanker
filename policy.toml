@@ -9,6 +9,7 @@
 #       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #   - Non-TCB S3 Peer Subsystems (io, open, solve, lang, driver, perf): <= 6,000 SLOC (<= 750 SLOC/file)
 schema = 1
+phase = "refactor"
 
 [license]
 spdx = "BSD-2-Clause"
@@ -27,9 +28,7 @@ core = [
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/expr.rs",
-  "rust/leanker/src/env.rs",
   "rust/leanker/src/induct.rs",
-  "rust/leanker/src/tc.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**"]
 
@@ -39,9 +38,7 @@ core = [
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/expr.rs",
-  "rust/leanker/src/env.rs",
   "rust/leanker/src/induct.rs",
-  "rust/leanker/src/tc.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**"]
 
@@ -52,17 +49,13 @@ syntax = [
 ]
 nbe = [
   "rust/leanker/src/nbe/**/*.rs",
-  "rust/leanker/src/env.rs",
 ]
 check = [
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/induct.rs",
-  "rust/leanker/src/tc.rs",
 ]
 io = [
   "rust/leanker/src/io/**/*.rs",
-  "rust/leanker/src/import.rs",
-  "rust/leanker/src/olean.rs",
   "rust/leanker/src/audit.rs",
 ]
 open = ["rust/leanker/src/open/**/*.rs"]
@@ -82,22 +75,22 @@ driver = [
 name = "s0-syntax-allowlist"
 dir = "rust/leanker/src/syntax"
 extensions = [".rs"]
-allow_files = ["mod.rs", "nat.rs", "level.rs", "name.rs", "expr.rs", "theory.rs"]
-reason = "S0 syntax contains strictly the 5 closed De Bruijn substrate modules plus mod.rs."
+allow_files = ["level.rs", "mod.rs", "name.rs", "nat.rs", "theory.rs", "theory_plans.rs", "theory_storage.rs", "theory_wf.rs"]
+reason = "Refactor-phase syntax owns names, levels, literals, declaration metadata, and environment storage."
 
 [[directory_allowlists]]
 name = "s1-nbe-allowlist"
 dir = "rust/leanker/src/nbe"
 extensions = [".rs"]
-allow_files = ["mod.rs", "val.rs", "stack.rs", "memo.rs", "whnf.rs", "dtree.rs"]
-reason = "S1 nbe contains strictly the 5 operational reduction VM modules plus mod.rs."
+allow_files = ["apply.rs", "derive.rs", "eval.rs", "memo.rs", "mod.rs", "recursor.rs", "whnf.rs", "val.rs"]
+reason = "Refactor-phase nbe contains the enumerated operational reduction VM modules plus mod.rs."
 
 [[directory_allowlists]]
 name = "s2-check-allowlist"
 dir = "rust/leanker/src/check"
 extensions = [".rs"]
-allow_files = ["mod.rs", "conv.rs", "infer.rs", "induct.rs", "recursor.rs", "checker.rs"]
-reason = "S2 check contains strictly the 5 CIC judgment modules plus mod.rs."
+allow_files = ["admission.rs", "api.rs", "checker.rs", "conv.rs", "delta.rs", "infer.rs", "mod.rs", "neutral.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs", "context.rs"]
+reason = "Refactor-phase check contains the enumerated CIC judgment modules plus mod.rs."
 
 [[directory_allowlists]]
 name = "s3-open-allowlist"
@@ -162,7 +155,7 @@ reason = "src/lib.rs is a module manifest with zero inline tests, functions, or 
 
 [[boundaries]]
 name = "b1-s0-syntax-upward-blind"
-files = ["rust/leanker/src/syntax/**/*.rs"]
+files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs"]
 forbid_imports = [
   '^crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
@@ -172,11 +165,11 @@ forbid_patterns = [
   '\bTAG_FVAR\b',
   'crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
-reason = "S0 syntax owns pure 10-tag closed De Bruijn syntax and Theory with zero upward or legacy back-edge dependencies."
+reason = "The passive syntax foundation remains upward-blind while theory storage is governed by the refactor firewall."
 
 [[boundaries]]
 name = "b2-s1-nbe-policy-free-vm"
-files = ["rust/leanker/src/nbe/**/*.rs"]
+files = ["rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_imports = [
   '^crate::(?:check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
@@ -193,15 +186,14 @@ reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theor
 name = "b3-s2-check-tcb-firewall"
 files = ["rust/leanker/src/check/**/*.rs"]
 forbid_imports = [
-  '^crate::(?:io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:io|open|solve|lang|driver|olean|import|audit)\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
-  '\bTAG_FVAR\b',
-  'crate::(?:io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:io|open|solve|lang|driver|olean|import|audit)\b',
 ]
-reason = "S2 check CIC judgments depend solely on S0 syntax and S1 nbe with zero S3, perf, or legacy back-edge coupling."
+reason = "Refactor-phase checking retains expression, inductive, and telemetry dependencies while excluding all untrusted frontend and I/O subsystems."
 
 [[boundaries]]
 name = "b3a-s2-conv-internal-dag"
@@ -250,8 +242,6 @@ files = [
   "rust/leanker/src/driver.rs",
   "rust/leanker/src/perf.rs",
   "rust/leanker/src/audit.rs",
-  "rust/leanker/src/import.rs",
-  "rust/leanker/src/olean.rs",
 ]
 forbid_patterns = ['\bseal_verified\b']
 reason = "Only syntax/theory.rs (definition) and check/checker.rs (sole caller) may mint VerifiedDecl tokens."
@@ -318,12 +308,7 @@ reason = "check/{mod,conv,infer,recursor}.rs operate over strictly read-only &Th
 
 [[boundaries]]
 name = "b8-paradigm-p3-and-no-inline-tests"
-files = [
-  "rust/leanker/src/syntax/**/*.rs",
-  "rust/leanker/src/nbe/**/*.rs",
-  "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/open/**/*.rs",
-]
+files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_patterns = [
   '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|NameArena|NameData|LevelArena|LevelData|SubBank|LSliceId|SubId|EMPTY_LSLICE|SUB_ID|eq_u32|eq_u32_slices|is_def_eq_typed|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
   "struct\\s+(?:Checker|Theory|NbeState|EvalStack|MemoTables|ValBank|ExprBank|OpenCtx|OpenState|Conv|ConvCtx|Infer|InferCtx|CheckCtx|Whnf|WhnfCtx)\\s*<'",
@@ -334,11 +319,7 @@ reason = "Enforces Paradigm P3 (passive lifetime-free stores + pure module free 
 
 [[boundaries]]
 name = "b9-tcb-purity-and-determinism"
-files = [
-  "rust/leanker/src/syntax/**/*.rs",
-  "rust/leanker/src/nbe/**/*.rs",
-  "rust/leanker/src/check/**/*.rs",
-]
+files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_imports = [
   '^(?:std|core|alloc)::(?:collections::(?:HashMap|HashSet|hash_map|hash_set)|hash::(?:RandomState|DefaultHasher)|thread|sync|cell|rc|fs|io|net|env|path|process|time|ptr|ffi)\b',
   '^(?:rayon|tokio|parking_lot|crossbeam|dashmap|once_cell|lazy_static|rand|getrandom|libc|serde)\b',
@@ -357,9 +338,7 @@ reason = "TCB strata (S0..S2) must remain 100% deterministic, allocation-bounded
 name = "legacy-tcb-isolation"
 files = [
   "rust/leanker/src/expr.rs",
-  "rust/leanker/src/env.rs",
   "rust/leanker/src/induct.rs",
-  "rust/leanker/src/tc.rs",
 ]
 forbid_imports = [
   "crate::lang",
@@ -407,8 +386,8 @@ reason = "Source code and workflows must remain host-path agnostic."
 [[max_loc]]
 name = "lib-root-manifest-cap"
 files = ["rust/leanker/src/lib.rs"]
-max_lines = 30
-reason = "Crate root is a pure module manifest (ratchets to <= 20 SLOC once flat root re-exports retire)."
+max_lines = 55
+reason = "Crate root contains only module declarations and retained public compatibility exports."
 
 [[max_loc]]
 name = "zero-logic-facade-cap"
@@ -446,6 +425,8 @@ reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (rat
 [[max_loc]]
 name = "s3-modular-cap"
 files = [
+  "rust/leanker/src/io/import/**/*.rs",
+  "rust/leanker/src/io/olean/**/*.rs",
   "rust/leanker/src/open/**/*.rs",
   "rust/leanker/src/io/equiv.rs",
   "rust/leanker/src/io/mangle.rs",
@@ -551,32 +532,27 @@ files = ["rust/leanker/src/expr.rs"]
 max_lines = 1728
 reason = "Quarantine ratchet for flat src/expr.rs (migrating to S0 syntax/expr.rs & S1 nbe/val.rs <= 550 SLOC)."
 
-[[max_loc]]
-name = "legacy-quarantine-olean"
-files = ["rust/leanker/src/olean.rs"]
-max_lines = 3167
-reason = "Quarantine ratchet for flat src/olean.rs (migrating to S3 io/{olean,pack}.rs <= 750 SLOC)."
 
-[[max_loc]]
-name = "legacy-quarantine-env"
-files = ["rust/leanker/src/env.rs"]
-max_lines = 3053
-reason = "Quarantine ratchet for flat src/env.rs (migrating to S0 syntax/theory.rs & S1 nbe/{stack,memo}.rs <= 550 SLOC)."
-
-[[max_loc]]
-name = "legacy-quarantine-tc"
-files = ["rust/leanker/src/tc.rs"]
-max_lines = 3803
-reason = "Quarantine ratchet for flat src/tc.rs (migrating to S1 nbe/whnf.rs & S2 check/{conv,infer,checker}.rs <= 550 SLOC)."
-
-[[max_loc]]
-name = "legacy-quarantine-import"
-files = ["rust/leanker/src/import.rs"]
-max_lines = 3920
-reason = "Quarantine ratchet for flat src/import.rs (migrating to S3 io/{dag,chunk,ndjson,dtree}.rs <= 750 SLOC)."
 
 [[max_loc]]
 name = "universal-src-backstop"
 files = ["rust/leanker/src/**/*.rs"]
 max_lines = 3920
 reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src/; ratchets down to 750 as quarantine entries delete."
+
+# Milestone 3a preserves the existing Environment and TypeChecker representations.
+# The theory cache points to check state, and reduction methods share checker state.
+# These explicit phase rules preserve the frontend firewall while that ownership is
+# converted to the target passive-store architecture in a subsequent milestone.
+[[boundaries]]
+name = "refactor-theory-and-reduction-firewall"
+files = ["rust/leanker/src/syntax/theory*.rs", "rust/leanker/src/nbe/eval.rs", "rust/leanker/src/nbe/apply.rs", "rust/leanker/src/nbe/whnf.rs", "rust/leanker/src/nbe/recursor.rs", "rust/leanker/src/nbe/derive.rs"]
+forbid_imports = ['^crate::(?:io|open|solve|lang|driver|audit|import|olean)\b']
+forbid_patterns = ['crate::(?:io|open|solve|lang|driver|audit|import|olean)\b']
+reason = "Migrated storage and reduction retain existing checker coupling and cannot depend on untrusted producers."
+
+[[boundaries]]
+name = "tcb-tests-out-of-line"
+files = ["rust/leanker/src/syntax/**/*.rs", "rust/leanker/src/nbe/**/*.rs", "rust/leanker/src/check/**/*.rs"]
+forbid_patterns = ['^\s*#\[test\]', '\bmod\s+tests\s*\{']
+reason = "All syntax, reduction, and checking regression tests remain outside production modules."

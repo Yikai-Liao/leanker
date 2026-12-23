@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::env::{EnvMark, Environment};
 use crate::io::equiv::{
     ComparatorConfig, audit_against_challenge_ndjson, audit_strict_olean_equivalence,
 };
 use crate::io::lift::{ExtractedDecl, lift_decls_to_python, load_ndjson_foundation_and_extract};
 use crate::io::resugar::generate_pyi_stubs;
 use crate::lang::{CompileMode, compile_module_in_session};
+use crate::syntax::theory::{EnvMark, Environment};
 use crate::syntax::{NameId, format_name};
 
 mod exports;
@@ -306,8 +306,8 @@ fn run_inner(req_json: &str) -> Result<String, String> {
             let session_found = s.env.declarations().any(|d| {
                 format_name(&s.env.names, d.name) == *required
                     && (req.cmd == "check"
-                        || (d.safety == crate::env::Safety::Safe
-                            && !matches!(d.kind, crate::env::DeclKind::Axiom)))
+                        || (d.safety == crate::syntax::theory::Safety::Safe
+                            && !matches!(d.kind, crate::syntax::theory::DeclKind::Axiom)))
             });
             if !standalone_found && !session_found {
                 return Err(format!("policy_violation: missing required {required}"));

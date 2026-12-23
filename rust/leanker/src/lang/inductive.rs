@@ -5,11 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::env::{DeclKind, DeclSigMeta, Environment, ParamMeta};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::{RawCtor, RawIndType, declare_inductive};
 use crate::lang::parser::{Expr, StructDef, TypeUnionDef};
 use crate::lang::{CompileError, CompiledDecl, Span};
+use crate::syntax::theory::{DeclKind, DeclSigMeta, Environment, ParamMeta};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
 };

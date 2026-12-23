@@ -2,7 +2,7 @@
 
 //! Direct-on-`ExprArena` single-pass DAG resugarer and `# pyright: strict` `.pyi` stub generator.
 //!
-//! Operates directly over [`Environment`] and [`crate::env::DeclSigMeta`] without constructing a secondary IR:
+//! Operates directly over [`Environment`] and [`crate::syntax::theory::DeclSigMeta`] without constructing a secondary IR:
 //! - Small structured declarations peel outer `(Pi, Lam)` telescopes using `DeclSigMeta` binder
 //!   names and emit idiomatic Python 3.12+ `lk` (`def`, `lk.param`, `lk.requires`, `==`, `~`, `&`,
 //!   `|`, `lk.implies`, `lk.forall`, `lambda`).
@@ -13,10 +13,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::env::{DeclKind, Environment, ParamMeta, Reducibility};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::ExtractedDecl;
 use crate::io::mangle::encode_name;
+use crate::syntax::theory::{DeclKind, Environment, ParamMeta, Reducibility};
 use crate::syntax::{LEVEL_ZERO, LevelId, LevelView, NatLit, format_name, level_view, nat_div_rem};
 use pyi::collect_stub_params;
 

@@ -5,15 +5,15 @@
 
 use stria::{FlatMap, FlatSet};
 
-use crate::env::{
+use crate::check::checker::{TypeChecker, WorkerTcSession};
+use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
+use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, QuotKind, RecRule, Safety, WfCache,
 };
-use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_level_param,
     intern_name_str, level_eq, level_is_always_nonzero, level_is_zero, level_leq,
 };
-use crate::tc::{TypeChecker, WorkerTcSession};
 
 /// Raw inductive type record parsed from an export stream.
 #[derive(Clone, Debug, Default)]

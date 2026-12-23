@@ -10,7 +10,6 @@ use std::path::Path;
 
 use flexser::{Error as SerError, ErrorCode, JsonCursor, for_each_ndjson_line};
 
-use crate::env::{ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety};
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::induct::{RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot};
 use crate::io::cone_scan::{
@@ -19,6 +18,9 @@ use crate::io::cone_scan::{
 };
 use crate::io::lift_parse::{
     build_decl_sig_meta, parse_raw_ind_group, parse_raw_scalar_decl, pass2_ie_record,
+};
+use crate::syntax::theory::{
+    ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety,
 };
 use crate::syntax::{
     LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, format_name, intern_level_imax,

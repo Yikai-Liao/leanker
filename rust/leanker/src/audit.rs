@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use stria::FlatSet;
 
-use crate::import::{VerifiedExport, load_bytes};
-use crate::olean::load_path;
+use crate::io::import::{VerifiedExport, load_bytes};
+use crate::io::olean::load_path;
 use crate::syntax::{format_name, intern_level_param, level_is_zero, lookup_policy_name};
 use crate::{
     CheckOptions, CheckReport, ConstantInfo, DeclKind, Environment, ExprId, KernelError, NameId,

@@ -20,7 +20,7 @@ This follows Rattle's useful architectural idea of validating compiler-produced 
 
 ### Assurance levels
 
-- **prove** means the extracted universal proposition is admitted by the `leanker` kernel through checked declarations/theorems and a `ClaimSet`. Authorization is tied to the artifact hash, extractor version, and normalized VC hash. Only this level can authorize guard elision. Authorization additionally requires supplied, validated `PrimIR`, `correspondence_tier == "formal_compiler_ir"`, a nonempty guard set, and empty diagnostics. The receipt binds `source_sha256`, `ir_sha256`, and `vc_sha256` to the exact artifact and guards covered by the proof. Surface-source proofs without `PrimIR` always report `correspondence_tier == "surface_source_unverified"` and `guard_elision_authorized == false`, even when kernel admission succeeds and unsigned arithmetic generated guards.
+- **prove** means the extracted universal proposition is admitted by the `leanker` kernel through checked declarations/theorems and a `ClaimSet`. Receipts bind the artifact and normalized VC hashes. Guard elision is never authorized by this standalone verifier. Supplied PrimIR is caller-provided and reports `correspondence_tier == "caller_supplied_primir_unauthenticated"`. Surface-source proofs report `surface_source_unverified`.
 - **instance** means a concrete input and output satisfy the extracted contract. It is evidence for that instance and never authorizes universal guard elision.
 - **concolic** means concrete execution is paired with extracted path conditions. It can find counterexamples and guide proof attempts. It does not itself establish universal safety.
 
@@ -51,7 +51,7 @@ Each input contains exactly one function with explicitly typed parameters and re
 
 The current VC compiler can deny some otherwise well-typed boolean-negation or conditional propositions. Such failures return denial receipts and never authorize elision. Identical typed branches are collapsed before VC generation.
 
-The current VC integer representation is natural-valued, which is why native signed/platform types are rejected. Surface receipts use `correspondence_tier == "surface_source_unverified"` and cannot authorize guard elision. Supplied `PrimIR` continues through SSA-order, representation, bound, overflow, and source-guard correspondence validation in `ir::extract`. Its `correspondence_tier == "formal_compiler_ir"` identifies that validated IR path. Compiler correctness and full source-to-IR equivalence remain separate obligations.
+The current VC integer representation is natural-valued, which is why native signed/platform types are rejected. Surface receipts use `correspondence_tier == "surface_source_unverified"` and cannot authorize guard elision. Caller-supplied PrimIR receipts use `correspondence_tier == "caller_supplied_primir_unauthenticated"` and `guard_elision_authorized == false`. Compiler correctness and full source-to-IR equivalence remain separate obligations.
 
 ### PrimIR source-guard correspondence
 
@@ -63,7 +63,7 @@ Unsigned SSA addition and multiplication introduce additional mathematical resul
 
 ### Required outcomes
 
-Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, and `guard_elision_authorized` boolean. The boolean is true only for a successful universal proof with validated formal compiler IR, a nonempty guard set, empty diagnostics, and the exact source/IR/VC hashes. Surface proofs always leave it false and include a caveat that surface extraction without formal compiler IR (`PrimIR`) cannot authorize guard elision.
+Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, representation mismatches, invalid guard ordering, missing entry dominance, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, entry and dominated-internal guard sets, the non-circular internal redundancy result, and `guard_elision_authorized`. Guard elision remains false for every receipt.
 
 ### Trust boundary and limitations
 

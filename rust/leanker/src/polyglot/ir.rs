@@ -114,6 +114,13 @@ struct Row {
     args: Vec<u64>,
     value: Option<String>,
     operator: Option<String>,
+    guard_kind: Option<String>,
+}
+
+#[derive(Clone)]
+struct SsaVal {
+    text: String,
+    rep: String,
 }
 
 /// Validate all rows before interpreting any. Operands must refer to preceding SSA rows.
@@ -140,6 +147,7 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
                         }
                         "value" => row.value = Some(c.read_str()?.as_str().into()),
                         "operator" => row.operator = Some(c.read_str()?.as_str().into()),
+                        "guard_kind" => row.guard_kind = Some(c.read_str()?.as_str().into()),
                         _ => return c.skip_value(),
                     }
                     Ok(())
@@ -155,11 +163,15 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
     if !present || rows.is_empty() {
         return Err("PrimIR requires nonempty flat_ssa".into());
     }
-    let mut values: BTreeMap<u64, String> = BTreeMap::new();
+    let mut values: BTreeMap<u64, SsaVal> = BTreeMap::new();
+    let mut param_reps: BTreeMap<String, String> = BTreeMap::new();
     let mut pred_guards = Vec::new();
     let mut overflow_guards = Vec::new();
     let mut result = None;
     let mut expected_id = ExpectedId::Any;
+    let mut saw_internal_guard = false;
+    let mut saw_binary_arithmetic = false;
+    let mut saw_entry_guard = false;
     for r in rows {
         let id = r.id.ok_or("missing SSA id")?;
         match expected_id {
@@ -187,6 +199,15 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         {
             return Err("unsupported signed fixed-width arithmetic semantics".into());
         }
+        if r.guard_kind
+            .as_deref()
+            .is_some_and(|kind| !matches!(kind, "entry" | "internal"))
+        {
+            return Err("unknown PrimIR guard_kind".into());
+        }
+        if r.guard_kind.is_some() && r.op != "guard_pred" {
+            return Err("guard_kind is only valid on guard_pred".into());
+        }
         let args = r
             .args
             .iter()
@@ -200,43 +221,116 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         let value = match r.op.as_str() {
             "constant" if args.is_empty() => {
                 let v = r.value.ok_or("constant requires string value")?;
-                if !v.chars().all(|c| c.is_ascii_digit())
-                    && !out.params.iter().any(|(p, _)| p == &v)
-                {
-                    return Err("unsupported SSA constant".into());
-                }
                 if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) {
-                    if let Some(max) = unsigned_max(&r.rep) {
-                        let value = v.parse::<u128>().map_err(|_| "SSA constant out of range")?;
-                        if value > max {
-                            return Err("SSA constant out of range".into());
+                    let max = unsigned_max(&r.rep)
+                        .ok_or("numeric SSA constant requires unsigned representation")?;
+                    let value = v.parse::<u128>().map_err(|_| "SSA constant out of range")?;
+                    if value > max {
+                        return Err("SSA constant out of range".into());
+                    }
+                } else {
+                    let param_ty = out
+                        .params
+                        .iter()
+                        .find_map(|(param, ty)| (param == &v).then_some(ty.as_str()))
+                        .ok_or("unsupported SSA constant")?;
+                    let matches_type = match param_ty {
+                        "Bool" => r.rep == "bool_",
+                        "lk.Nat" => unsigned_max(&r.rep).is_some(),
+                        _ => false,
+                    };
+                    if !matches_type {
+                        return Err(
+                            "SSA parameter representation does not match source type".into()
+                        );
+                    }
+                    if let Some(previous) = param_reps.insert(v.clone(), r.rep.clone()) {
+                        if previous != r.rep {
+                            return Err("conflicting SSA representations for parameter".into());
                         }
+                    } else if let Some(max) = unsigned_max(&r.rep) {
+                        out.param_width_obligations.push(format!("({v} <= {max})"));
                     }
                 }
-                v
+                SsaVal {
+                    text: v,
+                    rep: r.rep.clone(),
+                }
             }
             "binary" | "compare" if args.len() == 2 => {
                 let op = r.operator.ok_or("missing SSA operator")?;
-                if op == "-" {
-                    return Err("unsupported subtraction semantics".into());
+                let valid = if r.op == "binary" {
+                    matches!(op.as_str(), "+" | "*")
+                } else {
+                    matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
+                };
+                if !valid {
+                    return Err(if op == "-" {
+                        "unsupported subtraction semantics".into()
+                    } else {
+                        "unsupported SSA operator".into()
+                    });
                 }
-                if !["+", "*", "==", "!=", "<", "<=", ">", ">="].contains(&op.as_str()) {
-                    return Err("unsupported SSA operator".into());
+                if args[0].rep != args[1].rep {
+                    return Err("SSA operand representation mismatch".into());
                 }
-                let expr = format!("({} {op} {})", args[0], args[1]);
-                if r.op == "binary" && matches!(op.as_str(), "+" | "*") {
-                    if let Some(max) = unsigned_max(&r.rep) {
-                        overflow_guards.push(format!("({expr} <= {max})"));
+                if r.op == "binary" {
+                    if args[0].rep != r.rep {
+                        return Err("SSA binary result representation mismatch".into());
                     }
+                } else if r.rep != "bool_" {
+                    return Err("SSA comparison result must use bool_".into());
                 }
-                expr
+                let expr = format!("({} {op} {})", args[0].text, args[1].text);
+                if r.op == "binary" {
+                    if let Some(max) = unsigned_max(&r.rep) {
+                        let obligation = format!("({expr} <= {max})");
+                        overflow_guards.push(obligation.clone());
+                        out.dominated_internal_guards.push(obligation);
+                    }
+                    saw_binary_arithmetic = true;
+                }
+                SsaVal {
+                    text: expr,
+                    rep: r.rep.clone(),
+                }
             }
             "guard_pred" if args.len() == 1 => {
-                pred_guards.push(args[0].clone());
-                "True".into()
+                if r.rep != "bool_" || args[0].rep != "bool_" {
+                    return Err("guard_pred requires bool_ representation".into());
+                }
+                let is_entry = match r.guard_kind.as_deref() {
+                    Some("entry") => {
+                        if saw_internal_guard || saw_binary_arithmetic {
+                            return Err(
+                                "entry guard appears after internal guard or binary arithmetic"
+                                    .into(),
+                            );
+                        }
+                        true
+                    }
+                    Some("internal") => false,
+                    None => !saw_internal_guard && !saw_binary_arithmetic,
+                    _ => unreachable!(),
+                };
+                if is_entry {
+                    out.entry_guards.push(args[0].text.clone());
+                    saw_entry_guard = true;
+                } else {
+                    if !saw_entry_guard {
+                        return Err("internal guard has no preceding dominating entry guard".into());
+                    }
+                    out.dominated_internal_guards.push(args[0].text.clone());
+                    saw_internal_guard = true;
+                }
+                pred_guards.push(args[0].text.clone());
+                SsaVal {
+                    text: "True".into(),
+                    rep: "bool_".into(),
+                }
             }
             "divmod_floor" if args.len() == 2 => {
-                out.guards.push(format!("({} != 0)", args[1]));
+                out.guards.push(format!("({} != 0)", args[1].text));
                 return Err("unsupported PrimIR divmod_floor result semantics".into());
             }
             "load_indexed" => return Err("unsupported PrimIR load_indexed bounds semantics".into()),
@@ -255,6 +349,7 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
     if tail_is_guard {
         return Err("PrimIR requires a value-returning tail node".into());
     }
+    let result = result.text;
 
     fn count_obligations<'a>(
         obligations: impl Iterator<Item = &'a String>,

@@ -51,25 +51,62 @@ fn direct_sources_are_kernel_admitted() {
 }
 #[test]
 fn positive_guard_primir_is_kernel_admitted() {
-    let source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
-    let request = format!(
-        "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
-        quote(source),
-        quote(
-            r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#
-        )
+    let source = "def guarded_id(x: int) -> int:\n    lk.given(x <= 254)\n    lk.ensures(result == x + 1)\n    return x + 1\n";
+    let receipt = verify_primir(
+        source,
+        r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"x"},{"id":2,"op":"constant","rep":"u8","value":"254"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},{"id":5,"op":"constant","rep":"u8","value":"1"},{"id":6,"op":"binary","rep":"u8","args":[1,5],"operator":"+"}]}"#,
     );
-    let receipt = leanker::driver::run_json_cmd(&request);
     assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
     assert!(
-        receipt.contains("\"correspondence_tier\":\"formal_compiler_ir\""),
+        receipt.contains("\"correspondence_tier\":\"caller_supplied_primir_unauthenticated\""),
         "{receipt}"
     );
     assert!(
-        receipt.contains("\"guard_elision_authorized\":true"),
+        receipt.contains("\"entry_guards\":[\"(x <= 254)\"]"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"dominated_internal_guards\":[\"((x + 1) <= 255)\"]"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"internal_guards_redundant\":true"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
         "{receipt}"
     );
 }
+
+#[test]
+fn primir_entry_only_redundancy_and_width_fail_closed() {
+    let source = "def guarded_id(x: int) -> int:\n    lk.given(x <= 254)\n    lk.given(x <= 255)\n    lk.ensures(result == x + 1)\n    return x + 1\n";
+    let anti_circular = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"x"},{"id":2,"op":"constant","rep":"u8","value":"254"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},{"id":5,"op":"constant","rep":"u8","value":"255"},{"id":6,"op":"compare","rep":"bool_","args":[1,5],"operator":"<="},{"id":7,"op":"guard_pred","rep":"bool_","args":[6],"guard_kind":"entry"},{"id":8,"op":"constant","rep":"u8","value":"1"},{"id":9,"op":"binary","rep":"u8","args":[1,8],"operator":"+"}]}"#;
+    let receipt = verify_primir(source, anti_circular);
+    assert!(
+        receipt.contains("\"internal_guards_redundant\":false"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
+        "{receipt}"
+    );
+
+    let missing_width = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
+    let ir = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3],"guard_kind":"entry"},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(missing_width, ir);
+    assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
+    assert!(
+        receipt.contains("PrimIR parameter width bounds not proved by entry guards"),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains("\"internal_guards_redundant\":false"),
+        "{receipt}"
+    );
+}
+
 #[test]
 fn primir_guard_correspondence_fails_closed() {
     let source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
@@ -173,7 +210,7 @@ fn python_primir_is_validated_and_bound() {
         quote(r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"}]}"#)
     );
     let receipt = leanker::driver::run_json_cmd(&request);
-    assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
+    assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
     let malformed = format!(
         "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
         quote(PY),
@@ -225,7 +262,7 @@ fn fixed_width_overflow_and_ssa_exhaustion_fail_closed() {
     let receipt = verify_primir(source, provable);
     assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
     assert!(
-        receipt.contains("\"guard_elision_authorized\":true"),
+        receipt.contains("\"guard_elision_authorized\":false"),
         "{receipt}"
     );
 

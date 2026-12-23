@@ -55,12 +55,9 @@ def test_primir_guard_pred_is_kernel_admitted() -> None:
         ]
     }
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
-    assert receipt["kernel_admitted"] is True
-    assert receipt["guard_elision_authorized"] is True
-    assert receipt["correspondence_tier"] == "formal_compiler_ir"
-    assert receipt["guards"]
-    assert receipt["ir_sha256"]
-    assert receipt["diagnostics"] == []
+    assert receipt["kernel_admitted"] is False
+    assert receipt["guard_elision_authorized"] is False
+    assert receipt["internal_guards_redundant"] is False
 
 
 def test_primir_u8_underflow_guard_is_rejected() -> None:
@@ -130,7 +127,7 @@ def test_primir_u8_addition_overflow(admitted: bool) -> None:
     }
     receipt = leanker.polyglot_verify(source, language="python", primir=primir)
     assert receipt["kernel_admitted"] is admitted
-    assert receipt["guard_elision_authorized"] is admitted
+    assert receipt["guard_elision_authorized"] is False
     assert receipt["guards"]
 
 

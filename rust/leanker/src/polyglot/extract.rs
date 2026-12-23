@@ -8,6 +8,9 @@ pub(super) struct Extracted {
     pub requires: Vec<String>,
     pub ensures: Vec<String>,
     pub guards: Vec<String>,
+    pub entry_guards: Vec<String>,
+    pub dominated_internal_guards: Vec<String>,
+    pub param_width_obligations: Vec<String>,
     pub result: String,
 }
 
@@ -100,6 +103,9 @@ pub(super) fn parse(source: &str, language: &str) -> Result<Extracted, String> {
         requires: Vec::new(),
         ensures: Vec::new(),
         guards: Vec::new(),
+        entry_guards: Vec::new(),
+        dominated_internal_guards: Vec::new(),
+        param_width_obligations: Vec::new(),
         result: String::new(),
     };
     let mut vars = BTreeMap::new();
@@ -718,6 +724,9 @@ mod native {
             requires: Vec::new(),
             ensures: Vec::new(),
             guards: Vec::new(),
+            entry_guards: Vec::new(),
+            dominated_internal_guards: Vec::new(),
+            param_width_obligations: Vec::new(),
             result: String::new(),
         };
         for (n, t) in params {

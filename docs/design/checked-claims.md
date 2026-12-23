@@ -43,13 +43,15 @@ Separate the type information needed by downstream elaboration from the evidence
 | New compiled artifact or execution environment | Reuse applicable general theorems. Validate the new instance and bind execution evidence to that instance. |
 | Changed requirement or axiom policy | Re-evaluate all affected results under the new requirement. Keep the preceding results associated with their original requirements. |
 
-## Worked consumer example
+## Polyglot receipt boundaries
+
+Polyglot receipts distinguish the contract theorem from entry-only width and internal-guard redundancy checks. Caller-supplied PrimIR is unauthenticated. Its `caller_supplied_primir_unauthenticated` tier never authorizes guard elision. The contract theorem may use extracted source requirements and entry guards. Width obligations and dominated internal guards use a separate proof boundary whose hypotheses are entry guards only. `ClaimSet` verification applies to each checked theorem batch, and a failed entry-only check produces a denial diagnostic.
 
 [V16's proposed verification architecture](https://github.com/Yikai-Liao/v16/blob/5d841d5daea0a8563f7eb36f697e05b8c593b8ef/docs/proposals/prim-architecture/semantic-verification.md) is a use case for [translation validation](https://xavierleroy.org/publi/validation-regalloc.pdf). The compiler chooses a transformation. A smaller validator checks its result. A generic soundness theorem has this shape.
 
 ```text
 for every original input i, actual output o and untrusted hints h
-    validate(i, o, h) = true  →  Refines(i, o)
+    validate(i, o, h) = true  ->  Refines(i, o)
 ```
 
 The consumer owns the semantics of `Refines`, the validator, and the link to its deployed artifact. leanker owns the generic term and dependency checks. If a native validator runs in place of the verified function, its own correspondence needs proof or an explicit trust assumption. A separately checked certificate can avoid trusting the search that found it.

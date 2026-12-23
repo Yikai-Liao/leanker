@@ -98,6 +98,33 @@ fn primir_guard_correspondence_fails_closed() {
 }
 
 #[test]
+fn primir_duplicate_guard_obligation_multiplicity_fails_closed() {
+    let one_obligation = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
+    let duplicate_guard = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":6,"op":"guard_pred","rep":"bool_","args":[5]},{"id":7,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(one_obligation, duplicate_guard);
+    assert!(
+        receipt.contains("PrimIR guards do not correspond to source obligations"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+
+    let duplicate_obligations = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
+    let one_guard = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(duplicate_obligations, one_guard);
+    assert!(
+        receipt.contains("PrimIR guards do not correspond to source obligations"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+}
+
+#[test]
 fn primir_guard_tail_and_mismatched_return_fail_closed() {
     let guarded_source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
     let guard_tail = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]}]}"#;

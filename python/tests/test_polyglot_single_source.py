@@ -176,6 +176,92 @@ def test_primir_bogus_or_dropped_guards_are_rejected(bogus: bool) -> None:
         leanker.polyglot_verify(source, language="python", primir=primir)
 
 
+def test_primir_duplicate_guard_obligation_multiplicity_fails_closed() -> None:
+    one_obligation = (
+        "def guarded_id(x: int) -> int:\n"
+        "    lk.given(x >= 1)\n"
+        "    lk.ensures(result == x)\n"
+        "    return x\n"
+    )
+    duplicate_guard: leanker.JsonObject = {
+        "flat_ssa": [
+            {"id": 1, "op": "constant", "rep": "u64", "value": "x"},
+            {"id": 2, "op": "constant", "rep": "u64", "value": "1"},
+            {
+                "id": 3,
+                "op": "compare",
+                "rep": "bool_",
+                "args": [1, 2],
+                "operator": ">=",
+            },
+            {"id": 4, "op": "guard_pred", "rep": "bool_", "args": [3]},
+            {
+                "id": 5,
+                "op": "compare",
+                "rep": "bool_",
+                "args": [1, 2],
+                "operator": ">=",
+            },
+            {"id": 6, "op": "guard_pred", "rep": "bool_", "args": [5]},
+            {"id": 7, "op": "constant", "rep": "u64", "value": "x"},
+        ]
+    }
+    with pytest.raises(
+        leanker.VerifyError,
+        match="PrimIR guards do not correspond to source obligations",
+    ):
+        leanker.polyglot_verify(one_obligation, language="python", primir=duplicate_guard)
+
+    duplicate_obligations = (
+        "def guarded_id(x: int) -> int:\n"
+        "    lk.given(x >= 1)\n"
+        "    lk.given(x >= 1)\n"
+        "    lk.ensures(result == x)\n"
+        "    return x\n"
+    )
+    one_guard: leanker.JsonObject = {
+        "flat_ssa": [
+            {"id": 1, "op": "constant", "rep": "u64", "value": "x"},
+            {"id": 2, "op": "constant", "rep": "u64", "value": "1"},
+            {
+                "id": 3,
+                "op": "compare",
+                "rep": "bool_",
+                "args": [1, 2],
+                "operator": ">=",
+            },
+            {"id": 4, "op": "guard_pred", "rep": "bool_", "args": [3]},
+            {"id": 5, "op": "constant", "rep": "u64", "value": "x"},
+        ]
+    }
+    with pytest.raises(
+        leanker.VerifyError,
+        match="PrimIR guards do not correspond to source obligations",
+    ):
+        leanker.polyglot_verify(
+            duplicate_obligations, language="python", primir=one_guard
+        )
+
+
+@pytest.mark.parametrize(
+    ("language", "source"),
+    [
+        ("rust", "// @ensures: result == x\nfn f(x: isize) -> isize { x }"),
+        (
+            "cpp",
+            "// @ensures: result == x\nsigned int f(signed int x) { return x; }",
+        ),
+    ],
+)
+def test_signed_native_parameters_fail_closed_through_ffi(
+    language: str, source: str
+) -> None:
+    with pytest.raises(
+        leanker.VerifyError, match="unsupported signed/overflowing integer type"
+    ):
+        leanker.polyglot_verify(source, language=language)
+
+
 def test_primir_guard_tail_is_rejected() -> None:
     source = "def f(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n"
     primir: leanker.JsonObject = {

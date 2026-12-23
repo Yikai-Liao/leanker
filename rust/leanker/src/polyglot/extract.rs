@@ -341,10 +341,10 @@ mod native {
             let s = self.ident()?;
             if matches!(
                 s.as_str(),
-                "i8" | "i16" | "i32" | "i64" if self.rust
+                "i8" | "i16" | "i32" | "i64" | "i128" | "isize" if self.rust
             ) || matches!(
                 s.as_str(),
-                "int" | "long" | "int8_t" | "int16_t" | "int32_t" | "int64_t" if !self.rust
+                "int" | "long" | "short" | "signed" | "char" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "intptr_t" | "ssize_t" if !self.rust
             ) {
                 return Err("unsupported signed/overflowing integer type; use unsigned fixed-width u8..u64 / uint8_t..uint64_t or bool".into());
             }

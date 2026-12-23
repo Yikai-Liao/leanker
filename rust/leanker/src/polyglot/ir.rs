@@ -256,28 +256,43 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         return Err("PrimIR requires a value-returning tail node".into());
     }
 
-    let source_obligations: Vec<_> = out
-        .requires
-        .iter()
-        .chain(&out.guards)
-        .map(|s| normalize_obligation(s))
-        .collect();
-    let normalized_pred_guards: Vec<_> = pred_guards
-        .iter()
-        .map(|s| normalize_obligation(s))
-        .collect();
-    let normalized_overflow_guards: Vec<_> = overflow_guards
-        .iter()
-        .map(|s| normalize_obligation(s))
-        .collect();
+    fn count_obligations<'a>(
+        obligations: impl Iterator<Item = &'a String>,
+    ) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for obligation in obligations {
+            *counts.entry(normalize_obligation(obligation)).or_insert(0) += 1;
+        }
+        counts
+    }
 
-    if normalized_pred_guards.iter().any(|guard| {
-        !source_obligations.contains(guard) && !normalized_overflow_guards.contains(guard)
-    }) || source_obligations.iter().any(|obligation| {
-        !normalized_pred_guards.contains(obligation)
-            && !normalized_overflow_guards.contains(obligation)
-    }) {
-        return Err("PrimIR guards do not correspond to source obligations".into());
+    fn consume_obligation(counts: &mut BTreeMap<String, usize>, obligation: &str) -> bool {
+        match counts.get_mut(obligation) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    let mut source_counts = count_obligations(out.requires.iter().chain(&out.guards));
+    let mut overflow_counts = count_obligations(overflow_guards.iter());
+    for guard in &pred_guards {
+        let normalized = normalize_obligation(guard);
+        if !consume_obligation(&mut source_counts, &normalized)
+            && !consume_obligation(&mut overflow_counts, &normalized)
+        {
+            return Err("PrimIR guards do not correspond to source obligations".into());
+        }
+    }
+    for (obligation, count) in &mut source_counts {
+        while *count > 0 && consume_obligation(&mut overflow_counts, obligation) {
+            *count -= 1;
+        }
+        if *count > 0 {
+            return Err("PrimIR guards do not correspond to source obligations".into());
+        }
     }
 
     out.guards.extend(pred_guards);

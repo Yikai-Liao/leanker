@@ -338,6 +338,22 @@ fn native_ast_rejects_unsupported_and_ill_typed_programs() {
         ),
         (
             "rust",
+            "// @ensures: result == x\nfn f(x: isize) -> isize { x }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == x\nchar f(char x) { return x; }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == x\nshort f(short x) { return x; }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == x\nsigned int f(signed int x) { return x; }",
+        ),
+        (
+            "rust",
             "// @ensures: result == x\nfn identity(x: i64) -> i64 { x }",
         ),
         (

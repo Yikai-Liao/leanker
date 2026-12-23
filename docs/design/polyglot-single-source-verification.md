@@ -12,9 +12,9 @@ This follows Rattle's useful architectural idea of validating compiler-produced 
 
 ### Shapes considered
 
-**Shape A — separately maintained models.** Contracts and arithmetic models live in dedicated specification files. This is straightforward to parse and audit, though maintaining correspondence with Python, Rust, and C++ implementations is an additional obligation.
+**Shape A, separately maintained models.** Contracts and arithmetic models live in dedicated specification files. This is straightforward to parse and audit, though maintaining correspondence with Python, Rust, and C++ implementations is an additional obligation.
 
-**Shape B — extraction from artifacts.** Python contracts and `v16` `PrimIR` SSA JSON, Rust source, and C++20 source are parsed directly. Only a closed, documented subset is accepted. Unsupported syntax is an explicit error. No parser may silently fall back to a handwritten shadow model.
+**Shape B, extraction from artifacts.** Python contracts and `v16` `PrimIR` SSA JSON, Rust source, and C++20 source are parsed directly. Only a closed, documented subset is accepted. Unsupported syntax is an explicit error. No parser may silently fall back to a handwritten shadow model.
 
 **Decision:** Prototype Shape B with a restricted extractor and exact artifact hashes. The real `v16::prim` vocabulary is the interoperability reference. Its `val_rep` tags are `void_`, `bool_`, `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `obj_ref`, `exact_acc`, `span_view`, and `locked_tok`. Its operations are the 32 documented scalar, guard, memory/virtualization, ownership, control, and stream operations. An input using another spelling or unsupported operation is rejected. The prototype must preserve SSA row identities and operands when selecting VCs.
 
@@ -42,16 +42,24 @@ A dedicated lexer and recursive-descent parser construct an AST before typed VC 
 
 Each input contains exactly one function with explicitly typed parameters and return type. Rust uses `fn name(parameters) -> Ty { ... }`. C++ uses `Ty name(parameters) { ... }`. Generics, qualifiers, pointers, references, and extra items are rejected.
 
-- Types include `bool`, Rust `u8/u16/u32/u64`, C++ `uint8_t/uint16_t/uint32_t/uint64_t`, Rust `i8/i16/i32/i64`, and C++ `int`, `long`, and `int8_t/int16_t/int32_t/int64_t`.
+- Accepted native types are `bool`, Rust `u8/u16/u32/u64`, and C++ `uint8_t/uint16_t/uint32_t/uint64_t`. Signed fixed-width types and platform integer types fail closed, including signed parameters used only in identity functions or comparisons.
 - Blocks contain immutable Rust `let name [: Ty] = expr;` or C++ `const Ty name = expr;`, followed by `return expr;` or a Rust tail expression. Shadowing, reassignment, mutable declarations, and unreachable statements are errors.
 - `if condition { ... } else { ... }` requires both branches to produce a well-typed value. C++ conditions require parentheses and branch values use explicit returns. Nested branches are supported. Missing `else` and fallthrough branches are errors.
 - Expressions include decimal integers, boolean literals, identifiers, parentheses, `!`, comparisons, equality, `&&`, `||`, and unsigned `+`/`*`. Operand types must agree. Unsigned literals must fit their width. Each unsigned addition or multiplication generates an explicit mathematical result bound `expr <= 2^width - 1`. Parameter bounds become hypotheses. Branch overflow obligations are conservatively unconditional, which can reject safe path-dependent programs.
-- Signed/platform integers support pure value flow, equality, and comparisons. Arithmetic `+`, `-`, `*`, `/`, `%`, and unary `-` fails with `unsupported signed/overflowing arithmetic semantics`. Unsigned subtraction, division, and remainder are also rejected pending exact lowering.
+- Unsigned subtraction, division, and remainder are rejected pending exact lowering. Signed/platform integers have no accepted native value-flow, equality, comparison, or arithmetic path.
 - Loops, calls, indexing, field access, casts, and address/dereference operations are rejected.
 
 The current VC compiler can deny some otherwise well-typed boolean-negation or conditional propositions. Such failures return denial receipts and never authorize elision. Identical typed branches are collapsed before VC generation.
 
-The current VC integer representation is natural-valued, including the surface model of signed inputs. Surface receipts therefore make no source-correspondence claim and cannot authorize guard elision. Supplied `PrimIR` continues through the existing SSA-order, representation, bound, and overflow validation in `ir::extract`. Its `formal_compiler_ir` receipt tier identifies that validated IR path. Compiler correctness and source-to-IR equivalence remain separate obligations.
+The current VC integer representation is natural-valued, which is why native signed/platform types are rejected. Surface receipts use `correspondence_tier == "surface_source_unverified"` and cannot authorize guard elision. Supplied `PrimIR` continues through SSA-order, representation, bound, overflow, and source-guard correspondence validation in `ir::extract`. Its `correspondence_tier == "formal_compiler_ir"` identifies that validated IR path. Compiler correctness and full source-to-IR equivalence remain separate obligations.
+
+### PrimIR source-guard correspondence
+
+Before adding compiler-lowering obligations, the extractor collects source obligations from preconditions and source guards. Normalization removes whitespace and strips an outer pair of parentheses only when the opening parenthesis at byte zero matches the final closing parenthesis. For example, `(a)==(b)` remains intact.
+
+Each explicit SSA `guard_pred` must match a normalized source obligation or an unsigned `binary` addition/multiplication overflow obligation. Every source obligation must in turn match an explicit predicate or one of those overflow obligations. Unrelated tautologies such as `0 <= 1` or `x == x` cannot substitute for a source precondition, and omitted preconditions are rejected.
+
+Unsigned SSA addition and multiplication introduce additional mathematical result bounds that the kernel must prove. Python `int` source need not predeclare these compiler-lowering overflow obligations. The SSA stream must end in a value-producing row, and the final value is checked against the extracted source return expression as an additional proof obligation. A `guard_pred` tail is rejected. These checks establish the documented restricted correspondence tier while leaving the broader compiler-correctness caveat in force.
 
 ### Required outcomes
 

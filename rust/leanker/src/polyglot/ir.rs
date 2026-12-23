@@ -73,6 +73,39 @@ fn unsigned_max(rep: &str) -> Option<u128> {
     }
 }
 
+fn strip_outer_parens(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+
+    let mut depth = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 && index + 1 != bytes.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| &text[1..text.len() - 1])
+}
+
+fn normalize_obligation(text: &str) -> String {
+    let mut text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    while let Some(inner) = strip_outer_parens(&text) {
+        text = inner.to_owned();
+    }
+    text
+}
+
 #[derive(Default)]
 struct Row {
     id: Option<u64>,
@@ -123,6 +156,8 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         return Err("PrimIR requires nonempty flat_ssa".into());
     }
     let mut values: BTreeMap<u64, String> = BTreeMap::new();
+    let mut pred_guards = Vec::new();
+    let mut overflow_guards = Vec::new();
     let mut result = None;
     let mut expected_id = ExpectedId::Any;
     for r in rows {
@@ -191,13 +226,13 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
                 let expr = format!("({} {op} {})", args[0], args[1]);
                 if r.op == "binary" && matches!(op.as_str(), "+" | "*") {
                     if let Some(max) = unsigned_max(&r.rep) {
-                        out.guards.push(format!("({expr} <= {max})"));
+                        overflow_guards.push(format!("({expr} <= {max})"));
                     }
                 }
                 expr
             }
             "guard_pred" if args.len() == 1 => {
-                out.guards.push(args[0].clone());
+                pred_guards.push(args[0].clone());
                 "True".into()
             }
             "divmod_floor" if args.len() == 2 => {
@@ -213,11 +248,42 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         ) {
             return Err("unsupported SSA representation semantics".into());
         }
-        result = Some(value.clone());
+        result = Some((value.clone(), r.op == "guard_pred"));
         values.insert(id, value);
     }
+    let (result, tail_is_guard) = result.ok_or("empty PrimIR")?;
+    if tail_is_guard {
+        return Err("PrimIR requires a value-returning tail node".into());
+    }
+
+    let source_obligations: Vec<_> = out
+        .requires
+        .iter()
+        .chain(&out.guards)
+        .map(|s| normalize_obligation(s))
+        .collect();
+    let normalized_pred_guards: Vec<_> = pred_guards
+        .iter()
+        .map(|s| normalize_obligation(s))
+        .collect();
+    let normalized_overflow_guards: Vec<_> = overflow_guards
+        .iter()
+        .map(|s| normalize_obligation(s))
+        .collect();
+
+    if normalized_pred_guards.iter().any(|guard| {
+        !source_obligations.contains(guard) && !normalized_overflow_guards.contains(guard)
+    }) || source_obligations.iter().any(|obligation| {
+        !normalized_pred_guards.contains(obligation)
+            && !normalized_overflow_guards.contains(obligation)
+    }) {
+        return Err("PrimIR guards do not correspond to source obligations".into());
+    }
+
+    out.guards.extend(pred_guards);
+    out.guards.extend(overflow_guards);
     // Bind the source body to the final row in input order.
-    let result = result.ok_or("empty PrimIR")?;
     out.ensures.push(format!("({result} == {})", out.result));
+
     Ok(())
 }

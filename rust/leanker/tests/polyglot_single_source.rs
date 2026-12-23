@@ -1,3 +1,4 @@
+//! Integration tests for the single-source polyglot verifier.
 // SPDX-License-Identifier: BSD-2-Clause
 #![forbid(unsafe_code)]
 
@@ -17,6 +18,15 @@ fn verify(language: &str, source: &str, mode: &str) -> String {
         quote(mode)
     ))
 }
+fn verify_primir(source: &str, ir: &str) -> String {
+    let request = format!(
+        "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
+        quote(source),
+        quote(ir)
+    );
+    leanker::driver::run_json_cmd(&request)
+}
+
 const PY: &str = "def identity(x: int) -> int:\n    lk.ensures(result == x)\n    return x\n";
 #[test]
 fn direct_sources_are_kernel_admitted() {
@@ -24,11 +34,11 @@ fn direct_sources_are_kernel_admitted() {
         ("python", PY),
         (
             "rust",
-            "/// @ensures: result == x\nfn identity(x: i64) -> i64 { x }",
+            "/// @ensures: result == x\nfn identity(x: u64) -> u64 { x }",
         ),
         (
             "cpp",
-            "// @ensures: result == x\nint identity(int x) { return x; }",
+            "// @ensures: result == x\nuint64_t identity(uint64_t x) { return x; }",
         ),
     ] {
         let receipt = verify(language, source, "prove");
@@ -60,6 +70,57 @@ fn positive_guard_primir_is_kernel_admitted() {
         "{receipt}"
     );
 }
+#[test]
+fn primir_guard_correspondence_fails_closed() {
+    let source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
+    let bogus_guard = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"0"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(source, bogus_guard);
+    assert!(
+        receipt.contains("PrimIR guards do not correspond to source obligations"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+
+    let source_with_two = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.given(x <= 10)\n    lk.ensures(result == x)\n    return x\n";
+    let dropped_guard = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(source_with_two, dropped_guard);
+    assert!(
+        receipt.contains("PrimIR guards do not correspond to source obligations"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn primir_guard_tail_and_mismatched_return_fail_closed() {
+    let guarded_source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x)\n    return x\n";
+    let guard_tail = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]}]}"#;
+    let receipt = verify_primir(guarded_source, guard_tail);
+    assert!(
+        receipt.contains("PrimIR requires a value-returning tail node"),
+        "{receipt}"
+    );
+    assert!(
+        !receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+
+    let source = "def guarded_id(x: int) -> int:\n    lk.given(x >= 1)\n    lk.ensures(result == x + 1)\n    return x + 1\n";
+    let mismatched_return = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u64","value":"x"},{"id":2,"op":"constant","rep":"u64","value":"1"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":">="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u64","value":"x"}]}"#;
+    let receipt = verify_primir(source, mismatched_return);
+    assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
+        "{receipt}"
+    );
+}
+
 #[test]
 fn primir_underflow_and_out_of_order_ids_fail_closed() {
     let underflow = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"0 - 1"}]}"#;
@@ -124,34 +185,29 @@ fn source_underflow_is_rejected() {
 }
 #[test]
 fn fixed_width_overflow_and_ssa_exhaustion_fail_closed() {
-    let source = "def f(x: int) -> int:\n    lk.given(x <= 254)\n    lk.ensures(result == x)\n    return x\n";
-    for (first, admitted) in [("255", false), ("x", true)] {
-        let (left, right, op) = if admitted { (1, 1, "==") } else { (3, 4, ">") };
-        let ir = format!(
-            r#"{{"flat_ssa":[{{"id":1,"op":"constant","rep":"u8","value":"{first}"}},{{"id":2,"op":"constant","rep":"u8","value":"1"}},{{"id":3,"op":"binary","rep":"u8","args":[1,2],"operator":"+"}},{{"id":4,"op":"constant","rep":"u8","value":"0"}},{{"id":5,"op":"compare","rep":"bool_","args":[{left},{right}],"operator":"{op}"}},{{"id":6,"op":"guard_pred","rep":"bool_","args":[5]}},{{"id":7,"op":"constant","rep":"u8","value":"x"}}]}}"#
-        );
-        let request = format!(
-            "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
-            quote(source),
-            quote(&ir)
-        );
-        let receipt = leanker::driver::run_json_cmd(&request);
-        assert!(
-            receipt.contains(&format!("\"kernel_admitted\":{admitted}")),
-            "{receipt}"
-        );
-        assert!(
-            receipt.contains(&format!("\"guard_elision_authorized\":{admitted}")),
-            "{receipt}"
-        );
-    }
-    let ir = r#"{"flat_ssa":[{"id":18446744073709551615,"op":"constant","rep":"u8","value":"0"},{"id":1,"op":"constant","rep":"u8","value":"0"}]}"#;
-    let request = format!(
-        "{{\"cmd\":\"verify_polyglot\",\"language\":\"python\",\"source\":{},\"primir_json\":{},\"assurance_level\":\"prove\"}}",
-        quote(source),
-        quote(ir)
+    let source = "def f(x: int) -> int:\n    lk.given(x <= 254)\n    lk.ensures(result == x + 1)\n    return x + 1\n";
+    let unprovable = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"x"},{"id":2,"op":"constant","rep":"u8","value":"254"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u8","value":"255"},{"id":6,"op":"constant","rep":"u8","value":"1"},{"id":7,"op":"binary","rep":"u8","args":[5,6],"operator":"+"},{"id":8,"op":"constant","rep":"u8","value":"1"},{"id":9,"op":"binary","rep":"u8","args":[1,8],"operator":"+"}]}"#;
+    let receipt = verify_primir(source, unprovable);
+    assert!(receipt.contains("\"kernel_admitted\":false"), "{receipt}");
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":false"),
+        "{receipt}"
     );
-    assert!(leanker::driver::run_json_cmd(&request).contains("SSA id overflow after u64::MAX"));
+
+    let provable = r#"{"flat_ssa":[{"id":1,"op":"constant","rep":"u8","value":"x"},{"id":2,"op":"constant","rep":"u8","value":"254"},{"id":3,"op":"compare","rep":"bool_","args":[1,2],"operator":"<="},{"id":4,"op":"guard_pred","rep":"bool_","args":[3]},{"id":5,"op":"constant","rep":"u8","value":"1"},{"id":6,"op":"binary","rep":"u8","args":[1,5],"operator":"+"}]}"#;
+    let receipt = verify_primir(source, provable);
+    assert!(receipt.contains("\"kernel_admitted\":true"), "{receipt}");
+    assert!(
+        receipt.contains("\"guard_elision_authorized\":true"),
+        "{receipt}"
+    );
+
+    let ir = r#"{"flat_ssa":[{"id":18446744073709551615,"op":"constant","rep":"u8","value":"0"},{"id":1,"op":"constant","rep":"u8","value":"0"}]}"#;
+    let receipt = verify_primir(source, ir);
+    assert!(
+        receipt.contains("SSA id overflow after u64::MAX"),
+        "{receipt}"
+    );
 }
 
 #[test]
@@ -273,13 +329,25 @@ fn native_ast_rejects_unsupported_and_ill_typed_programs() {
             "// @ensures: result == x\nfn f(x: i64) -> i64 { x + 1 }",
         ),
         (
+            "rust",
+            "// @ensures: result == false\nfn is_neg(x: i64) -> bool { x < 0 }",
+        ),
+        (
+            "cpp",
+            "// @ensures: result == false\nbool is_neg(int x) { return x < 0; }",
+        ),
+        (
+            "rust",
+            "// @ensures: result == x\nfn identity(x: i64) -> i64 { x }",
+        ),
+        (
             "cpp",
             "// @ensures: result == x\nint f(int x) { return x + 1; }",
         ),
     ] {
         let receipt = verify(lang, source, "prove");
         assert!(
-            receipt.contains("unsupported signed/overflowing arithmetic semantics"),
+            receipt.contains("unsupported signed/overflowing integer type"),
             "{receipt}"
         );
     }

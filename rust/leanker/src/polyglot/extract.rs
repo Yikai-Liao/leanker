@@ -339,6 +339,15 @@ mod native {
         }
         fn ty(&mut self) -> Res<Ty> {
             let s = self.ident()?;
+            if matches!(
+                s.as_str(),
+                "i8" | "i16" | "i32" | "i64" if self.rust
+            ) || matches!(
+                s.as_str(),
+                "int" | "long" | "int8_t" | "int16_t" | "int32_t" | "int64_t" if !self.rust
+            ) {
+                return Err("unsupported signed/overflowing integer type; use unsigned fixed-width u8..u64 / uint8_t..uint64_t or bool".into());
+            }
             let ty = match s.as_str() {
                 "bool" => Ty::Bool,
                 "u8" if self.rust => Ty::Unsigned(8),
@@ -349,10 +358,6 @@ mod native {
                 "uint16_t" if !self.rust => Ty::Unsigned(16),
                 "uint32_t" if !self.rust => Ty::Unsigned(32),
                 "uint64_t" if !self.rust => Ty::Unsigned(64),
-                "i8" | "i16" | "i32" | "i64" if self.rust => Ty::Signed,
-                "int" | "long" | "int8_t" | "int16_t" | "int32_t" | "int64_t" if !self.rust => {
-                    Ty::Signed
-                }
                 _ => return Err("unsupported type".into()),
             };
             Ok(ty)

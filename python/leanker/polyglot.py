@@ -26,7 +26,7 @@ def polyglot_verify(
     Instance and concolic execution are currently unavailable and cannot authorize
     guard elision.
     """
-    from . import run_cmd
+    from . import EngineInternalError, run_cmd
 
     if language == "python":
         tree = ast.parse(source)
@@ -54,7 +54,5 @@ def polyglot_verify(
         payload["primir_json"] = json.dumps(primir, sort_keys=True, separators=(",", ":"))
     result = run_cmd(payload)
     if result.get("ok") is False:
-        from . import _raise_response
-
-        _raise_response(result)
+        raise EngineInternalError(str(result.get("error", result)))
     return result

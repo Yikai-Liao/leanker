@@ -37,7 +37,7 @@ pub(super) fn expression(
             let b = expression(rhs, vars, guards)?;
             let op = match op {
                 BinOp::Add => "+",
-                BinOp::Sub => "-",
+                BinOp::Sub => return Err("unsupported subtraction semantics".into()),
                 BinOp::Mul => "*",
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",

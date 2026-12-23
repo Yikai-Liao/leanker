@@ -75,8 +75,9 @@ pub fn verify_json(request: &str) -> Result<String, String> {
         .as_ref()
         .map(|s| quote(&sha256(s)))
         .unwrap_or_else(|| "null".into());
-    let mut diagnostics = vec![
-        "Extractor correspondence, machine overflow, and compiler correctness remain unverified"
+    let mut diagnostics = Vec::new();
+    let caveats = vec![
+        "Extractor correspondence, machine overflow, and compiler correctness are outside the kernel TCB"
             .to_owned(),
     ];
     let mut admitted = false;
@@ -91,12 +92,35 @@ pub fn verify_json(request: &str) -> Result<String, String> {
                 {
                     return Err("uncertified VC compilation".into());
                 }
-                for (i, d) in report.compiled_decls.iter().enumerate() {
+                let mut ref_env = crate::io::prelude::build_core_prelude()?;
+                let names: Vec<_> = (0..report.compiled_decls.len())
+                    .map(|i| {
+                        let name = format!("polyglot_{source_hash}_{vc_hash}_{i}");
+                        let id = crate::syntax::intern_dotted_name(&mut env.names, &name);
+                        (name, id)
+                    })
+                    .collect();
+                // Share syntax IDs without copying candidate declarations into the reference.
+                ref_env.names = env.names.clone();
+                ref_env.levels = env.levels.clone();
+                ref_env.exprs = env.exprs.clone();
+                let mut goals = stria::FlatSet::new();
+                for (d, (name, id)) in report.compiled_decls.iter().zip(names) {
                     if !d.is_theorem {
                         return Err("expected VC theorem".into());
                     }
-                    let name = format!("polyglot_{source_hash}_{vc_hash}_{i}");
-                    let id = crate::syntax::intern_dotted_name(&mut env.names, &name);
+                    crate::add_decl_checked(
+                        &mut ref_env,
+                        crate::ConstantInfo {
+                            name: id,
+                            level_params: d.level_params.clone(),
+                            ty: d.ty,
+                            safety: crate::Safety::Safe,
+                            order_id: 0,
+                            kind: crate::DeclKind::Axiom,
+                        },
+                    )?;
+                    goals.insert(id);
                     crate::add_theorem_checked(
                         &mut env,
                         id,
@@ -106,6 +130,9 @@ pub fn verify_json(request: &str) -> Result<String, String> {
                     )?;
                     theorem = name;
                 }
+                crate::ClaimSet::from_checked_env(ref_env, goals, crate::CheckOptions::default())
+                    .and_then(|claims| claims.verify_env(&env))
+                    .map_err(|e| e.to_string())?;
                 admitted = true;
             }
             Err(e) => diagnostics.push(format!("VC proof rejected: {e}")),
@@ -125,12 +152,17 @@ pub fn verify_json(request: &str) -> Result<String, String> {
         .map(|s| quote(s))
         .collect::<Vec<_>>()
         .join(",");
+    let caveat = caveats
+        .iter()
+        .map(|s| quote(s))
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(format!(
-        "{{\"ok\":true,\"source_sha256\":{},\"ir_sha256\":{ir_hash},\"extractor_version\":\"leanker-polyglot-0.1\",\"vc_sha256\":{},\"assurance_level\":{},\"kernel_admitted\":{admitted},\"theorem_name\":{},\"guard_elision_authorized\":{},\"guards\":[{guards}],\"diagnostics\":[{diag}]}}",
+        "{{\"ok\":true,\"source_sha256\":{},\"ir_sha256\":{ir_hash},\"extractor_version\":\"leanker-polyglot-0.1\",\"vc_sha256\":{},\"assurance_level\":{},\"kernel_admitted\":{admitted},\"theorem_name\":{},\"guard_elision_authorized\":{},\"guards\":[{guards}],\"caveats\":[{caveat}],\"diagnostics\":[{diag}]}}",
         quote(&source_hash),
         quote(&vc_hash),
         quote(&assurance),
         quote(&theorem),
-        admitted && assurance == "prove"
+        admitted && assurance == "prove" && !extracted.guards.is_empty() && diagnostics.is_empty()
     ))
 }

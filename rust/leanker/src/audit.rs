@@ -127,11 +127,35 @@ impl ClaimSet {
         .env;
 
         let mut goals = FlatSet::new();
-        let mut tc = TypeChecker::new(&reference);
         for name in &opts.required_constants {
+            let id = lookup_policy_name(&reference.names, name)
+                .filter(|&id| reference.get(id).is_some())
+                .ok_or_else(|| {
+                    KernelError::new(Some(name.clone()), "missing reference statement")
+                })?;
+            goals.insert(id);
+        }
+        Self::from_checked_env(reference, goals, policy)
+    }
+
+    /// Pin goals in an environment built exclusively through checked admission.
+    pub(crate) fn from_checked_env(
+        reference: Environment,
+        goals: FlatSet<NameId>,
+        policy: CheckOptions,
+    ) -> Result<Self, KernelError> {
+        if goals.is_empty() {
+            return Err(KernelError::new(
+                None,
+                "audit requires at least one theorem",
+            ));
+        }
+        let mut tc = TypeChecker::new(&reference);
+        for &id in goals.iter() {
+            let name = format_name(&reference.names, id);
             let err = |message| KernelError::new(Some(name.clone()), message);
-            let info = lookup_policy_name(&reference.names, name)
-                .and_then(|id| reference.get(id))
+            let info = reference
+                .get(id)
                 .ok_or_else(|| err("missing reference statement"))?;
             if info.safety != Safety::Safe
                 || !matches!(info.kind, DeclKind::Axiom | DeclKind::Theorem)
@@ -144,8 +168,8 @@ impl ClaimSet {
             if !level_is_zero(b, sc, sort) {
                 return Err(err("reference statement must be a proposition"));
             }
-            goals.insert(info.name);
         }
+        drop(tc);
         Ok(Self {
             reference,
             goals,
@@ -164,7 +188,12 @@ impl ClaimSet {
     }
 
     fn verify(&self, candidate: VerifiedExport) -> Result<CheckReport, KernelError> {
-        let env = &candidate.env;
+        self.verify_env(&candidate.env)?;
+        Ok(candidate.report)
+    }
+
+    /// Audit a checked candidate sharing the reference's immutable syntax prefix.
+    pub(crate) fn verify_env(&self, env: &Environment) -> Result<(), KernelError> {
         // The whitelist alone cannot establish the type of an assumption.
         // Check the entire imported environment, including proof-only helpers.
         for id in env.axiom_ids() {
@@ -206,7 +235,7 @@ impl ClaimSet {
                 return Err(err("pinned declaration differs from reference"));
             }
         }
-        Ok(candidate.report)
+        Ok(())
     }
 }
 

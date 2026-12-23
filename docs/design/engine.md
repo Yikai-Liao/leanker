@@ -1,37 +1,34 @@
 # Engine Architecture
 
-`leanker` separates its `#![forbid(unsafe_code)]` formal verification engine into a **Soundness TCB** (`<= 5,400` target Production SLOC) and an untrusted **Certifying Toolchain**, governed mechanically by [`policy.toml`](../../policy.toml) under **Paradigm P3 (Algebraic Data-Oriented Functional Core)**.
+`leanker` separates its `#![forbid(unsafe_code)]` verification engine from the untrusted certifying toolchain. [`policy.toml`](../../policy.toml) records `phase = "refactor"`. The four-stratum architecture and Paradigm P3 remain migration targets. Directory placement alone does not establish purity or completion of the production SLOC targets.
 
-## 1. Stratified Narrow-Waist Architecture and Paradigm P3
+## Current module ownership
 
-Every newly extracted module conforms to the 4-stratum DAG (`S0 -> S1 -> S2 -> S3`), while remaining flat root modules (`expr.rs`, `env.rs`, `induct.rs`, `tc.rs`, `import.rs`, `olean.rs`) sit under strictly decreasing `legacy-quarantine-*` SLOC ratchets in `policy.toml` until emptied and deleted:
+The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been deleted. Their implementations now live in the following directories. Public `lib.rs` exports retain the supported kernel interfaces.
 
-1. **`S0 syntax/` (`mod, nat, level, name, expr, theory`; TCB `<= 1,800` SLOC, `<= 550` SLOC/file)**:
-   - Pure closed De Bruijn syntax (`16`-byte alpha-invariant `ExprEntry` + `8`-byte `bvar_mask63` and `loose_bvar_range`), TLS-free `NatLit` BigNat algebra (`syntax/nat.rs`), contiguous UTF-8 slab hierarchical `NameBank` (`syntax/name.rs` with iterative `O(depth)` `format_name` and tombstone-free `rewind_names`), `Arc`-free `LevelBank` + disjoint worker `LevelScratch` universe algebra (`syntax/level.rs`), and append-only `Theory`.
-   - Entry-validated `WfExpr` (`mint_wf_expr`) and sealed `VerifiedDecl` (`seal_verified`, callable only by `check/checker.rs`).
-2. **`S1 nbe/` (`mod, val, stack, memo, whnf, dtree`; TCB `<= 1,700` SLOC, `<= 550` SLOC/file)**:
-   - Policy-free operational reduction VM over read-only `&Theory` and worker-local `NbeState` (zero CIC typing judgments, zero upward `perf` imports).
-   - Unboxed MSB `ValId(u32)` immediates (`VConst0`, `VLocal0`, `VSort`, small `Nat`) + birth-time `OPEN_BIT` (`bit 30`) `[ValTier; 2]` split, flat LIFO `EvalStack`, `LevelSubTable` (`nbe/memo.rs`) + worker-local `MemoTables`, and 6-condition `verify_dtree` bytecode validator.
-3. **`S2 check/` (`mod, conv, infer, induct, recursor, checker`; TCB `<= 1,900` SLOC, `<= 550` SLOC/file)**:
-   - Defines **zero** mutable state structs of its own. Pure CIC judgments ordered acyclically (`conv <- infer <- {induct, recursor} <- checker`), with tentative inductive blocks isolated in `Tier 1` (`OPEN_BIT = 1`) and purged on rollback.
-4. **`S3` Peer Subsystems (`<= 6,000` SLOC total, `<= 750` SLOC/file)**:
-   - `io/` (NDJSON, `.olean`, packed `.leanker`, causal-cone DAG scheduler, `dtree` compiler, and `equiv.rs` external differential auditor; `io -> {S0..S2}`), `open/` (thread-local MSB-tagged `OpenExprBank` + commit-time `zonk` lowering; `open -> {S0..S2}`), `solve/` (certifying `simp`, `ring`, `linarith` tactics over `u32` scratch arenas; `solve -> {S0..S2, open}`), and `lang/` (Python 3.12+ frontend and surface resugar/lifter; `lang -> {S0..S2, open, solve}`).
+| Stratum | Current responsibilities | Migration state |
+|---|---|---|
+| S0 `syntax/` | Names, universe levels, natural literals, declaration metadata, environment storage and well-formedness | `theory.rs` and its storage/planning helpers retain stateful compatibility code. Root `expr.rs` still owns expression representation. |
+| S1 `nbe/` | Values, memoization, evaluation, application, reduction and recursors | Operational modules retain `TypeChecker` state coupling. |
+| S2 `check/` | Admission, typing, conversion, contexts, checker state and value operations | Stateful compatibility modules remain during migration. Root `induct.rs` retains inductive checking. |
+| S3 `io/` | Modular `import/` and `olean/` readers, prelude construction, claim handling, lifting and equivalence auditing | Readers and producers must pass checked kernel admission. |
+| S3 `polyglot/` | Restricted source extraction, PrimIR validation, artifact hashes and VC verification | Extractor/compiler correspondence and machine arithmetic correctness remain outside the kernel guarantee. |
+| S3 peers | `open/`, `solve/`, `lang/`, plus driver and telemetry | Untrusted term producers and adapters. |
 
-### Paradigm P3 Grammar (Values + Passive Lifetime-Free Stores + Module Free Functions)
+## Paradigm P3 migration
 
-- **Values (`Copy` `u32` handles and `*View<'a>` enums)**: Expose only `const fn` / by-value bit projections (`val.is_open()`, `ValId::const0(decl)`).
-- **Passive Stores (`Theory`, `NbeState`, `OpenCtx`)**: Carry **zero** lifetime parameters (`struct Foo<'a>` engine/cursor wrappers are banned) and hold no nested store references.
-- **Stateless Module Free Functions**: Every multi-table lookup, reduction, universe decision, and CIC judgment is a module-scoped free function `stratum::verb(theory: &Theory, st: &mut NbeState, ...)` over explicit disjoint borrows.
+The target uses value handles, passive lifetime-free stores, and module free functions over explicit disjoint borrows. Soundness TCB targets are at most 5,400 production SLOC, split across syntax (1,800), reduction (1,700), and checking (1,900). The counting authority and file budgets belong to `policy.toml`.
 
-## 2. Deterministic Zero-GC Memory Lifetimes
+The b8 and b9 boundaries cover every `syntax/**/*.rs`, `nbe/**/*.rs`, and `check/**/*.rs` module. `[code.legacy].globs` explicitly inventories the remaining stateful compatibility modules observed to violate these rules during the refactor phase. The S0..S2 migration owns this inventory. Each entry exits when its implementation satisfies b8/b9 and passes boundary checks and existing regression tests. Frontend firewalls, safe checked admission, file budgets, and the independent out-of-line test rule continue to apply throughout migration. Governance tooling must support the refactor-phase schema before it can certify this policy.
 
-`leanker` uses **zero** tracing GC or `mmap` virtual cages (`0` `unsafe` lines across the workspace):
+## Checked claims and polyglot verification
 
-- **Permanent Closed Theory (`S0`)**: Immutable hash-consed `stria` tables with prefix-watermark rollback (`EnvMark` / `TheoryMark`) for interactive sessions.
-- **Dual-Tier Worker NbE Arena (`S1`)**: Closed evaluations (`Tier 0`, `OPEN_BIT == 0`) satisfy Closed Subject Reduction (`0` `Tier 0 -> Tier 1` edges) and persist up to a `32 MiB` per-worker epoch cap; binder-dependent values (`Tier 1`, `OPEN_BIT == 1`) never escape declaration verification and truncate in `O(1)` at declaration boundaries once exceeding `4 MiB`.
-- **Tactic Scratch Arenas (`S3`)**: Algebraic solvers (`ring`, `linarith`, `simp`) run on flat `u32`-indexed `Vec` tables cleared in `O(1)` after emitting a closed kernel proof term.
+`add_decl_checked` validates reference signatures. `add_theorem_checked` validates candidate propositions and proof terms. `ClaimSet` checks required theorem kinds, proposition equivalence, safe declarations, universe parameters, pinned definitions, and reference axiom membership through one shared environment verification implementation.
 
-## 3. Distortion-Free Batched Verification and Kirchhoff Telemetry (`--profile`, `--features tc-stats`)
+On the polyglot `prove` path, successful VC compilation is followed by construction of a separate core-prelude reference environment. Its goals are checked axiom signatures under artifact-bound names. The candidate admits proofs under those same names. Syntax tables share IDs, while reference declarations are built separately. `kernel_admitted` becomes true only after checked theorem admission and the shared `ClaimSet` verification both succeed. Guard elision additionally requires a nonempty guard set and no diagnostics. Instance and concolic modes cannot authorize it.
 
-- **Identical Batched Execution Path**: Single-threaded (`-j1`), multi-worker (`-jN`), and profiled (`--profile`) verification share one batched execution loop (`ind_worker` isolates tentative inductive blocks from main worker caches), eliminating Heisenberg profiling distortion.
-- **Conserved NbE Flow Accounting (`--features tc-stats`)**: Passive write-only `u64` counters partition every `eval`, `infer`, `check_term`, and `env_projects` transition into mutually exclusive, exhaustive buckets verified by `TcCounters::assert_conservation()` (`residual == 0`), with zero overhead in default release builds.
+## Memory and telemetry
+
+Closed theory uses hash-consed tables with prefix-watermark rollback for interactive sessions. Worker evaluation separates closed and binder-dependent values, while tactic scratch tables are cleared after producing kernel proof terms. These mechanisms remain covered by the existing ownership and regression tests during module migration.
+
+Single-worker, multi-worker, and profiled verification share the batched execution path. With `tc-stats`, write-only counters account for evaluation and checking transitions through `TcCounters::assert_conservation()`. Profiling must preserve production execution semantics.

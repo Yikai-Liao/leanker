@@ -107,11 +107,19 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         return Err("PrimIR requires nonempty flat_ssa".into());
     }
     let mut values: BTreeMap<u64, String> = BTreeMap::new();
+    let mut result = None;
+    let mut expected_id = None;
     for r in rows {
         let id = r.id.ok_or("missing SSA id")?;
         if values.contains_key(&id) {
             return Err("duplicate SSA id".into());
         }
+        if let Some(expected) = expected_id {
+            if id != expected {
+                return Err("non-sequential SSA id".into());
+            }
+        }
+        expected_id = id.checked_add(1);
         if !REPS.contains(&r.rep.as_str()) {
             return Err(format!("unknown PrimIR rep {}", r.rep));
         }
@@ -140,7 +148,10 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
             }
             "binary" | "compare" if args.len() == 2 => {
                 let op = r.operator.ok_or("missing SSA operator")?;
-                if !["+", "-", "*", "==", "!=", "<", "<=", ">", ">="].contains(&op.as_str()) {
+                if op == "-" {
+                    return Err("unsupported subtraction semantics".into());
+                }
+                if !["+", "*", "==", "!=", "<", "<=", ">", ">="].contains(&op.as_str()) {
                     return Err("unsupported SSA operator".into());
                 }
                 format!("({} {op} {})", args[0], args[1])
@@ -162,10 +173,11 @@ pub(super) fn extract(json: &str, out: &mut Extracted) -> Result<(), String> {
         ) {
             return Err("unsupported SSA representation semantics".into());
         }
+        result = Some(value.clone());
         values.insert(id, value);
     }
-    // The last value is the output of this straight-line subset. Bind the IR to the source body.
-    let result = values.last_key_value().ok_or("empty PrimIR")?.1;
+    // Bind the source body to the final row in input order.
+    let result = result.ok_or("empty PrimIR")?;
     out.ensures.push(format!("({result} == {})", out.result));
     Ok(())
 }

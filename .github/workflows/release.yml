@@ -99,8 +99,9 @@ jobs:
         with:
           workspaces: .
           key: release-${{ matrix.target }}
-      - run: cargo build --release --locked -p leanker-ffi -p leanker --bins
-      - run: uv build --wheel --out-dir dist
+      # Build the CLI and FFI together so the wheel backend reuses the release artifacts.
+      - run: cargo build --release --locked -p leanker-ffi -p leanker
+      - run: uv build --wheel --no-build-isolation --out-dir dist
       - name: Smoke test wheel in clean environment
         shell: bash
         run: |

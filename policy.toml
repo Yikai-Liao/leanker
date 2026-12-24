@@ -423,6 +423,7 @@ files = [
   "rust/leanker/src/nbe/mod.rs",
   "rust/leanker/src/check/mod.rs",
   "rust/leanker/src/io/mod.rs",
+  "rust/leanker/src/io/lift/mod.rs",
 ]
 max_lines = 45
 reason = "Stratum mod.rs facades hold only //! contracts, pub mod, and pub use declarations (<= 45 Production SLOC)."
@@ -501,12 +502,6 @@ max_lines = 600
 reason = "Integration and adversarial test targets stay modular (<= 600 SLOC/file)."
 
 # Monotone Stage-A Legacy Quarantine Ratchets (strictly decrease to 0 and delete upon split):
-
-[[max_loc]]
-name = "legacy-quarantine-io-lift"
-files = ["rust/leanker/src/io/lift.rs"]
-max_lines = 1178
-reason = "Quarantine ratchet for io/lift.rs (splitting & relocating to S3 lang/ <= 750 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-induct"

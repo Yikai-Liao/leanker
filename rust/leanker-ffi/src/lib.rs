@@ -20,6 +20,38 @@ pub unsafe extern "C" fn lk_run_json_cmd(
     req_len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
+    // SAFETY: The exported function carries the same caller pointer contract.
+    unsafe { run_request(req_ptr, req_len, out_len, run_json_cmd) }
+}
+
+/// Verify a versioned native compiler CFG artifact. Free the response with lk_free_buf.
+/// The caller owns compiler provenance and must match the receipt to its live artifact.
+///
+/// # Safety
+/// Pointer validity and output ownership match lk_run_json_cmd exactly.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn leanker_verify_primir_cfg_v1(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    // SAFETY: The exported function carries the same caller pointer contract.
+    unsafe {
+        run_request(
+            req_ptr,
+            req_len,
+            out_len,
+            leanker::polyglot::verify_primir_cfg_json,
+        )
+    }
+}
+
+unsafe fn run_request(
+    req_ptr: *const u8,
+    req_len: usize,
+    out_len: *mut usize,
+    handler: fn(&str) -> String,
+) -> *mut u8 {
     if out_len.is_null() {
         return ptr::null_mut();
     }
@@ -33,7 +65,7 @@ pub unsafe extern "C" fn lk_run_json_cmd(
             unsafe { slice::from_raw_parts(req_ptr, req_len) }
         };
         match std::str::from_utf8(bytes) {
-            Ok(s) => run_json_cmd(s).into_bytes(),
+            Ok(s) => handler(s).into_bytes(),
             Err(_) => br#"{"ok":false,"error":"invalid UTF-8 request"}"#.to_vec(),
         }
     }));
@@ -53,10 +85,12 @@ pub unsafe extern "C" fn lk_run_json_cmd(
     raw
 }
 
-/// Releases a byte buffer previously returned by [`lk_run_json_cmd`].
+/// Releases a heap buffer returned by either [`lk_run_json_cmd`] or
+/// [`leanker_verify_primir_cfg_v1`].
 ///
 /// # Safety
-/// `(ptr, len)` must exactly match a non-empty pointer/length pair returned by [`lk_run_json_cmd`],
+/// `(ptr, len)` must exactly match a non-empty pointer/length pair returned by either
+/// [`lk_run_json_cmd`] or [`leanker_verify_primir_cfg_v1`],
 /// and must be freed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lk_free_buf(ptr: *mut u8, len: usize) {

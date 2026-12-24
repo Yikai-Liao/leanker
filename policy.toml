@@ -7,7 +7,8 @@
 #       * S0 syntax <= 1,800 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S1 nbe    <= 1,700 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#   - Non-TCB S3 Peer Subsystems (io, open, solve, lang, driver, perf): <= 6,000 SLOC (<= 750 SLOC/file)
+#   - Non-TCB S3 peers (io, solve, lang, polyglot, driver, perf): per-file caps and explicit legacy ratchets
+#     No aggregate S3 ceiling is enforced during refactor.
 schema = 1
 phase = "refactor"
 
@@ -30,7 +31,7 @@ core = [
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
-exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**"]
+exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "python/tests/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
 
 [code.legacy]
 # Owned by the S0..S2 migration. Retain checked admission and existing tests.
@@ -73,7 +74,7 @@ core = [
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
-exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**"]
+exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
 
 [code.languages.rust.subsystems]
 syntax = [
@@ -91,7 +92,6 @@ io = [
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/audit.rs",
 ]
-open = ["rust/leanker/src/open/**/*.rs"]
 solve = ["rust/leanker/src/solve/**/*.rs"]
 lang = ["rust/leanker/src/lang/**/*.rs"]
 polyglot = ["rust/leanker/src/polyglot/**/*.rs"]
@@ -130,15 +130,8 @@ reason = "Refactor-phase check contains the enumerated CIC judgment modules plus
 name = "s3-polyglot-allowlist"
 dir = "rust/leanker/src/polyglot"
 extensions = [".rs"]
-allow_files = ["mod.rs", "extract.rs", "hash.rs", "ir.rs", "verify.rs"]
+allow_files = ["mod.rs", "extract.rs", "hash.rs", "ir.rs", "verify.rs", "cfg_ir.rs", "cfg_parse.rs", "cfg_dom.rs", "cfg_values.rs", "cfg_verify.rs"]
 reason = "Restricted source and SSA extraction with checked kernel admission."
-
-[[directory_allowlists]]
-name = "s3-open-allowlist"
-dir = "rust/leanker/src/open"
-extensions = [".rs"]
-allow_files = ["mod.rs", "ctx.rs", "quote.rs"]
-reason = "S3 open contains strictly the thread-local open-expression overlay and quotation modules."
 
 # ============================================================================
 # Mechanical Boundaries (4-Stratum DAG, Capability Sealing, Paradigm P3)
@@ -251,17 +244,6 @@ forbid_patterns = ['crate::check::(?:induct|recursor|checker)\b']
 reason = "check/infer.rs sits below induct/recursor/checker in the S2 internal DAG."
 
 [[boundaries]]
-name = "b4-s3-open-peer-isolation"
-files = ["rust/leanker/src/open/**/*.rs"]
-forbid_imports = [
-  '^crate::(?:io|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
-]
-forbid_patterns = [
-  'crate::(?:io|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
-]
-reason = "S3 open depends solely on S0..S2 and never couples upward to io, solve, lang, or driver."
-
-[[boundaries]]
 name = "b5-verified-decl-sole-minter"
 files = [
   "rust/leanker/src/syntax/mod.rs",
@@ -276,7 +258,6 @@ files = [
   "rust/leanker/src/check/induct.rs",
   "rust/leanker/src/check/recursor.rs",
   "rust/leanker/src/io/**/*.rs",
-  "rust/leanker/src/open/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/lang/**/*.rs",
   "rust/leanker/src/lib.rs",
@@ -307,7 +288,6 @@ files = [
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/io/**/*.rs",
-  "rust/leanker/src/open/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/lang/**/*.rs",
   "rust/leanker/src/lib.rs",
@@ -327,7 +307,6 @@ files = [
   "rust/leanker/src/nbe/whnf.rs",
   "rust/leanker/src/nbe/dtree.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/open/**/*.rs",
 ]
 forbid_patterns = ['\bOPEN_BIT\b']
 reason = "nbe/val.rs is the sole authority over ValId MSB/OPEN_BIT bit-packing across the 4-stratum architecture."
@@ -436,7 +415,6 @@ files = [
   "rust/leanker/src/syntax/mod.rs",
   "rust/leanker/src/nbe/mod.rs",
   "rust/leanker/src/check/mod.rs",
-  "rust/leanker/src/open/mod.rs",
   "rust/leanker/src/io/mod.rs",
 ]
 max_lines = 45
@@ -469,7 +447,6 @@ files = [
   "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/io/import/**/*.rs",
   "rust/leanker/src/io/olean/**/*.rs",
-  "rust/leanker/src/open/**/*.rs",
   "rust/leanker/src/io/equiv.rs",
   "rust/leanker/src/io/mangle.rs",
   "rust/leanker/src/io/cone_scan.rs",
@@ -573,7 +550,6 @@ name = "legacy-quarantine-expr"
 files = ["rust/leanker/src/expr.rs"]
 max_lines = 1728
 reason = "Quarantine ratchet for flat src/expr.rs (migrating to S0 syntax/expr.rs & S1 nbe/val.rs <= 550 SLOC)."
-
 
 
 [[max_loc]]

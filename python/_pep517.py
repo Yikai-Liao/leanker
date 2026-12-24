@@ -35,11 +35,22 @@ def _metadata() -> bytes:
         f"Requires-Python: {project['requires-python']}",
         "License: BSD-2-Clause",
     ]
-    for author in project["authors"]:
+    authors = project["authors"]
+    if not isinstance(authors, list):
+        raise TypeError("project.authors must be a list")
+    for author in authors:
+        if not isinstance(author, dict):
+            raise TypeError("each project.authors entry must be a dictionary")
         lines.append(f"Author-email: {author['name']} <{author['email']}>")
-    for classifier in project["classifiers"]:
+    classifiers = project["classifiers"]
+    if not isinstance(classifiers, list):
+        raise TypeError("project.classifiers must be a list")
+    for classifier in classifiers:
         lines.append(f"Classifier: {classifier}")
-    for key, value in project["urls"].items():
+    urls = project["urls"]
+    if not isinstance(urls, dict):
+        raise TypeError("project.urls must be a dictionary")
+    for key, value in urls.items():
         lines.append(f"Project-URL: {key}, {value}")
     return (
         "\n".join(lines[:])

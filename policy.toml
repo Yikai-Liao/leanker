@@ -413,6 +413,7 @@ reason = "Crate root contains only module declarations and retained public compa
 name = "zero-logic-facade-cap"
 files = [
   "rust/leanker/src/lang/mod.rs",
+  "rust/leanker/src/lang/lower/mod.rs",
   "rust/leanker/src/lang/parser/mod.rs",
   "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/solve/ring/mod.rs",
@@ -451,6 +452,7 @@ name = "s3-modular-cap"
 files = [
   "rust/leanker/src/lang/compile.rs",
   "rust/leanker/src/lang/parser/**/*.rs",
+  "rust/leanker/src/lang/lower/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/io/import/**/*.rs",
@@ -512,12 +514,6 @@ name = "legacy-quarantine-io-lift"
 files = ["rust/leanker/src/io/lift.rs"]
 max_lines = 1178
 reason = "Quarantine ratchet for io/lift.rs (splitting & relocating to S3 lang/ <= 750 SLOC)."
-
-[[max_loc]]
-name = "legacy-quarantine-lang-lower"
-files = ["rust/leanker/src/lang/lower.rs"]
-max_lines = 1314
-reason = "Quarantine ratchet for lang/lower.rs (splitting to lower_decl.rs & lower_expr.rs <= 750 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-induct"

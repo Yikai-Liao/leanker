@@ -414,6 +414,7 @@ name = "zero-logic-facade-cap"
 files = [
   "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/solve/ring/mod.rs",
+  "rust/leanker/src/solve/linarith/mod.rs",
   "rust/leanker/src/syntax/mod.rs",
   "rust/leanker/src/nbe/mod.rs",
   "rust/leanker/src/check/mod.rs",
@@ -446,7 +447,7 @@ reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (rat
 [[max_loc]]
 name = "s3-modular-cap"
 files = [
-  "rust/leanker/src/solve/ring/**/*.rs",
+  "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/io/import/**/*.rs",
   "rust/leanker/src/io/olean/**/*.rs",
@@ -520,12 +521,6 @@ name = "legacy-quarantine-io-lift"
 files = ["rust/leanker/src/io/lift.rs"]
 max_lines = 1178
 reason = "Quarantine ratchet for io/lift.rs (splitting & relocating to S3 lang/ <= 750 SLOC)."
-
-[[max_loc]]
-name = "legacy-quarantine-solve-linarith"
-files = ["rust/leanker/src/solve/linarith.rs"]
-max_lines = 1208
-reason = "Quarantine ratchet for solve/linarith.rs (extracting simplex.rs <= 750 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-lang-lower"

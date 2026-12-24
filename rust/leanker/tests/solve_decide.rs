@@ -248,6 +248,44 @@ fn env() -> Environment {
 }
 
 #[test]
+fn decide_skips_open_machine_bounds_but_keeps_reflexivity() {
+    use leanker::syntax::{LEVEL_ONE, NatLit, lookup_dotted_name};
+    let mut env = leanker::io::prelude::build_core_prelude().unwrap();
+    let mut constant = |s: &str, levels: &[u32]| {
+        let name = lookup_dotted_name(&env.names, s).unwrap();
+        env.exprs.mk_const(&env.levels, name, levels)
+    };
+    let nat = constant("Nat", &[]);
+    let bool_ty = constant("Bool", &[]);
+    let tt = constant("Bool.true", &[]);
+    let eq = constant("Eq", &[LEVEL_ONE]);
+    let not = constant("Not", &[]);
+    let [le, lt, ble, blt, sub] =
+        ["Nat.le", "Nat.lt", "Nat.ble", "Nat.blt", "Nat.sub"].map(|s| constant(s, &[]));
+    let x = env.exprs.mk_bvar(0);
+    let max = env.exprs.intern_nat(NatLit::Small(u64::MAX));
+    let [le, lt, ble, blt, diff] =
+        [le, lt, ble, blt, sub].map(|op| env.exprs.mk_app_many(op, &[x, max]));
+    let [ble, blt] = [ble, blt].map(|op| env.exprs.mk_app_many(eq, &[bool_ty, op, tt]));
+    let diff_eq = env.exprs.mk_app_many(eq, &[nat, diff, max]);
+    let diff_ne = env.exprs.mk_app(not, diff_eq);
+    let refl = env.exprs.mk_app_many(eq, &[nat, diff, diff]);
+    env.with_scoped_tc(|tc| {
+        tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+        tc.push_binder_open(nat, None);
+        for goal in [le, lt, ble, blt, diff_eq, diff_ne] {
+            let err = prove_decide(tc, &[], goal).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "equality is not decidable by kernel reduction"
+            );
+        }
+        prove_decide(tc, &[], refl).expect("identical sides do not need unfolding");
+        tc.pop_binder();
+    });
+}
+
+#[test]
 fn decide_certifies_ground_goals() {
     let mut e = env();
     let nat = e.exprs.mk_const(&e.levels, e.wk.nat, &[]);

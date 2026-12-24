@@ -3,16 +3,16 @@
 //! `DeclSigMeta`-guided polymorphic call unification and 1-step deterministic
 //! typeclass dictionary projection (`with lk.using(...)` + local/global instances).
 
-use crate::env::{DeclKind, ParamMeta};
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::lang::lower::{LowerCtx, UsingDict};
 use crate::lang::parser::{BinOp, CallArg, Expr, UnaryOp};
 use crate::lang::{CompileError, Span};
+use crate::syntax::theory::{DeclKind, ParamMeta};
 use crate::syntax::{
     LEVEL_ZERO, LevelBank, LevelId, LevelRead, LevelView, NameId, format_name, level_view,
     lookup_dotted_name,
 };
-use crate::tc::ScopedTcSession;
 
 impl<'a> LowerCtx<'a> {
     pub(super) fn apply_const_callable(

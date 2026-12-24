@@ -7,19 +7,36 @@
 //! `rayon` (work-stealing parallel runtime), and `tessera-order` (stable radix ordering).
 
 mod audit;
+pub mod check;
 pub mod driver;
-pub mod env;
+/// Compatibility exports for environment metadata and checker sessions.
+pub mod env {
+    pub use crate::check::session::*;
+
+    pub use crate::syntax::theory::*;
+}
 pub mod expr;
-pub mod import;
+/// Compatibility exports for NDJSON and framed environment import.
+pub mod import {
+    pub use crate::io::import::*;
+}
 pub mod induct;
 pub mod io;
 pub mod lang;
 pub mod nbe;
-pub mod olean;
+/// Compatibility exports for Lean object file import.
+pub mod olean {
+    pub use crate::io::olean::*;
+}
 pub mod perf;
+pub mod polyglot;
 pub mod solve;
 pub mod syntax;
-pub mod tc;
+/// Compatibility exports for type checking and persistent sessions.
+pub mod tc {
+    pub use crate::check::checker::*;
+    pub use crate::check::session::{ScopedTcSession, WorkerTcSession};
+}
 
 pub use audit::{ClaimSet, add_decl_checked, add_theorem_checked};
 pub use env::{

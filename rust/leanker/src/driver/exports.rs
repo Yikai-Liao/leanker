@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use crate::audit::ClaimSet;
-use crate::env::DeclKind;
-use crate::import::CheckOptions;
-use crate::olean::load_path;
+use crate::io::import::CheckOptions;
+use crate::io::olean::load_path;
+use crate::syntax::theory::DeclKind;
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 use std::path::{Path, PathBuf};
 
@@ -266,11 +266,13 @@ pub(crate) fn check_standalone(
     let mut axioms = Vec::new();
     let mut names = std::collections::HashSet::new();
     for path in paths {
-        let report = crate::olean::check_path_auto(Path::new(path), roots, &opts)
+        let report = crate::io::olean::check_path_auto(Path::new(path), roots, &opts)
             .map_err(|e| e.to_string())?;
         let loaded = load_path(Path::new(path), roots, &opts, None).map_err(|e| e.to_string())?;
         for decl in loaded.env.declarations() {
-            if decl.safety == crate::env::Safety::Safe && !matches!(decl.kind, DeclKind::Axiom) {
+            if decl.safety == crate::syntax::theory::Safety::Safe
+                && !matches!(decl.kind, DeclKind::Axiom)
+            {
                 names.insert(crate::syntax::format_name(&loaded.env.names, decl.name));
             }
         }

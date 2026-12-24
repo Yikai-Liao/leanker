@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//! Public compatibility paths must resolve to the canonical modular implementations.
+
+use leanker::{CheckOptions, Environment, KernelError, ScopedTcSession, TypeChecker};
+
+#[test]
+fn environment_and_checker_paths_share_types() {
+    let env = Environment::new();
+    let canonical: &leanker::syntax::theory::Environment = &env;
+    let compatibility: &leanker::env::Environment = canonical;
+    let mut checker: leanker::tc::TypeChecker<'_> = TypeChecker::new(compatibility);
+    let _: &mut leanker::check::checker::TypeChecker<'_> = &mut checker;
+    let scoped: leanker::tc::ScopedTcSession<'_> = ScopedTcSession::new(&env);
+    let _: leanker::check::session::ScopedTcSession<'_> = scoped;
+    let worker = leanker::WorkerTcSession::new(&env);
+    let _: leanker::env::WorkerTcSession = worker;
+    let _: Option<leanker::env::ConstantInfo> = None::<leanker::ConstantInfo>;
+    let _: Option<leanker::env::DeclKind> = None::<leanker::DeclKind>;
+    let _: Option<leanker::env::DeclSigMeta> = None::<leanker::DeclSigMeta>;
+    let _: Option<leanker::env::EnvMark> = None::<leanker::EnvMark>;
+    let _: Option<leanker::env::ParamMeta> = None::<leanker::ParamMeta>;
+    let _: Option<leanker::env::QuotKind> = None::<leanker::QuotKind>;
+    let _: Option<leanker::env::RecRule> = None::<leanker::RecRule>;
+    let _: Option<leanker::env::Reducibility> = None::<leanker::Reducibility>;
+    let _: Option<leanker::env::Safety> = None::<leanker::Safety>;
+    let _: Option<leanker::io::import::ImporterSession> = None::<leanker::ImporterSession>;
+    let _: Option<leanker::import::CheckReport> = None::<leanker::CheckReport>;
+    let _: Option<leanker::ClaimSet> = None;
+    let _: fn(&[u8], &CheckOptions) -> Result<leanker::CheckReport, KernelError> =
+        leanker::olean::check_olean_bytes;
+    let _ = leanker::add_theorem_checked;
+    let _ = leanker::add_decl_checked;
+}
+
+#[test]
+fn compatibility_and_canonical_frame_readers_reject_truncation() {
+    let options = CheckOptions::default();
+    assert_eq!(leanker::LEANKER_MAGIC, leanker::io::import::LEANKER_MAGIC);
+    for check in [
+        leanker::check_leanker_frame,
+        leanker::import::check_leanker_frame,
+        leanker::io::import::check_leanker_frame,
+    ] {
+        assert!(check(b"LNKR", &options).is_err());
+    }
+}

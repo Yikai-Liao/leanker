@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::env::{DeclKind, Environment, Safety};
 use crate::expr::{ExprId, ExprKind};
+use crate::syntax::theory::{DeclKind, Environment, Safety};
 use crate::syntax::{NameId, format_name};
 
 /// Transitive axiom and safety properties of an expression.
@@ -101,7 +101,7 @@ pub fn collect_expr_footprint(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::env::{ConstantInfo, DeclKind};
+    use crate::syntax::theory::{ConstantInfo, DeclKind};
     use crate::syntax::{LEVEL_ZERO, intern_dotted_name};
 
     #[test]

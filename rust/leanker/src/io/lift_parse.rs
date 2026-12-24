@@ -6,11 +6,13 @@ use std::collections::HashMap;
 
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 
-use crate::env::{DeclSigMeta, Environment, KernelError, ParamMeta, Reducibility, Safety};
 use crate::expr::{BinderInfo, ExprId};
 use crate::io::cone_scan::{NONE_IE, get_bit};
 use crate::io::lift::{
     RawCtorRec, RawDeclRec, RawIndTypeRec, RawRecRec, RawRecRuleRec, map_ie, res_level, res_name,
+};
+use crate::syntax::theory::{
+    DeclSigMeta, Environment, KernelError, ParamMeta, Reducibility, Safety,
 };
 use crate::syntax::{LevelId, NameId, parse_decimal_nat};
 

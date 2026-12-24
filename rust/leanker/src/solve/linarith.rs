@@ -12,13 +12,13 @@
 
 use std::collections::BTreeSet;
 
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     AlgNode, AlgebraicCtx, CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr,
     mk_congr_arg, mk_const_open, mk_eq_mp, mk_eq_refl, mk_eq_symm, open_hyps, prove_ring,
 };
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId};
-use crate::tc::ScopedTcSession;
 
 const MAX_FM_ROWS: usize = 512;
 

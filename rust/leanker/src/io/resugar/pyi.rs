@@ -5,10 +5,10 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::env::Environment;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::mangle::encode_name;
 use crate::io::resugar::{escape_docstring, sanitize_py_ident};
+use crate::syntax::theory::Environment;
 use crate::syntax::{LEVEL_ZERO, NameId, format_name, lookup_dotted_name};
 
 /// Generates `# pyright: strict`-valid `.pyi` declaration stubs from `ConstantInfo` + `DeclSigMeta`.

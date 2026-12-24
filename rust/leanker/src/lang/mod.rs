@@ -18,8 +18,8 @@ pub mod parser;
 mod report;
 mod synth;
 
-use crate::env::Environment;
 use crate::syntax::NameId;
+use crate::syntax::theory::Environment;
 use std::collections::HashMap;
 
 pub use report::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};

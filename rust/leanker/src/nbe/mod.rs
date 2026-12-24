@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Stratum 1 (`nbe`): policy-free Normalization-by-Evaluation (NbE) reduction virtual machine.
+//! Universe substitution and operational NbE reduction modules.
 //!
-//! Architectural contracts enforced mechanically by `policy.toml`:
-//! - Depends strictly on Stratum 0 (`crate::syntax`); zero upward imports from `check`, `io`,
-//!   `open`, `solve`, `lang`, `driver`, or `perf`.
-//! - Operates over read-only `&Theory` / `&LevelBank` and thread-local passive worker state under
-//!   Paradigm P3 (zero CIC typing judgments, zero `unsafe`, zero `Arc` or interior mutability).
+//! Reduction methods currently share checker state with check. The refactor policy
+//! records these dependencies until passive stores and free functions replace that facade.
 
 pub mod memo;
 
@@ -16,3 +13,11 @@ pub use crate::nbe::memo::{
     mk_level_sub, probe_const_level_slice, reset_level_subs, strip_motive_level,
     subst_const_level_slice,
 };
+
+pub(crate) mod apply;
+pub(crate) mod derive;
+pub(crate) mod eval;
+pub(crate) mod recursor;
+pub(crate) mod whnf;
+
+pub(crate) mod val;

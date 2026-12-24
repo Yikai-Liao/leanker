@@ -27,7 +27,7 @@ Extend the existing Rust and CLI audit to the [proposed Python surface](lk-propo
 
 1. Resolve the expected declaration by structured Lean name. Keep string and numeric components distinct. A dotted display name is for diagnostics. Require a safe theorem with a checked body. Compare universe binders and the complete elaborated type up to binder renaming and kernel definitional equality under the pinned definitions. Reject a changed hypothesis or result even when the name matches. Never compare proof values to decide if their propositions match.
 2. Bind the meaning of constants used by the statement. An unchanged surface type such as `Preserves input output` can hide a redefinition of `Preserves`. Pin all referenced definitions, inductive groups and computation rules. A candidate cannot shadow them. Keep evidence for explicitly accepted primitives and external assumptions visible.
-3. Capture dependency edges from types and bodies during checking, before worker storage is released. The environment deliberately [drops theorem bodies](../../rust/leanker/src/env.rs). Publish those edges only after the entire import succeeds. Audit the transitive dependencies of each requested root, including helpers used only in proofs. Reject undeclared assumptions and admissions such as `sorryAx`. Preserve the stricter whole-environment policy if the caller also requests it.
+3. Capture dependency edges from types and bodies during checking, before worker storage is released. The environment deliberately [drops theorem bodies](../../rust/leanker/src/syntax/theory_storage.rs). Publish those edges only after the entire import succeeds. Audit the transitive dependencies of each requested root, including helpers used only in proofs. Reject undeclared assumptions and admissions such as `sorryAx`. Preserve the stricter whole-environment policy if the caller also requests it.
 4. Instantiate the pinned theorem with the **decoded subject**. Check the instance premises and the proof that the concrete validation succeeded. Comparing two metadata hashes cannot establish those premises. Return a result bound to that instance. If a decoder, importer or external checker is trusted, enumerate it in the result.
 
 **Failure isolation.** Follow the [incremental import contract](../../conformance/semantics.md#incremental-proof-imports). A failed batch cannot contribute a declaration, dependency edge or successful cache entry. A future long-lived service can implement transactional snapshots if it can meet the same isolation guarantee.
@@ -43,13 +43,15 @@ Separate the type information needed by downstream elaboration from the evidence
 | New compiled artifact or execution environment | Reuse applicable general theorems. Validate the new instance and bind execution evidence to that instance. |
 | Changed requirement or axiom policy | Re-evaluate all affected results under the new requirement. Keep the preceding results associated with their original requirements. |
 
-## Worked consumer example
+## Polyglot receipt boundaries
+
+Polyglot receipts distinguish the contract theorem from entry-only width and internal-guard redundancy checks. Caller-supplied PrimIR is unauthenticated. Its `caller_supplied_primir_unauthenticated` tier never authorizes guard elision. The contract theorem may use extracted source requirements and entry guards. Width obligations and dominated internal guards use a separate proof boundary whose hypotheses are entry guards only. `ClaimSet` verification applies to each checked theorem batch, and a failed entry-only check produces a denial diagnostic. `theorem_name` identifies the last contract theorem, not a certificate for the other batches. `vc_sha256` covers the generated contract, width, and internal-guard theorem sources in that order, including the actual premises. `internal_guards_redundant` requires a nonempty internal batch and successful verification of every obligation. See [entry-only implications](polyglot-single-source-verification.md#entry-only-implications) for examples.
 
 [V16's proposed verification architecture](https://github.com/Yikai-Liao/v16/blob/5d841d5daea0a8563f7eb36f697e05b8c593b8ef/docs/proposals/prim-architecture/semantic-verification.md) is a use case for [translation validation](https://xavierleroy.org/publi/validation-regalloc.pdf). The compiler chooses a transformation. A smaller validator checks its result. A generic soundness theorem has this shape.
 
 ```text
 for every original input i, actual output o and untrusted hints h
-    validate(i, o, h) = true  →  Refines(i, o)
+    validate(i, o, h) = true  ->  Refines(i, o)
 ```
 
 The consumer owns the semantics of `Refines`, the validator, and the link to its deployed artifact. leanker owns the generic term and dependency checks. If a native validator runs in place of the verified function, its own correspondence needs proof or an explicit trust assumption. A separately checked certificate can avoid trusting the search that found it.

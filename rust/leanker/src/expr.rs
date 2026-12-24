@@ -1353,7 +1353,7 @@ pub(crate) type VEnvId = u32;
 
 pub(crate) const NONE: u32 = u32::MAX;
 pub(crate) const CHECKED_BIT: u32 = 1 << 31;
-pub(crate) const OPEN_BIT: u32 = 1 << 30;
+pub(crate) use crate::nbe::val::OPEN_BIT;
 pub(crate) const IDX_MASK: u32 = 0x3FFF_FFFF;
 pub(crate) const FVAR_UID_BIT: u32 = 1 << 31;
 pub(crate) const DERIVE_UID_BIT: u32 = 1 << 30;

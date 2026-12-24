@@ -6,9 +6,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::decl_meta::{parse_decl_meta_kwargs, reject_reserved_kernel_primitive};
-use crate::env::{
-    ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Reducibility, Safety,
-};
+use crate::check::checker::ScopedTcSession;
 use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::io::lift::expr_axiom_mask;
 use crate::io::mangle::decode_name;
@@ -16,11 +14,13 @@ use crate::lang::have_usage::expr_uses_bvar;
 use crate::lang::inductive::{InductiveRegistry, lower_struct_def, lower_type_union_def};
 use crate::lang::parser::{CallArg, Expr, FnDef, Item, Module, Stmt};
 use crate::lang::{CompileError, CompileMode, CompileReport, CompiledDecl, Span};
+use crate::syntax::theory::{
+    ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Reducibility, Safety,
+};
 use crate::syntax::{
     LEVEL_ONE, LEVEL_ZERO, LevelId, NameId, format_name, intern_dotted_name, intern_name_str,
     lookup_dotted_name,
 };
-use crate::tc::ScopedTcSession;
 
 pub(super) fn span_err(sp: Span, msg: impl Into<String>) -> CompileError {
     CompileError::new(Some(sp), msg)

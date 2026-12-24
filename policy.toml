@@ -412,6 +412,8 @@ reason = "Crate root contains only module declarations and retained public compa
 [[max_loc]]
 name = "zero-logic-facade-cap"
 files = [
+  "rust/leanker/src/lang/mod.rs",
+  "rust/leanker/src/lang/parser/mod.rs",
   "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/solve/ring/mod.rs",
   "rust/leanker/src/solve/linarith/mod.rs",
@@ -447,6 +449,8 @@ reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (rat
 [[max_loc]]
 name = "s3-modular-cap"
 files = [
+  "rust/leanker/src/lang/compile.rs",
+  "rust/leanker/src/lang/parser/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/io/import/**/*.rs",
@@ -498,23 +502,10 @@ reason = "Integration and adversarial test targets stay modular (<= 600 SLOC/fil
 # Monotone Stage-A Legacy Quarantine Ratchets (strictly decrease to 0 and delete upon split):
 
 [[max_loc]]
-name = "legacy-quarantine-lang-mod"
-files = ["rust/leanker/src/lang/mod.rs"]
-max_lines = 89
-reason = "Quarantine ratchet for lang/mod.rs (shrinks to <= 45 SLOC zero-logic facade)."
-
-
-[[max_loc]]
 name = "legacy-quarantine-lang-expr-lower"
 files = ["rust/leanker/src/lang/expr_lower.rs"]
 max_lines = 1088
 reason = "Quarantine ratchet for lang/expr_lower.rs (splitting to <= 750 SLOC)."
-
-[[max_loc]]
-name = "legacy-quarantine-lang-parser"
-files = ["rust/leanker/src/lang/parser.rs"]
-max_lines = 1106
-reason = "Quarantine ratchet for lang/parser.rs (splitting to parse_decl.rs & parse_expr.rs <= 750 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-io-lift"

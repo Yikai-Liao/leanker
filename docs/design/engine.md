@@ -13,13 +13,13 @@ The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been dele
 | S2 `check/` | Admission, typing, conversion, contexts, checker state and value operations | Stateful compatibility modules remain during migration. Root `induct.rs` retains inductive checking. |
 | S3 `io/` | Modular `import/` and `olean/` readers, prelude construction, claim handling, lifting and equivalence auditing | Readers and producers must pass checked kernel admission. |
 | S3 `polyglot/` | Restricted source extraction, PrimIR validation, artifact hashes and VC verification | Extractor/compiler correspondence and machine arithmetic correctness remain outside the kernel guarantee. |
-| S3 peers | `open/`, `solve/`, `lang/`, plus driver and telemetry | Untrusted term producers and adapters. |
+| S3 peers | `solve/`, `lang/`, plus driver and telemetry | Untrusted term producers and adapters. |
 
 ## Paradigm P3 migration
 
 The target uses value handles, passive lifetime-free stores, and module free functions over explicit disjoint borrows. Soundness TCB targets are at most 5,400 production SLOC, split across syntax (1,800), reduction (1,700), and checking (1,900). The counting authority and file budgets belong to `policy.toml`.
 
-The b8 and b9 boundaries cover every `syntax/**/*.rs`, `nbe/**/*.rs`, and `check/**/*.rs` module. `[code.legacy].globs` explicitly inventories the remaining stateful compatibility modules observed to violate these rules during the refactor phase. The S0..S2 migration owns this inventory. Each entry exits when its implementation satisfies b8/b9 and passes boundary checks and existing regression tests. Frontend firewalls, safe checked admission, file budgets, and the independent out-of-line test rule continue to apply throughout migration. Governance tooling must support the refactor-phase schema before it can certify this policy.
+The b8 and b9 boundaries currently cover selected foundational modules within syntax/, nbe/, and check/. `[code.legacy].globs` explicitly inventories the remaining stateful compatibility modules observed to violate these rules during the refactor phase. The S0..S2 migration owns this inventory. Each entry exits when its implementation satisfies b8/b9 and passes boundary checks and existing regression tests. Frontend firewalls, safe checked admission, file budgets, and the independent out-of-line test rule continue to apply throughout migration. Merged Foundry lifecycle governance supports this refactor-phase schema. S3 has per-file caps and explicit legacy ratchets, with no enforced aggregate ceiling. Production accounting excludes Python tests, proof suites, Rust examples, and out-of-line Rust unit tests. Production code outside the core strata remains visible as uncounted production LOC. No open/ subsystem currently exists.
 
 ## Checked claims and polyglot verification
 
@@ -38,3 +38,7 @@ Caller-supplied PrimIR is unauthenticated. Its receipt tier is `caller_supplied_
 Closed theory uses hash-consed tables with prefix-watermark rollback for interactive sessions. Worker evaluation separates closed and binder-dependent values, while tactic scratch tables are cleared after producing kernel proof terms. These mechanisms remain covered by the existing ownership and regression tests during module migration.
 
 Single-worker, multi-worker, and profiled verification share the batched execution path. With `tc-stats`, write-only counters account for evaluation and checking transitions through `TcCounters::assert_conservation()`. Profiling must preserve production execution semantics.
+
+## Native typed CFG boundary
+
+The optional C-ABI verifier consumes v16-primir-cfg-v1 without linking Rust into the C++ build. Its typed request, canonical digest, control-flow validation, dominance analysis, scalar lowering, and checked proof admission are separate S3 modules. Only internal guards proved from unclobbered dominating guards can appear in the authorization set. Entry guards remain executable. The native compiler must match the receipt to its build and artifact. A self-supplied hash establishes content binding only. See the native contract in [single-source verification](polyglot-single-source-verification.md).

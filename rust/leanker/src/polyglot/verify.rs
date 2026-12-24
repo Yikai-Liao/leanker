@@ -3,7 +3,7 @@
 use super::{extract, hash::sha256, ir};
 use flexser::JsonCursor;
 
-fn quote(s: &str) -> String {
+pub(super) fn quote(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -20,7 +20,12 @@ fn quote(s: &str) -> String {
     out
 }
 
-fn vc_source(params: &str, hypotheses: &[String], conclusions: &[String], proof: &str) -> String {
+pub(super) fn vc_source(
+    params: &str,
+    hypotheses: &[String],
+    conclusions: &[String],
+    proof: &str,
+) -> String {
     let mut vcs = String::new();
     for (i, conclusion) in conclusions.iter().enumerate() {
         vcs.push_str(&format!("@lk.theorem\ndef vc_{i}({params}) -> lk.Proof:\n"));
@@ -34,7 +39,7 @@ fn vc_source(params: &str, hypotheses: &[String], conclusions: &[String], proof:
     vcs
 }
 
-fn prove_vcs(
+pub(super) fn prove_vcs(
     prelude: &crate::Environment,
     vcs: &str,
     artifact_hash: &str,

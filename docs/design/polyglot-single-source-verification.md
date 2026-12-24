@@ -69,8 +69,173 @@ Unsigned SSA addition and multiplication introduce additional mathematical resul
 
 ### Required outcomes
 
-Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, representation mismatches, invalid guard ordering, missing entry dominance, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, entry and dominated-internal guard sets, the non-circular internal redundancy result, and `guard_elision_authorized`. Guard elision remains false for every receipt.
+Tests include at least one valid universally provable contract per supported language path, a false postcondition, a missing divisor precondition, an unproved bounds guard, malformed PrimIR references, representation mismatches, invalid guard ordering, missing entry dominance, and unsupported source constructs. Positive cases must show kernel admission. Negative cases must show rejection. A receipt records the source/IR hashes, extractor identity, VC hash, proof result, entry and dominated-internal guard sets, the non-circular internal redundancy result, and `guard_elision_authorized`. Guard elision remains false for every standalone polyglot receipt.
 
 ### Trust boundary and limitations
 
 The kernel validates the lowered proposition. It does not validate parser fidelity, source compilation, Rust/C++ overflow behavior, Python runtime behavior, or `v16`'s production schema provenance. Those remain explicit extractor and correspondence obligations. The prototype must not describe a kernel proof as proving source behavior until those obligations are independently discharged. No new Cargo or PyPI dependencies are permitted.
+
+## Native compiler typed CFG contract
+
+The optional symbol below is the native compiler boundary for schema
+`v16-primir-cfg-v1`.
+C++20 loads the shared library with its platform dynamic loader. Its build
+does not invoke Cargo or link a Rust compilation pipeline.
+
+```c
+uint8_t *leanker_verify_primir_cfg_v1(
+    const uint8_t *request, size_t request_len, size_t *response_len);
+void lk_free_buf(uint8_t *response, size_t response_len);
+```
+
+The returned UTF-8 JSON buffer belongs to the caller and must be released
+exactly once with its original length through `lk_free_buf`.
+The request pointer must be readable for its length, and the output length
+pointer must be writable. A null output pointer returns null. Invalid UTF-8,
+null input with nonzero length, and caught panics return error JSON without
+authorization. Valid UTF-8 malformed JSON returns a denial GuardDecision.
+All callers must treat missing receipt fields, diagnostics, errors, mismatched
+identities, or an empty authorization set as retaining the guards.
+
+### Structure and ownership
+
+Two native shapes were considered.
+
+- A single JSON interpreter could parse blocks, compute dominators, lower
+  expressions, and construct proofs in one module. Callers would have one
+  entrypoint, while schema evolution and soundness checks would share state.
+- The selected typed request separates schema and canonicalization in
+  cfg_ir, strict JSON parsing in cfg_parse, graph invariants and dominators
+  in cfg_dom, closed scalar semantics in cfg_values, and proof receipts
+  in cfg_verify. The C-ABI only owns buffer and panic handling. The core
+  crate retains its unsafe-code prohibition and existing checked kernel.
+
+The native compiler owns build identity, source identity, deoptimization
+continuations, and the live artifact. The verifier owns canonical hashing,
+structural checks, hypothesis selection, and proof admission. No independently
+maintained source specification is introduced.
+
+The top-level object requires schema_version, compiler_build_id,
+source_digest, artifact_hash, entry_block, blocks, and nodes.
+Schema version must equal v16-primir-cfg-v1. Build and source identities must
+contain a non-whitespace character. A block is an object with id, nodes, and
+successors. Node lists are instruction IDs in execution order. Successor lists
+give branch true/false targets, a jump target, or no target for return or
+deoptimization.
+
+Every node requires all the following fields, including explicit nulls.
+
+| Field | JSON type | Meaning |
+|---|---|---|
+| id | u32 | Sparse SSA identity, with UINT32_MAX reserved |
+| op | u8 | Numeric v16 prim_op tag from ops.def |
+| val_rep | u8 | Numeric v16 val_rep tag from ir.hpp |
+| args | u32 array | SSA operand IDs |
+| subop | u8 | Native opcode-specific suboperation |
+| value | string or null | Literal spelling, or null for entry parameters |
+| effect_mask | u32 | Nonzero conservatively clobbers every guard hypothesis |
+| deopt_anchor | u32 or null | Native continuation identity, required on guards |
+| guard_kind | entry, internal, or null | Required on guard_pred, absent elsewhere |
+| elide | boolean | Explicit request to remove a guard |
+
+The 32 numeric opcode tags follow the order of CFG_OPS in the Rust API,
+from constant (0) through stream_kernel (31), matching v16 ops.def.
+Representations 0 through 15 are void_, bool_, i8, u8, i16, u16, i32,
+u32, i64, u64, f32, f64, obj_ref, exact_acc, span_view, and locked_tok.
+These are vocabulary definitions. Unsupported semantics fail closed.
+
+This version accepts unsigned and Boolean literals, entry block parameters,
+unsigned addition/multiplication, unsigned comparisons, predicate guards,
+branches, jumps/returns, deoptimization terminators, and explicitly effectful
+safepoints. Constant subop 0 is a literal. Constant subop 1 is an immutable
+entry block parameter with value null. Binary subops 0 and 2 are addition and
+multiplication. Comparison subops match v16 cmp_pred. Guard and control
+subops are zero. Guards have a void result and one Boolean operand.
+A region_branch ends its block with one Boolean operand and two distinct
+successors. A region_jump has zero operands and at most one successor.
+A deopt_continue has zero operands and successors. Every block ends with
+exactly one terminator.
+
+Signed fixed-width arithmetic, floating-point values including NaN,
+memory loads/stores, calls, casts, and loop-carried block parameters are
+rejected. Unsigned arithmetic needs a separately checked mathematical
+result-width theorem before the instruction can contribute to later guards.
+A later guard cannot justify overflow at an earlier instruction. Entry
+parameter widths follow from their native unsigned representation and are
+included as typed semantic premises.
+
+### Canonical digest
+
+Compute SHA-256 over the UTF-8 bytes of this compact JSON tuple.
+
+```text
+[schema_version,compiler_build_id,source_digest,entry_block,blocks,nodes]
+```
+
+Sort block and node records by increasing numeric ID. Preserve instruction,
+successor, and operand array ordering. Block key order is id, nodes,
+successors. Node key order is id, op, val_rep, args, subop, value,
+effect_mask, deopt_anchor, guard_kind, elide. Use no whitespace between
+tokens, decimal unsigned integers without leading zeros, lowercase Boolean
+and null literals, and all fields explicitly present. Strings use JSON
+escapes for quotes, backslashes, newline, carriage return, and tab.
+Other U+0000 through U+001F controls use lowercase four-digit Unicode escapes.
+All remaining Unicode scalar values are literal UTF-8, with no Unicode
+normalization. The artifact_hash is the lowercase hexadecimal digest and
+is excluded from the hashed tuple. CfgRequest::canonical_payload and
+computed_hash implement this definition. The stdlib Python ctypes suite
+independently seals the same structure, including Unicode and record reordering.
+
+Unknown fields, duplicate object keys, missing fields, trailing JSON,
+out-of-range numbers, duplicate IDs, dangling references, unplaced or multiply
+placed nodes, unreachable blocks, invalid terminators, and entry backedges
+are rejected. JSON input is limited to 4 MiB, graphs to 4096 blocks and
+16384 nodes, and lowered scalar expressions to 65536 bytes.
+
+### Dominance, effects, and proofs
+
+Reachable blocks are traversed in reverse postorder. The iterative
+Cooper-Harvey-Kennedy algorithm computes immediate dominators.
+Every SSA operand must be defined earlier in its block or in a strictly
+dominating block. Cyclic SSA and loop-carried values require invariant
+proof support and currently fail closed.
+
+For each internal guard, hypotheses can come only from entry guards or
+previously verified internal guards that dominate its instruction.
+Instruction-path traversal checks all paths from each premise to its use,
+including later loop iterations. Any nonzero effect_mask invalidates that
+premise. Native default-effect opcodes are also treated conservatively
+even if their supplied mask is zero. Branch conditions introduce no
+implicit path hypotheses. Entry guards always remain executable.
+An internal guard that lacks a proved implication remains executable too.
+
+Each implication starts from independent checked core-prelude environments.
+The generated theorem contains only typed parameter-width premises and
+eligible guard premises. Existing add_theorem_checked admission and
+ClaimSet verification validate every accepted implication. Candidate
+environments have zero axioms. Reference signatures use the existing
+ClaimSet reference-goal mechanism. No kernel modules are changed.
+
+The GuardDecision fields are schema_version, artifact_hash, compiler_build_id,
+correspondence_tier, claimset_verified, elidable_internal_guard_ids,
+rejected_guards, and diagnostics. Each rejection contains guard_id and reason.
+The tier is native_compiler_artifact_bound. claimset_verified is true only
+when the nonempty authorized set passed checked admission and ClaimSet.
+Only explicitly requested, proved internal guards enter the sorted ID list.
+Request-wide failure clears that list, including any earlier successful proof.
+
+### Trusted caller and advisory Python boundary
+
+A hash binds content and is not caller authentication. The native compiler
+must construct this request from its own graph, verify schema/build/hash
+receipt matching against its still-live artifact, require no diagnostics
+and a true claimset_verified, and elide only returned internal guard IDs.
+This interface does not establish source-to-IR equivalence or independently
+authenticate compiler_build_id. The tier describes the native compiler
+content-binding contract under those caller obligations.
+
+The existing Python polyglot_verify API continues to return
+guard_elision_authorized false for all caller-supplied source and JSON.
+No Python advisory receipt is upgraded by this native endpoint.
+python/tests/test_primir_cfg_cabi.py supplies a thin stdlib ctypes binding
+for testing the native ABI and its buffer-ownership convention.

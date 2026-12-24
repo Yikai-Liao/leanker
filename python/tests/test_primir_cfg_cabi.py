@@ -33,7 +33,7 @@ class Block(TypedDict):
 
 
 class Request(TypedDict):
-    schema_version: str
+    schema: str
     compiler_build_id: str
     source_digest: str
     artifact_hash: str
@@ -43,7 +43,7 @@ class Request(TypedDict):
 
 
 class Decision(TypedDict):
-    schema_version: str
+    schema: str
     artifact_hash: str
     compiler_build_id: str
     correspondence_tier: str
@@ -84,7 +84,7 @@ def fixture(looping: bool = False) -> Request:
         blocks[0]["successors"] = [400]
         blocks[2]["successors"] = []
         blocks[3]["successors"] = [200, 300]
-    return {"schema_version": "v16-primir-cfg-v1", "compiler_build_id": "v16-test-build",
+    return {"schema": "v16-primir-cfg", "compiler_build_id": "v16-test-build",
             "source_digest": "source-test", "artifact_hash": "", "entry_block": 100,
             "blocks": blocks, "nodes": nodes}
 
@@ -92,7 +92,7 @@ def fixture(looping: bool = False) -> Request:
 def seal(r: Request) -> None:
     blocks = sorted(r["blocks"], key=lambda b: b["id"])
     nodes = sorted(r["nodes"], key=lambda n: n["id"])
-    payload = [r["schema_version"], r["compiler_build_id"], r["source_digest"],
+    payload = [r["schema"], r["compiler_build_id"], r["source_digest"],
                r["entry_block"], blocks, nodes]
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
     r["artifact_hash"] = hashlib.sha256(data).hexdigest()
@@ -105,15 +105,15 @@ class NativeCfgTests(unittest.TestCase):
         if path is None:
             path = str(_find_cdylib())
         cls.lib = ctypes.CDLL(path)
-        cls.lib.leanker_verify_primir_cfg_v1.argtypes = [
+        cls.lib.lk_verify_primir_cfg.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
-        cls.lib.leanker_verify_primir_cfg_v1.restype = ctypes.c_void_p
+        cls.lib.lk_verify_primir_cfg.restype = ctypes.c_void_p
         cls.lib.lk_free_buf.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         cls.lib.lk_free_buf.restype = None
 
     def raw(self, data: bytes) -> Decision:
         length = ctypes.c_size_t()
-        pointer = self.lib.leanker_verify_primir_cfg_v1(data, len(data), ctypes.byref(length))
+        pointer = self.lib.lk_verify_primir_cfg(data, len(data), ctypes.byref(length))
         self.assertTrue(pointer)
         try:
             return cast(Decision, json.loads(ctypes.string_at(pointer, length.value)))
@@ -208,15 +208,15 @@ class NativeCfgTests(unittest.TestCase):
         self.assertTrue(d["claimset_verified"], d)
 
     def test_strict_parser_and_ffi_edge_cases(self) -> None:
-        for raw in [b"{}", b"{}{}", b'{"schema_version":"x","schema_version":"y"}',
+        for raw in [b"{}", b"{}{}", b'{"schema":"x","schema":"y"}',
                     b'{"unknown":true}', b"\xff"]:
             d = self.raw(raw)
             self.assertFalse(d.get("claimset_verified", False))
         length = ctypes.c_size_t()
-        pointer = self.lib.leanker_verify_primir_cfg_v1(None, 1, ctypes.byref(length))
+        pointer = self.lib.lk_verify_primir_cfg(None, 1, ctypes.byref(length))
         self.assertTrue(pointer)
         self.lib.lk_free_buf(pointer, length.value)
-        self.assertFalse(self.lib.leanker_verify_primir_cfg_v1(None, 0, None))
+        self.assertFalse(self.lib.lk_verify_primir_cfg(None, 0, None))
 
     def test_python_polyglot_remains_advisory(self) -> None:
         d = polyglot_verify(

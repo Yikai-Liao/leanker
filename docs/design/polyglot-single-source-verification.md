@@ -78,12 +78,12 @@ The kernel validates the lowered proposition. It does not validate parser fideli
 ## Native compiler typed CFG contract
 
 The optional symbol below is the native compiler boundary for schema
-`v16-primir-cfg-v1`.
+`v16-primir-cfg`.
 C++20 loads the shared library with its platform dynamic loader. Its build
 does not invoke Cargo or link a Rust compilation pipeline.
 
 ```c
-uint8_t *leanker_verify_primir_cfg_v1(
+uint8_t *lk_verify_primir_cfg(
     const uint8_t *request, size_t request_len, size_t *response_len);
 void lk_free_buf(uint8_t *response, size_t response_len);
 ```
@@ -115,9 +115,9 @@ continuations, and the live artifact. The verifier owns canonical hashing,
 structural checks, hypothesis selection, and proof admission. No independently
 maintained source specification is introduced.
 
-The top-level object requires schema_version, compiler_build_id,
+The top-level object requires schema, compiler_build_id,
 source_digest, artifact_hash, entry_block, blocks, and nodes.
-Schema version must equal v16-primir-cfg-v1. Build and source identities must
+Schema must equal v16-primir-cfg. Build and source identities must
 contain a non-whitespace character. A block is an object with id, nodes, and
 successors. Node lists are instruction IDs in execution order. Successor lists
 give branch true/false targets, a jump target, or no target for return or
@@ -169,7 +169,7 @@ included as typed semantic premises.
 Compute SHA-256 over the UTF-8 bytes of this compact JSON tuple.
 
 ```text
-[schema_version,compiler_build_id,source_digest,entry_block,blocks,nodes]
+[schema,compiler_build_id,source_digest,entry_block,blocks,nodes]
 ```
 
 Sort block and node records by increasing numeric ID. Preserve instruction,
@@ -221,7 +221,7 @@ ClaimSet verification validate every accepted implication. Candidate
 environments have zero axioms. Reference signatures use the existing
 ClaimSet reference-goal mechanism. No kernel modules are changed.
 
-The GuardDecision fields are schema_version, artifact_hash, compiler_build_id,
+The GuardDecision fields are schema, artifact_hash, compiler_build_id,
 correspondence_tier, claimset_verified, elidable_internal_guard_ids,
 rejected_guards, and diagnostics. Each rejection contains guard_id and reason.
 The tier is native_compiler_artifact_bound. claimset_verified is true only

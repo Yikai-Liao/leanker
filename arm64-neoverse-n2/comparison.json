@@ -14,20 +14,20 @@
   "slower": 0,
   "withinNoise": 4,
   "inconclusive": 0,
-  "geomeanTimeRatio": 0.9977,
-  "geomeanSpeedup": 1.0023,
+  "geomeanTimeRatio": 0.9962,
+  "geomeanSpeedup": 1.0038,
   "warnings": [],
   "focus": [
     {
       "id": "kernel_ndjson_verify/scale=decls_32@serial",
-      "timeRatio": 0.9909,
-      "speedup": 1.0092,
+      "timeRatio": 0.9851,
+      "speedup": 1.0151,
       "timeRatioRange": [
-        0.9555,
-        1.0238
+        0.9569,
+        1.0114
       ],
       "verdict": "within noise",
-      "metric": "204.00 K items/s"
+      "metric": "203.05 K items/s"
     },
     {
       "id": "kernel_def_eq_whnf/scale=depth_32@serial",
@@ -38,7 +38,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "251.81 K calls/s"
+      "metric": "233.20 K calls/s"
     },
     {
       "id": "lk_python_compile/scale=mod_8@serial",
@@ -49,7 +49,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "19.76 K items/s"
+      "metric": "19.69 K items/s"
     },
     {
       "id": "lk_resugar_lift/scale=decls_16@serial",
@@ -60,7 +60,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "362.97 K items/s"
+      "metric": "362.23 K items/s"
     }
   ],
   "omittedChanges": 0,
@@ -71,8 +71,8 @@
     "added": 0,
     "removed": 0,
     "net": 0,
-    "uncounted_baseline_loc": 28795,
-    "uncounted_current_loc": 28795,
+    "uncounted_baseline_loc": 28804,
+    "uncounted_current_loc": 28804,
     "subsystems": {
       "syntax": 4185,
       "nbe": 1858,
@@ -109,19 +109,36 @@
   "trustedChanges": [],
   "peerColumns": [
     {
+      "case_id": "kernel_def_eq_whnf/scale=depth_32@serial",
+      "column": "leanker/serial",
+      "implementation": "leanker",
+      "ns_per_call": 137218.51361867704,
+      "ns_low": 132462.1945525292,
+      "ns_high": 140408.74708171206,
+      "rate": "233.20 K calls/s",
+      "ratio_vs_primary": 0.9982355355820874,
+      "speedup_vs_ref": 1,
+      "speedup_low": 1,
+      "speedup_high": 1,
+      "aa_low": 0.9869955356417854,
+      "aa_high": 1.0130044643582146,
+      "verdict_vs_primary": "within noise",
+      "aux": {}
+    },
+    {
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 156863.24489795917,
-      "ns_low": 151167.0612244898,
-      "ns_high": 159057.32653061225,
-      "rate": "204.00 K items/s",
-      "ratio_vs_primary": 1.002570290981483,
-      "speedup_vs_ref": 1.00921162683493,
-      "speedup_low": 0.9767647490910047,
-      "speedup_high": 1.0465192970906858,
-      "aa_low": 0.9908165259013907,
-      "aa_high": 1.0091834740986094,
+      "ns_per_call": 157593.98620689654,
+      "ns_low": 154991.69655172413,
+      "ns_high": 163029.47586206897,
+      "rate": "203.05 K items/s",
+      "ratio_vs_primary": 0.9984271771578104,
+      "speedup_vs_ref": 1.0151471889268013,
+      "speedup_low": 0.9887475424455388,
+      "speedup_high": 1.0450081093262347,
+      "aa_low": 0.9818452475724639,
+      "aa_high": 1.018154752427536,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -129,33 +146,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "reader/serial",
       "implementation": "reader",
-      "ns_per_call": 155399.75163398692,
-      "ns_low": 152689.0980392157,
-      "ns_high": 161419.45751633987,
-      "rate": "205.92 K items/s",
-      "ratio_vs_primary": 1.0111209724047294,
+      "ns_per_call": 160435.17763157896,
+      "ns_low": 155456.00657894736,
+      "ns_high": 167992.4802631579,
+      "rate": "199.46 K items/s",
+      "ratio_vs_primary": 1.0135505422398727,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9908165259013907,
-      "aa_high": 1.0091834740986094,
-      "verdict_vs_primary": "within noise",
-      "aux": {}
-    },
-    {
-      "case_id": "kernel_def_eq_whnf/scale=depth_32@serial",
-      "column": "leanker/serial",
-      "implementation": "leanker",
-      "ns_per_call": 127080.22222222222,
-      "ns_low": 125921.8028673835,
-      "ns_high": 131733.16129032258,
-      "rate": "251.81 K calls/s",
-      "ratio_vs_primary": 0.9997190972428774,
-      "speedup_vs_ref": 1,
-      "speedup_low": 1,
-      "speedup_high": 1,
-      "aa_low": 0.9782705401565922,
-      "aa_high": 1.0217294598434077,
+      "aa_low": 0.9818452475724639,
+      "aa_high": 1.018154752427536,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -163,16 +163,16 @@
       "case_id": "lk_python_compile/scale=mod_8@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 404760.3559322034,
-      "ns_low": 401631.42372881353,
-      "ns_high": 408891.9152542373,
-      "rate": "19.76 K items/s",
-      "ratio_vs_primary": 1.0006531456679095,
+      "ns_per_call": 406383.0425531915,
+      "ns_low": 403436.72340425535,
+      "ns_high": 411206.5319148936,
+      "rate": "19.69 K items/s",
+      "ratio_vs_primary": 1.001664487261188,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9912172010838908,
-      "aa_high": 1.0087827989161093,
+      "aa_low": 0.9914793138584361,
+      "aa_high": 1.008520686141564,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -180,16 +180,16 @@
       "case_id": "lk_resugar_lift/scale=decls_16@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 44080.36936936937,
-      "ns_low": 43893.38018018018,
-      "ns_high": 44246.7027027027,
-      "rate": "362.97 K items/s",
-      "ratio_vs_primary": 0.9997113052971823,
+      "ns_per_call": 44170.77306273063,
+      "ns_low": 43995.73616236162,
+      "ns_high": 44455.533210332105,
+      "rate": "362.23 K items/s",
+      "ratio_vs_primary": 0.9985434487658443,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9959042374063625,
-      "aa_high": 1.0040957625936375,
+      "aa_low": 0.996320317909484,
+      "aa_high": 1.0036796820905158,
       "verdict_vs_primary": "within noise",
       "aux": {}
     }

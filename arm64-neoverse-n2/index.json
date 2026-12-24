@@ -12,17 +12,17 @@
   ],
   "cases": [
     {
-      "id": "kernel_ndjson_verify/scale=decls_32@serial",
-      "operation": "kernel_ndjson_verify",
-      "axes": {
-        "scale": "decls_32"
-      }
-    },
-    {
       "id": "kernel_def_eq_whnf/scale=depth_32@serial",
       "operation": "kernel_def_eq_whnf",
       "axes": {
         "scale": "depth_32"
+      }
+    },
+    {
+      "id": "kernel_ndjson_verify/scale=decls_32@serial",
+      "operation": "kernel_ndjson_verify",
+      "axes": {
+        "scale": "decls_32"
       }
     },
     {
@@ -40,5 +40,5 @@
       }
     }
   ],
-  "updated_at": "2026-12-24T08:55:53.230Z"
+  "updated_at": "2026-12-24T11:02:53.774Z"
 }

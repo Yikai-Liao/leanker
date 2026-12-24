@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Native artifact-bound verification. Every elision is an independently checked theorem.
-use super::cfg_dom::Graph;
+use super::cfg_dom::{EffectIndex, Graph};
 use super::cfg_ir::{CFG_SCHEMA, CfgRequest, GuardKind, ids};
 use super::cfg_parse;
 use super::cfg_values::Values;
 use super::verify::{prove_vcs, quote, vc_source};
+use std::collections::BTreeSet;
 
 /// A retained guard and the reason its requested elision was denied.
 #[derive(Clone, Debug)]
@@ -86,15 +87,29 @@ fn hypotheses(
     v: &Values,
     available: &[u32],
     target: u32,
-) -> Vec<String> {
+    effects: &EffectIndex,
+    work_left: &mut usize,
+) -> Result<Vec<String>, String> {
+    *work_left = work_left
+        .checked_sub(available.len())
+        .ok_or("guard hypothesis work budget exceeded")?;
     let mut facts = v.widths.clone();
     facts.extend(
         available
             .iter()
-            .filter(|id| g.precedes(**id, target) && g.unclobbered(r, **id, target))
+            .filter(|id| g.precedes(**id, target) && effects.unclobbered(g, **id, target))
             .map(|id| v.predicate(&r.nodes[g.nodes[id]]).to_owned()),
     );
-    facts
+    // Identical predicates need only one named premise, bounding solver contexts.
+    let facts: Vec<_> = facts
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if facts.iter().map(String::len).sum::<usize>() > 32768 {
+        return Err("guard hypothesis byte budget exceeded".into());
+    }
+    Ok(facts)
 }
 fn check(r: &CfgRequest, result: &mut GuardDecision) -> Result<(), String> {
     if r.schema_version != CFG_SCHEMA {
@@ -108,20 +123,52 @@ fn check(r: &CfgRequest, result: &mut GuardDecision) -> Result<(), String> {
     }
     let g = Graph::build(r)?;
     let v = Values::lower(r, &g)?;
-    let prelude = crate::io::prelude::build_core_prelude()?;
+    let proof_count = r
+        .nodes
+        .iter()
+        .filter(|n| n.op == 10 && n.guard_kind == Some(GuardKind::Internal) && n.elide)
+        .count()
+        + v.bounds.len();
+    if proof_count > 16 {
+        return Err("candidate proof budget exceeded (maximum 16 per request)".into());
+    }
+    let effects = if proof_count == 0 {
+        None
+    } else {
+        Some(EffectIndex::build(r, &g)?)
+    };
+    let prelude = if proof_count == 0 {
+        None
+    } else {
+        Some(crate::io::prelude::build_core_prelude()?)
+    };
+    let mut work_left = 1024usize;
     let mut available = Vec::new();
     for bi in &g.rpo {
         for id in &r.blocks[*bi].nodes {
             let n = &r.nodes[g.nodes[id]];
             if let Some(bound) = v.bounds.get(id) {
-                let facts = hypotheses(r, &g, &v, &available, *id);
+                let facts = hypotheses(
+                    r,
+                    &g,
+                    &v,
+                    &available,
+                    *id,
+                    effects.as_ref().ok_or("missing effect summaries")?,
+                    &mut work_left,
+                )?;
                 let source = vc_source(
                     &v.params,
                     &facts,
                     std::slice::from_ref(bound),
                     "lk.qed(by=lk.omega())",
                 );
-                prove_vcs(&prelude, &source, &r.artifact_hash).map_err(|e| {
+                prove_vcs(
+                    prelude.as_ref().ok_or("missing proof environment")?,
+                    &source,
+                    &r.artifact_hash,
+                )
+                .map_err(|e| {
                     format!("unsigned arithmetic bound at node {id} was not proved: {e}")
                 })?;
             }
@@ -138,17 +185,33 @@ fn check(r: &CfgRequest, result: &mut GuardDecision) -> Result<(), String> {
                 }
                 continue;
             }
-            let facts = hypotheses(r, &g, &v, &available, *id);
+            // Retained internal guards are neither proved nor admitted as hypotheses.
+            if !n.elide {
+                continue;
+            }
+            let facts = hypotheses(
+                r,
+                &g,
+                &v,
+                &available,
+                *id,
+                effects.as_ref().ok_or("missing effect summaries")?,
+                &mut work_left,
+            )?;
             let conclusion = vec![v.predicate(n).to_owned()];
             let source = vc_source(&v.params, &facts, &conclusion, "lk.qed()");
-            match prove_vcs(&prelude, &source, &r.artifact_hash) {
+            match prove_vcs(
+                prelude.as_ref().ok_or("missing proof environment")?,
+                &source,
+                &r.artifact_hash,
+            ) {
                 Ok(_) => {
                     available.push(*id);
                     if n.elide {
                         result.elidable_internal_guard_ids.push(*id);
                     }
                 }
-                Err(e) if n.elide => {
+                Err(e) => {
                     result.rejected_guards.push(RejectedGuard {
                         guard_id: *id,
                         reason: format!(
@@ -156,7 +219,6 @@ fn check(r: &CfgRequest, result: &mut GuardDecision) -> Result<(), String> {
                         ),
                     });
                 }
-                Err(_) => {}
             }
         }
     }

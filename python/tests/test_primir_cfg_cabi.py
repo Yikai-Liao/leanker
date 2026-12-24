@@ -8,10 +8,9 @@ import hashlib
 import json
 import os
 import unittest
-from pathlib import Path
 from typing import TypedDict, cast
 
-from leanker import polyglot_verify
+from leanker import _find_cdylib, polyglot_verify
 
 
 class Node(TypedDict):
@@ -104,7 +103,7 @@ class NativeCfgTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         path = os.environ.get("LEANKER_FFI_LIB")
         if path is None:
-            path = str(Path(__file__).resolve().parents[2] / "target/debug/libleanker_ffi.so")
+            path = str(_find_cdylib())
         cls.lib = ctypes.CDLL(path)
         cls.lib.leanker_verify_primir_cfg_v1.argtypes = [
             ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]

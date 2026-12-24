@@ -201,9 +201,14 @@ dominating block. Cyclic SSA and loop-carried values require invariant
 proof support and currently fail closed.
 
 For each internal guard, hypotheses can come only from entry guards or
-previously verified internal guards that dominate its instruction.
-Instruction-path traversal checks all paths from each premise to its use,
-including later loop iterations. Any nonzero effect_mask invalidates that
+previously verified candidate internal guards that dominate its instruction.
+Internal guards with elide false remain executable and are skipped without
+proof admission or use as hypotheses.
+Per-block effect prefixes are built once in linear instruction work. A bounded
+block dataflow index caches dirty-entry summaries for each source block. Guard
+pairs then use constant-time prefix and summary lookups, including effects
+that reach the target on later loop iterations. Reexecuting the premise
+refreshes its validity. Any nonzero effect_mask invalidates that
 premise. Native default-effect opcodes are also treated conservatively
 even if their supplied mask is zero. Branch conditions introduce no
 implicit path hypotheses. Entry guards always remain executable.
@@ -239,3 +244,17 @@ guard_elision_authorized false for all caller-supplied source and JSON.
 No Python advisory receipt is upgraded by this native endpoint.
 python/tests/test_primir_cfg_cabi.py supplies a thin stdlib ctypes binding
 for testing the native ABI and its buffer-ownership convention.
+
+### Verification work budgets
+
+Requests admit at most 16 candidate guard proofs and unsigned arithmetic
+width proofs in total. Larger requests fail closed before prelude construction
+or kernel work. Non-candidate internal guards do not consume proof work.
+Hypothesis selection permits at most 1024 guard-pair checks per request,
+deduplicates equivalent predicate text, and caps each hypothesis context at
+32768 bytes. Effect indexing permits at most 262144 source-block dataflow
+work units, measured as block_count times (block_count plus edge_count),
+before allocating summaries. Any exceeded budget clears every authorization
+and produces a diagnostic. These are conservative admission limits. The
+64- and 96-candidate debug regressions exercise immediate budget denial,
+while the 16-candidate boundary test exercises real kernel admission.

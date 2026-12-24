@@ -169,37 +169,81 @@ impl Graph {
             self.dominates(ab, bb)
         }
     }
-    /// Explore instruction paths with a dirty bit. Revisiting the hypothesis refreshes it.
-    /// Continue beyond the target to catch effects on subsequent loop iterations.
-    pub(super) fn unclobbered(&self, r: &CfgRequest, source: u32, target: u32) -> bool {
-        let (sb, si) = self.positions[&source];
-        let mut pending = VecDeque::from([(sb, si + 1, false)]);
-        let mut seen = BTreeSet::new();
-        while let Some((bi, ni, dirty)) = pending.pop_front() {
-            if !seen.insert((bi, ni, dirty)) {
-                continue;
-            }
-            let block = &r.blocks[bi];
-            if ni == block.nodes.len() {
-                for succ in &block.successors {
-                    pending.push_back((self.blocks[succ], 0, dirty));
-                }
-                continue;
-            }
-            let id = block.nodes[ni];
-            if id == source {
-                continue;
-            }
-            if id == target && dirty {
-                return false;
-            }
-            let n = &r.nodes[self.nodes[&id]];
-            let dirty = dirty || n.effect_mask != 0 || default_effect(n.op);
-            pending.push_back((bi, ni + 1, dirty));
-        }
-        true
-    }
 }
+
 pub(super) fn default_effect(op: u8) -> bool {
     matches!(op, 13 | 15 | 17 | 18 | 19 | 21 | 22 | 25 | 29 | 30 | 31)
+}
+
+/// Immutable effect summaries reused by all guard/hypothesis pairs.
+/// Each source block starts at its exit. Reentering it refreshes the premise.
+/// Dirty entries include loop backedges, so later iterations cannot reuse stale facts.
+pub(super) struct EffectIndex {
+    epochs: Vec<Vec<u32>>,
+    dirty_entry: Vec<Vec<bool>>,
+}
+impl EffectIndex {
+    pub(super) fn build(r: &CfgRequest, g: &Graph) -> Result<Self, String> {
+        let count = r.blocks.len();
+        let edges: usize = r.blocks.iter().map(|b| b.successors.len()).sum();
+        // Bound preprocessing independently of guard count before allocating a matrix.
+        if count.saturating_mul(count + edges) > 262_144 {
+            return Err("effect summary work budget exceeded".into());
+        }
+        let epochs: Vec<Vec<u32>> = r
+            .blocks
+            .iter()
+            .map(|b| {
+                let mut prefix = vec![0];
+                for id in &b.nodes {
+                    let n = &r.nodes[g.nodes[id]];
+                    prefix.push(
+                        prefix.last().copied().unwrap_or(0)
+                            + u32::from(n.effect_mask != 0 || default_effect(n.op)),
+                    );
+                }
+                prefix
+            })
+            .collect();
+        let successors: Vec<Vec<usize>> = r
+            .blocks
+            .iter()
+            .map(|b| b.successors.iter().map(|id| g.blocks[id]).collect())
+            .collect();
+        let mut dirty_entry = vec![vec![false; count]; count];
+        for (source, dirty_row) in dirty_entry.iter_mut().enumerate() {
+            let mut seen = vec![[false; 2]; count];
+            let mut queue = VecDeque::new();
+            for next in &successors[source] {
+                queue.push_back((*next, false));
+            }
+            while let Some((block, dirty)) = queue.pop_front() {
+                if block == source || seen[block][usize::from(dirty)] {
+                    continue;
+                }
+                seen[block][usize::from(dirty)] = true;
+                dirty_row[block] |= dirty;
+                let dirty = dirty || epochs[block].last().copied().unwrap_or(0) != 0;
+                for next in &successors[block] {
+                    queue.push_back((*next, dirty));
+                }
+            }
+        }
+        Ok(Self {
+            epochs,
+            dirty_entry,
+        })
+    }
+    /// O(1) after dominance selection. Prefixes exclude the target instruction.
+    pub(super) fn unclobbered(&self, g: &Graph, source: u32, target: u32) -> bool {
+        let (sb, si) = g.positions[&source];
+        let (tb, ti) = g.positions[&target];
+        if sb == tb {
+            si < ti && self.epochs[sb][si + 1] == self.epochs[tb][ti]
+        } else {
+            self.epochs[sb][si + 1] == *self.epochs[sb].last().unwrap_or(&0)
+                && self.epochs[tb][ti] == 0
+                && !self.dirty_entry[sb][tb]
+        }
+    }
 }

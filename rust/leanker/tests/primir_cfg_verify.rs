@@ -281,3 +281,133 @@ fn guard_shapes_and_parameter_invariants_fail_closed() {
         denied(r);
     }
 }
+
+fn guard_chain(count: u32, elide: bool) -> CfgRequest {
+    let mut r = fixture(false);
+    r.blocks = vec![CfgBlock {
+        id: 100,
+        nodes: vec![10, 20, 30, 40],
+        successors: vec![],
+    }];
+    r.nodes.truncate(4);
+    for i in 0..count {
+        let id = 1000 + i;
+        let mut n = guard(id, GuardKind::Internal);
+        n.elide = elide;
+        r.blocks[0].nodes.push(id);
+        r.nodes.push(n);
+    }
+    r.blocks[0].nodes.push(90);
+    r.nodes.push(node(90, 24, 0, &[]));
+    r
+}
+#[test]
+fn adversarial_guard_work_is_bounded_in_debug() {
+    use std::time::{Duration, Instant};
+    for count in [64, 96] {
+        for elide in [false, true] {
+            let mut r = guard_chain(count, elide);
+            r.artifact_hash = r.computed_hash();
+            let start = Instant::now();
+            let d = verify_primir_cfg(&r);
+            let elapsed = start.elapsed();
+            println!("guards={count} elide={elide} debug_elapsed={elapsed:?}");
+            assert!(elapsed < Duration::from_millis(250), "{elapsed:?}");
+            assert!(!d.claimset_verified);
+            assert!(d.elidable_internal_guard_ids.is_empty());
+            if elide {
+                assert!(
+                    d.diagnostics
+                        .iter()
+                        .any(|s| s.contains("candidate proof budget")),
+                    "{d:?}"
+                );
+            } else {
+                assert!(d.diagnostics.is_empty(), "{d:?}");
+                assert_eq!(d.rejected_guards.len(), 1); // Only the retained entry guard.
+            }
+        }
+    }
+}
+#[test]
+fn candidate_budget_boundary_still_proves_guards() {
+    for count in [1, 16, 17] {
+        let d = verify(guard_chain(count, true));
+        if count <= 16 {
+            assert!(d.claimset_verified, "{d:?}");
+            assert_eq!(d.elidable_internal_guard_ids.len(), count as usize);
+        } else {
+            assert!(!d.claimset_verified);
+            assert!(d.diagnostics[0].contains("candidate proof budget"));
+        }
+    }
+}
+#[test]
+fn non_candidate_internal_guards_never_supply_hypotheses() {
+    let mut r = guard_chain(96, false);
+    r.nodes.last_mut().unwrap().elide = false;
+    let n = r.nodes.iter_mut().find(|n| n.id == 1095).unwrap();
+    n.elide = true;
+    // The 95 retained guards do not consume the hypothesis budget or proof budget.
+    let d = verify(r);
+    assert_eq!(d.elidable_internal_guard_ids, vec![1095], "{d:?}");
+    assert!(d.claimset_verified);
+}
+#[test]
+fn hypothesis_budget_denies_even_duplicate_premises() {
+    let mut r = guard_chain(2, true);
+    for i in 0..600 {
+        let id = 2000 + i;
+        r.blocks[0].nodes.insert(4, id);
+        let mut n = guard(id, GuardKind::Entry);
+        n.elide = false;
+        r.nodes.push(n);
+    }
+    let d = verify(r);
+    assert!(!d.claimset_verified);
+    assert!(d.elidable_internal_guard_ids.is_empty());
+    assert!(d.diagnostics[0].contains("hypothesis work budget"), "{d:?}");
+}
+#[test]
+fn same_block_premise_refreshes_after_loop_effect() {
+    let mut r = fixture(true);
+    r.blocks[0].nodes.retain(|id| *id != 40);
+    r.blocks[3].nodes.insert(0, 40);
+    let mut effect = node(99, 27, 0, &[]);
+    effect.effect_mask = 1;
+    r.blocks[1].nodes.insert(0, 99);
+    r.nodes.push(effect);
+    // The entry guard reexecutes before the internal guard on every iteration.
+    let d = verify(r);
+    assert_eq!(d.elidable_internal_guard_ids, vec![80], "{d:?}");
+}
+#[test]
+fn effects_after_target_only_matter_when_they_can_return() {
+    let mut r = fixture(false);
+    let mut effect = node(99, 27, 0, &[]);
+    effect.effect_mask = 1;
+    r.blocks[3].nodes.insert(1, 99);
+    r.nodes.push(effect);
+    let d = verify(r);
+    assert_eq!(d.elidable_internal_guard_ids, vec![80], "{d:?}");
+}
+
+#[test]
+fn unproved_retained_internal_guard_cannot_justify_candidate() {
+    let mut r = fixture(false);
+    let mut literal = node(96, 0, 3, &[]);
+    literal.value = Some("253".into());
+    let mut compare = node(97, 4, 1, &[10, 96]);
+    compare.subop = 3;
+    r.blocks[3].nodes.splice(0..0, [96, 97]);
+    r.nodes[7].args = vec![97];
+    r.nodes[7].elide = false;
+    let mut candidate = guard(98, GuardKind::Internal);
+    candidate.args = vec![97];
+    r.blocks[3].nodes.insert(3, 98);
+    r.nodes.extend([literal, compare, candidate]);
+    let d = verify(r);
+    assert!(d.elidable_internal_guard_ids.is_empty(), "{d:?}");
+    assert!(d.diagnostics.is_empty());
+    assert!(d.rejected_guards.iter().any(|g| g.guard_id == 98));
+}

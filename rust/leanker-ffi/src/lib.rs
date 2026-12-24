@@ -85,10 +85,12 @@ unsafe fn run_request(
     raw
 }
 
-/// Releases a byte buffer previously returned by [`lk_run_json_cmd`].
+/// Releases a heap buffer returned by either [`lk_run_json_cmd`] or
+/// [`leanker_verify_primir_cfg_v1`].
 ///
 /// # Safety
-/// `(ptr, len)` must exactly match a non-empty pointer/length pair returned by [`lk_run_json_cmd`],
+/// `(ptr, len)` must exactly match a non-empty pointer/length pair returned by either
+/// [`lk_run_json_cmd`] or [`leanker_verify_primir_cfg_v1`],
 /// and must be freed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lk_free_buf(ptr: *mut u8, len: usize) {

@@ -32,7 +32,7 @@ fn fixture(looping: bool) -> CfgRequest {
     let mut cmp = node(30, 4, 1, &[10, 20]);
     cmp.subop = 3;
     let mut r = CfgRequest {
-        schema_version: CFG_SCHEMA.into(),
+        schema: CFG_SCHEMA.into(),
         compiler_build_id: "v16-test-build".into(),
         source_digest: "source-test".into(),
         artifact_hash: String::new(),
@@ -223,7 +223,7 @@ fn canonicalization_sorts_records_and_binds_all_fields() {
 fn strict_json_rejects_duplicates_unknown_and_trailing_content() {
     for input in [
         "{}",
-        "{\"schema_version\":\"x\",\"schema_version\":\"y\"}",
+        "{\"schema\":\"x\",\"schema\":\"y\"}",
         "{}{}",
         "{\"unknown\":true}",
         "{\"entry_block\":4294967296}",

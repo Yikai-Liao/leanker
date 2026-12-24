@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
-//! Versioned native CFG contract. Ordering within blocks is execution order.
+//! Native CFG contract. Ordering within blocks is execution order.
 use super::hash::sha256;
 use super::verify::quote;
 
 /// Native compiler artifact schema.
-pub const CFG_SCHEMA: &str = "v16-primir-cfg-v1";
+pub const CFG_SCHEMA: &str = "v16-primir-cfg";
 /// Opcode names indexed by v16 prim_op, copied from substrate/prim/ops.def.
 pub const CFG_OPS: [&str; 32] = [
     "constant",
@@ -113,7 +113,7 @@ pub struct CfgNode {
 #[derive(Clone, Debug)]
 pub struct CfgRequest {
     /// Must equal CFG_SCHEMA.
-    pub schema_version: String,
+    pub schema: String,
     /// Nonempty compiler build identity.
     pub compiler_build_id: String,
     /// Nonempty source identity supplied by the native compiler.
@@ -162,7 +162,7 @@ impl CfgRequest {
         )).collect::<Vec<_>>().join(",");
         format!(
             "[{},{},{},{},[{}],[{}]]",
-            quote(&self.schema_version),
+            quote(&self.schema),
             quote(&self.compiler_build_id),
             quote(&self.source_digest),
             self.entry_block,

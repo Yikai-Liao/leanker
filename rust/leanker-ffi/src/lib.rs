@@ -24,13 +24,13 @@ pub unsafe extern "C" fn lk_run_json_cmd(
     unsafe { run_request(req_ptr, req_len, out_len, run_json_cmd) }
 }
 
-/// Verify a versioned native compiler CFG artifact. Free the response with lk_free_buf.
+/// Verify a native compiler CFG artifact. Free the response with lk_free_buf.
 /// The caller owns compiler provenance and must match the receipt to its live artifact.
 ///
 /// # Safety
 /// Pointer validity and output ownership match lk_run_json_cmd exactly.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn leanker_verify_primir_cfg_v1(
+pub unsafe extern "C" fn lk_verify_primir_cfg(
     req_ptr: *const u8,
     req_len: usize,
     out_len: *mut usize,
@@ -86,11 +86,11 @@ unsafe fn run_request(
 }
 
 /// Releases a heap buffer returned by either [`lk_run_json_cmd`] or
-/// [`leanker_verify_primir_cfg_v1`].
+/// [`lk_verify_primir_cfg`].
 ///
 /// # Safety
 /// `(ptr, len)` must exactly match a non-empty pointer/length pair returned by either
-/// [`lk_run_json_cmd`] or [`leanker_verify_primir_cfg_v1`],
+/// [`lk_run_json_cmd`] or [`lk_verify_primir_cfg`],
 /// and must be freed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lk_free_buf(ptr: *mut u8, len: usize) {

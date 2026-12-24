@@ -18,8 +18,8 @@ pub struct RejectedGuard {
 /// Native compiler receipt. A digest binds content and does not authenticate a caller.
 #[derive(Clone, Debug)]
 pub struct GuardDecision {
-    /// Versioned request schema.
-    pub schema_version: String,
+    /// Request schema.
+    pub schema: String,
     /// Matched canonical artifact digest.
     pub artifact_hash: String,
     /// Matched compiler identity.
@@ -38,7 +38,7 @@ pub struct GuardDecision {
 impl GuardDecision {
     fn empty() -> Self {
         Self {
-            schema_version: CFG_SCHEMA.into(),
+            schema: CFG_SCHEMA.into(),
             artifact_hash: String::new(),
             compiler_build_id: String::new(),
             correspondence_tier: "native_compiler_artifact_bound".into(),
@@ -69,8 +69,8 @@ impl GuardDecision {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            r#"{{"schema_version":{},"artifact_hash":{},"compiler_build_id":{},"correspondence_tier":{},"claimset_verified":{},"elidable_internal_guard_ids":{},"rejected_guards":[{}],"diagnostics":[{}]}}"#,
-            quote(&self.schema_version),
+            r#"{{"schema":{},"artifact_hash":{},"compiler_build_id":{},"correspondence_tier":{},"claimset_verified":{},"elidable_internal_guard_ids":{},"rejected_guards":[{}],"diagnostics":[{}]}}"#,
+            quote(&self.schema),
             quote(&self.artifact_hash),
             quote(&self.compiler_build_id),
             quote(&self.correspondence_tier),
@@ -112,8 +112,8 @@ fn hypotheses(
     Ok(facts)
 }
 fn check(r: &CfgRequest, result: &mut GuardDecision) -> Result<(), String> {
-    if r.schema_version != CFG_SCHEMA {
-        return Err("unsupported schema_version".into());
+    if r.schema != CFG_SCHEMA {
+        return Err("unsupported schema".into());
     }
     if r.compiler_build_id.trim().is_empty() || r.source_digest.trim().is_empty() {
         return Err("compiler_build_id and source_digest must be nonempty".into());

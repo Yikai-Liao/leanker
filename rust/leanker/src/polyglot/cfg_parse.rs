@@ -158,7 +158,7 @@ pub(super) fn parse(input: &str) -> Result<CfgRequest, String> {
     let mut o = value(&mut cursor, 0).map_err(|e| e.to_string())?.object()?;
     cursor.finish().map_err(|e| e.to_string())?;
     let r = CfgRequest {
-        schema_version: o.take("schema_version")?.text()?,
+        schema: o.take("schema")?.text()?,
         compiler_build_id: o.take("compiler_build_id")?.text()?,
         source_digest: o.take("source_digest")?.text()?,
         artifact_hash: o.take("artifact_hash")?.text()?,

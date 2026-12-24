@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use super::*;
+use flexser::{Error as SerError, ErrorCode, JsonCursor};
+
+use super::core::{get_ie_mask, lift_err, read_u32_pair, set_ax_mask};
+use super::{AXIOM_OVERFLOW_BIT, RawDeclRec, UNSAFE_OR_PARTIAL_BIT, res_level, res_name};
+use crate::io::cone_scan::{CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE};
+use crate::io::lift_parse::{parse_raw_ind_group, parse_raw_scalar_decl};
+use crate::syntax::theory::{KernelError, Safety};
+use crate::syntax::{
+    LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, format_name, intern_level_imax,
+    intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
+};
 
 pub(super) struct Pass1State<'a> {
     pub(super) names: &'a mut NameBank,

@@ -44,6 +44,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: ci-test-ubuntu-24.04
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - run: cargo test --workspace --all-targets
@@ -56,10 +60,16 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - run: uv tool install ruff && uv tool install ty
       - run: ruff check python
       - run: ty check python/leanker python/tests
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: ci-python-ubuntu-24.04
       - run: uv build --wheel --sdist --out-dir dist
       - run: |
           python -m venv "${{ runner.temp }}/leanker-venv"

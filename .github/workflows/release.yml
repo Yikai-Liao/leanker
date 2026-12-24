@@ -79,19 +79,28 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-latest, target: aarch64-apple-darwin, macos_deployment_target: '11.0' }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, macos_deployment_target: '11.0' }
           - { os: windows-latest, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked -p leanker-ffi -p leanker --bins
       - run: uv build --wheel --out-dir dist
-      - run: cargo build --release --locked -p leanker --bins
       - name: Smoke test wheel in clean environment
         shell: bash
         run: |
@@ -147,13 +156,21 @@ jobs:
   sdist:
     needs: preflight
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: release-sdist-ubuntu-24.04
       - run: uv build --sdist --out-dir dist
       - name: Rehearse standalone sdist installation outside checkout
         shell: bash

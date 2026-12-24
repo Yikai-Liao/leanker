@@ -412,6 +412,7 @@ reason = "Crate root contains only module declarations and retained public compa
 [[max_loc]]
 name = "zero-logic-facade-cap"
 files = [
+  "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/syntax/mod.rs",
   "rust/leanker/src/nbe/mod.rs",
   "rust/leanker/src/check/mod.rs",
@@ -466,6 +467,8 @@ files = [
   "rust/leanker/src/lang/operator_lower.rs",
   "rust/leanker/src/lang/parse_expr.rs",
   "rust/leanker/src/lang/report.rs",
+  "rust/leanker/src/solve/algebra.rs",
+  "rust/leanker/src/solve/proof.rs",
   "rust/leanker/src/solve/decide.rs",
   "rust/leanker/src/solve/omega.rs",
   "rust/leanker/src/driver/**/*.rs",
@@ -497,11 +500,6 @@ files = ["rust/leanker/src/lang/mod.rs"]
 max_lines = 89
 reason = "Quarantine ratchet for lang/mod.rs (shrinks to <= 45 SLOC zero-logic facade)."
 
-[[max_loc]]
-name = "legacy-quarantine-solve-mod"
-files = ["rust/leanker/src/solve/mod.rs"]
-max_lines = 1064
-reason = "Quarantine ratchet for solve/mod.rs (splitting logic out of mod.rs down to <= 45 SLOC)."
 
 [[max_loc]]
 name = "legacy-quarantine-lang-expr-lower"

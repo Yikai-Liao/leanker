@@ -16,8 +16,6 @@ mod compat;
 #[cfg(feature = "engine")]
 pub mod driver;
 #[cfg(feature = "engine")]
-pub mod expr;
-#[cfg(feature = "engine")]
 pub mod induct;
 #[cfg(feature = "engine")]
 pub mod io;

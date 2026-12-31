@@ -151,7 +151,7 @@ fn register_order_theorems(env: &mut Environment) -> Result<(), String> {
             let domains = [$(($v, $ty)),+];
             let mut body = $body;
             for (v, dom) in domains.into_iter().rev() {
-                let crate::expr::ExprKind::FVar(id) = env.exprs.kind(v) else { unreachable!() };
+                let crate::syntax::expr::ExprKind::FVar(id) = env.exprs.kind(v) else { unreachable!() };
                 let closed = env.exprs.abstract_fvars(body, &[id]);
                 body = env.exprs.$mk(0, BinderInfo::Default, dom, closed);
             }

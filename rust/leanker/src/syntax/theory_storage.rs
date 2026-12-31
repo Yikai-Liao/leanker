@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use stria::FlatSet;
 
-use crate::expr::ExprArena;
+use crate::syntax::expr::ExprBank;
 use crate::syntax::{
     LevelBank, NameBank, NameId, format_name, merge_level_scratch, rewind_levels, rewind_names,
     sync_level_scratch_base,
@@ -29,7 +29,7 @@ impl Environment {
         Self {
             names,
             levels: LevelBank::new(),
-            exprs: ExprArena::with_node_capacity(expr_cap),
+            exprs: ExprBank::with_node_capacity(expr_cap),
             wk,
             const_vec: Vec::with_capacity(ccap),
             const_idx: vec![u32::MAX; (ccap * 4).max(1024)],
@@ -238,7 +238,7 @@ impl Environment {
         &mut self,
         f: impl FnOnce(&mut crate::check::checker::ScopedTcSession<'_>) -> R,
     ) -> R {
-        let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
+        let exprs = std::mem::replace(&mut self.exprs, ExprBank::placeholder());
         let mut saved = self
             .tc_saved
             .0

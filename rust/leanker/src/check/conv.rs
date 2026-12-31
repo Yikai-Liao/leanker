@@ -5,8 +5,8 @@
 use stria::mix64;
 
 use crate::check::state::V_PFAIL;
-use crate::expr::{DUMMY_VAL, Head, NAT0_VAL, Val, ValId, pack_sym};
 use crate::nbe::EMPTY_LEVELS;
+use crate::nbe::val::{DUMMY_VAL, Head, NAT0_VAL, Val, ValId, pack_sym};
 use crate::syntax::level_eq;
 use crate::syntax::theory::Reducibility;
 

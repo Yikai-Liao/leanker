@@ -2,7 +2,7 @@
 
 //! Checker recursor operations. Errors and resource limits retain the public checker contract.
 
-use crate::expr::{DUMMY_VAL, EMPTY_VENV, Head, VT_PI, VT_STR, Val, ValId};
+use crate::nbe::val::{DUMMY_VAL, EMPTY_VENV, Head, VT_PI, VT_STR, Val, ValId};
 use crate::nbe::{EMPTY_LEVELS, LevelSliceId, level_slice, strip_motive_level};
 use crate::syntax::theory::{DeclKind, QuotKind};
 use crate::syntax::{

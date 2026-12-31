@@ -16,7 +16,6 @@ use flexser::{
 use stria::FlatMap;
 
 use crate::check::checker::WorkerTcSession;
-use crate::expr::{BinderInfo, ExprId};
 use crate::induct::{
     DeferredInductive, RawCtor, RawIndType, RawRec, check_and_add_quot, has_dup_names,
     try_admit_inductive_deferred, verify_inductive_deferred,
@@ -24,6 +23,7 @@ use crate::induct::{
 use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
 };
+use crate::syntax::expr::{BinderInfo, ExprId};
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety, WfCache,
 };

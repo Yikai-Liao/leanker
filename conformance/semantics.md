@@ -2,10 +2,10 @@
 
 `leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a `#![forbid(unsafe_code)]` stratified narrow-waist architecture:
 
-- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/`, plus remaining root `expr.rs` and `induct.rs`, targeting `<= 5,400` Production SLOC)**. Safe Rust admission, well-formedness, universe algebra, reduction, conversion, and inductive checking form the trust anchor. `policy.toml` records `phase = "refactor"`. Stateful compatibility modules are explicitly listed in `[code.legacy].globs` while the passive-store P3 architecture is completed.
+- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/`, plus remaining root `induct.rs`, targeting `<= 5,400` Production SLOC)**. Safe Rust admission, well-formedness, universe algebra, reduction, conversion, and inductive checking form the trust anchor. `policy.toml` records `phase = "refactor"`. Stateful compatibility modules are explicitly listed in `[code.legacy].globs` while the passive-store P3 architecture is completed.
 - **Certifying toolchain and differential auditors (`S3 io/`, `solve/`, plus `driver` and `perf`)**. These are untrusted producers and decoders. Every declaration must pass TCB well-formedness and CIC typing before admission.
 
-The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been deleted. Readers live in `io/import/` and `io/olean/`, environment implementation in `syntax/theory*.rs`, and checking/reduction in `check/` and `nbe/`. Directory-wide b8/b9 rules track P3 and purity requirements alongside the explicit compatibility inventory. See the [engine reference](../docs/design/engine.md) for migration ownership and exit criteria.
+The root monoliths `import.rs`, `olean.rs`, `env.rs`, `tc.rs`, and `expr.rs` have been deleted. Readers live in `io/import/` and `io/olean/`, expression and environment implementation in `syntax/{expr*,theory*}.rs`, NbE values in `nbe/val.rs`, and checking/reduction in `check/` and `nbe/`. Directory-wide b8/b9 rules track P3 and purity requirements alongside the explicit compatibility inventory. See the [engine reference](../docs/design/engine.md) for migration ownership and exit criteria.
 
 ## 1. Universe Algebra (`syntax/level.rs`, `nbe/memo.rs`, `check/`)
 
@@ -15,7 +15,7 @@ The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been dele
    - For polymorphic `Pi (x : A) -> B` with `A : Sort u` and `B : Sort v`, the product inhabits `Sort (imax u v)`. A polymorphic level expression `l1 <= l2` holds iff normalization and assignment check pass across concrete substitutions (preventing `imax(u, v)` from collapsing to `0` while `v` may instantiate to `succ _`).
 3. **Closed universe parameter discipline**: every `LevelView::Param(p)` occurring in a declaration's type or value must belong to that declaration's deduplicated `level_params` list.
 
-## 2. Closed-Term Admission, Hierarchical Names, Safety Lattice, and Acyclicity (`syntax/name.rs`, `syntax/theory*.rs`, `expr.rs`)
+## 2. Closed-Term Admission, Hierarchical Names, Safety Lattice, and Acyclicity (`syntax/name.rs`, `syntax/expr*.rs`, `syntax/theory*.rs`)
 
 1. **Zero loose De Bruijn variables at admission**: `Environment::check_expr_wf` rejects any root expression with `loose_bvar_range > 0` or any lingering `ExprKind::FVar` (`has_fvar == true`).
 2. **Hierarchical `NameBank` discipline (`syntax/name.rs`)**: `NameId(0)` (`ANON_NAME`) is permanently reserved for `NameView::Anon`; policy name lookups (`lookup_policy_name`) require strictly non-empty string segments so numeric segments (`Nat.0`) cannot spoof policy identifiers, and string segment lengths are guarded below the `u32` kind sentinel ceiling.

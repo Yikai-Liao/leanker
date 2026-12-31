@@ -6,7 +6,7 @@
 use stria::{FlatMap, FlatSet};
 
 use crate::check::checker::{TypeChecker, WorkerTcSession};
-use crate::expr::{BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
+use crate::syntax::expr::{BinderInfo, ExprBank, ExprId, ExprKind, FVarId};
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, QuotKind, RecRule, Safety, WfCache,
 };
@@ -207,7 +207,7 @@ pub fn check_and_add_quot(
 }
 
 // Domains are already expressed under all preceding binders.
-fn mk_pis(exprs: &mut ExprArena, binders: &[(BinderInfo, ExprId)], ret: ExprId) -> ExprId {
+fn mk_pis(exprs: &mut ExprBank, binders: &[(BinderInfo, ExprId)], ret: ExprId) -> ExprId {
     binders
         .iter()
         .rev()
@@ -844,7 +844,7 @@ fn compare_recursors(tc: &mut TypeChecker<'_>, d: &DeferredInductive, synth: &[R
     }
     Ok(())
 }
-fn unfold(exprs: &ExprArena, e: ExprId) -> (ExprKind, Vec<ExprId>) {
+fn unfold(exprs: &ExprBank, e: ExprId) -> (ExprKind, Vec<ExprId>) {
     let mut args = Vec::new();
     let head = exprs.unfold_apps(e, &mut args);
     (exprs.kind(head), args)

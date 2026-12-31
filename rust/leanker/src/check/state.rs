@@ -5,13 +5,13 @@
 use std::sync::Arc;
 use stria::FlatMap;
 
-use crate::expr::ExprId;
-use crate::expr::{
-    Clo, Head, IDX_MASK, NONE, OpenPinMark, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_NEU, VT_PI,
-    Val, ValId, ValRaw, ValTier, ValueBank, pack_u64,
+use crate::nbe::val::{
+    Clo, Head, NONE, OpenPinMark, VENV_FRAME, VT_LAM, VT_NEU, VT_PI, Val, ValBank, ValEnvId,
+    ValEnvNode, ValId, ValRaw, ValTier, pack_u64,
 };
 use crate::nbe::{LevelSliceId, LevelSubTable};
 use crate::perf::TcCounters;
+use crate::syntax::expr::ExprId;
 use crate::syntax::{LevelScratch, NameId};
 use stria::{EpochCache, IdTable, WordMap};
 
@@ -71,7 +71,7 @@ impl OpenAppSlot {
 }
 
 pub(crate) struct SavedTcState {
-    pub(crate) bank: ValueBank,
+    pub(crate) bank: ValBank,
     pub(crate) level_scratch: LevelScratch,
     pub(crate) subs: LevelSubTable,
     pub(crate) it: [[IdTable; 3]; 2],
@@ -85,7 +85,7 @@ pub(crate) struct SavedTcState {
     pub(crate) app_memo: Vec<OpenAppSlot>,
     pub(crate) mono_consts: Vec<MonoConstSlot>,
     pub(crate) seen_pi: [u64; SEEN_PI_WORDS],
-    pub(crate) prunes: EpochCache<(VEnvId, u64), VEnvId>,
+    pub(crate) prunes: EpochCache<(ValEnvId, u64), ValEnvId>,
     pub(crate) checked_lam: EpochCache<[u32; 4], bool>,
     pub(crate) drules: Vec<(u16, u32)>,
     pub(crate) dnodes: Vec<DNode>,
@@ -108,22 +108,22 @@ pub(crate) struct SavedTcState {
 }
 
 pub(crate) fn remap_open_venv(
-    bank: &ValueBank,
+    bank: &ValBank,
     dst: &mut ValTier,
     dst_locals: &mut Vec<(u32, ValId, ValId)>,
     vmap: &mut [u32],
     emap: &mut [u32],
     lmap: &mut [u32],
-    env: VEnvId,
-) -> VEnvId {
+    env: ValEnvId,
+) -> ValEnvId {
     if !is_open(env) {
         return env;
     }
-    let idx = (env & IDX_MASK) as usize;
+    let (_, idx) = tier_index(env);
     if emap[idx] != NONE {
         return emap[idx];
     }
-    let VEnvNode(a, b, base, meta) = bank.tiers[1].venvs[idx];
+    let ValEnvNode(a, b, base, meta) = bank.tiers[1].venvs[idx];
     let raw = if (meta & VENV_FRAME) != 0 {
         let mut vals = Vec::with_capacity(b as usize);
         for &v in &bank.tiers[1].frames_buf[a as usize..(a + b) as usize] {
@@ -134,7 +134,7 @@ pub(crate) fn remap_open_venv(
         let st = dst.frames_buf.len() as u32;
         dst.frames_buf.extend_from_slice(&vals);
         let id = dst.venvs.len() as u32;
-        dst.venvs.push(VEnvNode(st, b, 0, VENV_FRAME));
+        dst.venvs.push(ValEnvNode(st, b, 0, VENV_FRAME));
         id
     } else {
         let nv = remap_open_template(bank, dst, dst_locals, vmap, emap, lmap, a);
@@ -145,7 +145,7 @@ pub(crate) fn remap_open_venv(
             remap_open_venv(bank, dst, dst_locals, vmap, emap, lmap, base)
         };
         let id = dst.venvs.len() as u32;
-        dst.venvs.push(VEnvNode(nv, nt, nb, meta));
+        dst.venvs.push(ValEnvNode(nv, nt, nb, meta));
         id
     };
     let out = raw | open_tag(true);
@@ -154,7 +154,7 @@ pub(crate) fn remap_open_venv(
 }
 
 pub(crate) fn remap_open_template(
-    bank: &ValueBank,
+    bank: &ValBank,
     dst: &mut ValTier,
     dst_locals: &mut Vec<(u32, ValId, ValId)>,
     vmap: &mut [u32],
@@ -165,7 +165,7 @@ pub(crate) fn remap_open_template(
     if !is_open(v) {
         return v;
     }
-    let idx = (v & IDX_MASK) as usize;
+    let (_, idx) = tier_index(v);
     if vmap[idx] != NONE {
         return vmap[idx];
     }
@@ -240,4 +240,4 @@ pub(crate) fn remap_open_template(
     out
 }
 
-use crate::nbe::val::{is_open, open_tag};
+use crate::nbe::val::{is_open, open_tag, tier_index};

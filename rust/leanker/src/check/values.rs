@@ -4,17 +4,19 @@
 
 use stria::hash_u64_pair;
 
-use crate::expr::BankSlice;
-use crate::expr::{
-    DUMMY_VAL, ExprEntry, FLAG_HAS_LEVEL_PARAM, NAT0_VAL, NONE, SMALL_NAT_CAP, SORT1_VAL, VT_NATB,
-    VT_NATS, VT_NEU, ValId, ValRaw, pack_u64,
+use crate::nbe::val::VT_SORT;
+use crate::nbe::val::{
+    DUMMY_VAL, NAT0_VAL, NONE, SMALL_NAT_CAP, SORT1_VAL, VT_NATB, VT_NATS, VT_NEU, ValId, ValRaw,
+    pack_u64,
 };
-use crate::expr::{ExprArena, ExprId, VT_SORT};
 use crate::nbe::{
     EMPTY_LEVELS, ID_LEVEL_SUB, LevelSliceId, LevelSubId, apply_level_sub, intern_level_1,
     probe_const_level_slice, subst_const_level_slice,
 };
 use crate::syntax::NatLit;
+use crate::syntax::expr::BankSlice;
+use crate::syntax::expr::{ExprBank, ExprId};
+use crate::syntax::expr::{ExprEntry, FLAG_HAS_LEVEL_PARAM};
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelId};
 use stria::{hash_u32x2, mix64};
 
@@ -88,7 +90,7 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn const_lslice(
         &mut self,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         base_levels: &LevelBank,
         sub: LevelSubId,
         cur: ExprId,
@@ -126,7 +128,7 @@ impl SavedTcState {
     #[inline(never)]
     pub(crate) fn const_lslice_many(
         &mut self,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         base_levels: &LevelBank,
         (h, eff, cur): (u64, LevelSubId, ExprId),
         w2: u32,

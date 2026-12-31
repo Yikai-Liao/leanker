@@ -2,8 +2,9 @@
 
 //! Checker api operations. Errors and resource limits retain the public checker contract.
 
-use crate::expr::{BinderInfo, Clo, EMPTY_VENV, ExprId, FVAR_UID_BIT, Head, NONE, Val, ValId};
+use crate::nbe::val::{Clo, EMPTY_VENV, FVAR_UID_BIT, Head, NONE, Val, ValId};
 use crate::nbe::{ID_LEVEL_SUB, level_slice};
+use crate::syntax::expr::{BinderInfo, ExprId};
 use crate::syntax::theory::KernelError;
 
 use crate::check::context::{Mode, R, TypeChecker, guard_stack};

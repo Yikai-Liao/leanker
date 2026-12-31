@@ -2,8 +2,8 @@
 
 //! Environment causal-order and universe-parameter well-formedness summaries.
 
-use crate::expr::BankSlice;
-use crate::expr::{
+use crate::syntax::expr::BankSlice;
+use crate::syntax::expr::{
     ExprId, ExprKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
     TAG_PROJ, TAG_SORT, TAG_STR,
 };

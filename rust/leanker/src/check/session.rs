@@ -4,7 +4,7 @@
 
 use stria::FlatMap;
 
-use crate::expr::{ExprArena, ExprId, FVarId};
+use crate::syntax::expr::{ExprBank, ExprId, FVarId};
 use crate::syntax::{LevelBank, LevelId, NameId, merge_level_scratch};
 
 use crate::check::state::SavedTcState;
@@ -31,7 +31,7 @@ impl<'env> ScopedTcSession<'env> {
 
     pub(crate) fn from_saved(
         env: &'env Environment,
-        exprs: ExprArena,
+        exprs: ExprBank,
         saved: SavedTcState,
         persist_ceiling: u32,
     ) -> Self {
@@ -42,7 +42,7 @@ impl<'env> ScopedTcSession<'env> {
         }
     }
 
-    pub(crate) fn into_parts(self) -> (ExprArena, SavedTcState) {
+    pub(crate) fn into_parts(self) -> (ExprBank, SavedTcState) {
         self.tc.into_parts()
     }
 
@@ -173,7 +173,7 @@ pub(crate) fn run_on_extended_stack<T: Send>(
 
 /// Lifetime-free parallel worker state owning a forked expression overlay and value caches.
 pub struct WorkerTcSession {
-    pub(crate) exprs: ExprArena,
+    pub(crate) exprs: ExprBank,
     pub(crate) saved: Option<SavedTcState>,
     pub(crate) stack_top: usize,
     pub(crate) ext_stack: bool,
@@ -222,7 +222,7 @@ impl WorkerTcSession {
         if self.stack_top == 0 {
             self.stack_top = stack_addr();
         }
-        let exprs = std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder());
+        let exprs = std::mem::replace(&mut self.exprs, ExprBank::placeholder());
         let mut tc = crate::check::checker::TypeChecker::enter_worker(
             env,
             (exprs, self.saved.take().expect("saved")),
@@ -236,11 +236,11 @@ impl WorkerTcSession {
         res
     }
 
-    pub(crate) fn take_exprs_and_merge_levels(&mut self, dst_levels: &mut LevelBank) -> ExprArena {
+    pub(crate) fn take_exprs_and_merge_levels(&mut self, dst_levels: &mut LevelBank) -> ExprBank {
         if let Some(ref mut s) = self.saved {
             merge_level_scratch(dst_levels, &mut s.level_scratch);
         }
-        std::mem::replace(&mut self.exprs, ExprArena::empty_placeholder())
+        std::mem::replace(&mut self.exprs, ExprBank::placeholder())
     }
 
     pub(crate) fn finish_inductive_block(&mut self) {

@@ -3,8 +3,8 @@
 //! Shared algebraic context discovery and typeclass projection for certifying solvers.
 
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{ExprId, ExprKind};
 use crate::solve::{HypEntry, SolveError, lookup_const};
+use crate::syntax::expr::{ExprId, ExprKind};
 use crate::syntax::{LEVEL_ZERO, LevelId, LevelView, NatLit, format_name, level_view};
 /// Classified algebraic node over carrier `ty`.
 use std::collections::HashMap;

@@ -5,11 +5,11 @@
 use std::collections::BTreeSet;
 
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{ExprId, ExprKind};
 use crate::solve::{
     AlgNode, AlgebraicCtx, HypEntry, SolveError, as_eq_open, mk_eq_symm, open_hyps, prove_ring,
 };
 use crate::syntax::LevelId;
+use crate::syntax::expr::{ExprId, ExprKind};
 
 use super::simplex::{
     FmRow, IneqKind, InputIneq, MAX_FM_ROWS, detect_carrier_from_hyps, gcd_i128, match_ineq_open,

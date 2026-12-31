@@ -8,10 +8,11 @@ use stria::FlatMap;
 use crate::check::session::{
     EXTENDED_STACK_BUDGET, MemQuotaGuard, run_on_extended_stack, stack_addr,
 };
-use crate::expr::{EMPTY_VENV, ExprArena, ExprEntry, ExprId, FVAR_UID_BIT, FVarId, NONE, ValId};
+use crate::nbe::val::{EMPTY_VENV, FVAR_UID_BIT, NONE, ValId};
 use crate::nbe::{
     ID_LEVEL_SUB, LevelSliceId, LevelSubId, apply_level_sub, level_slices_eq, mk_level_sub,
 };
+use crate::syntax::expr::{ExprBank, ExprEntry, ExprId, FVarId};
 use crate::syntax::theory::{ConstantInfo, Environment, KernelError};
 use crate::syntax::{LevelBank, LevelId, LevelScratch, NameId};
 
@@ -30,7 +31,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn from_saved(
         env: &'env Environment,
-        exprs: ExprArena,
+        exprs: ExprBank,
         mut saved: SavedTcState,
         _ceil: u32,
     ) -> Self {
@@ -73,7 +74,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn enter_worker(
         env: &'env Environment,
-        (exprs, saved): (ExprArena, SavedTcState),
+        (exprs, saved): (ExprBank, SavedTcState),
         (stack_top, ext_stack): (usize, bool),
         (ceil, local_consts, allow_reset): (u32, Option<&'env FlatMap<NameId, ConstantInfo>>, bool),
     ) -> Self {
@@ -105,7 +106,7 @@ impl<'env> TypeChecker<'env> {
         tc
     }
 
-    pub(crate) fn into_parts(mut self) -> (ExprArena, SavedTcState) {
+    pub(crate) fn into_parts(mut self) -> (ExprBank, SavedTcState) {
         #[cfg(feature = "tc-stats")]
         self.counters.sync_bank(&self.s.bank_stats);
         self.s.counters = self.counters;
@@ -121,7 +122,7 @@ impl<'env> TypeChecker<'env> {
         (&self.env.levels, &mut self.s.level_scratch)
     }
     /// Disjoint mutable expression arena and universe store.
-    pub fn arenas_mut(&mut self) -> (&mut ExprArena, WorkerLevels<'_>) {
+    pub fn arenas_mut(&mut self) -> (&mut ExprBank, WorkerLevels<'_>) {
         (
             &mut self.exprs,
             (&self.env.levels, &mut self.s.level_scratch),

@@ -3,7 +3,8 @@
 //! Checker derive operations. Errors and resource limits retain the public checker contract.
 
 use crate::check::state::{DNode, HOT_NEVER, HOT_RULE};
-use crate::expr::{DERIVE_UID_BIT, DUMMY_VAL, ExprId, Head, NONE, TAG_LAM, Val, ValId};
+use crate::nbe::val::{DERIVE_UID_BIT, DUMMY_VAL, Head, NONE, Val, ValId};
+use crate::syntax::expr::{ExprId, TAG_LAM};
 use crate::syntax::theory::DeclKind;
 
 use crate::check::context::{DeriveSlot, R, Stop, Subst, TypeChecker};

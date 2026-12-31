@@ -5,8 +5,8 @@
 use std::collections::BTreeSet;
 
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{HypEntry, SolveError, as_eq_open, lookup_const, mk_const_open};
+use crate::syntax::expr::{BinderInfo, ExprId, ExprKind};
 
 pub(super) const MAX_FM_ROWS: usize = 512;
 

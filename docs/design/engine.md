@@ -4,13 +4,13 @@
 
 ## Current module ownership
 
-The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been deleted. Their implementations now live in the following directories. `compat.rs` re-exports the supported kernel interfaces at their original paths when `engine` is enabled.
+The root monoliths `import.rs`, `olean.rs`, `env.rs`, `tc.rs`, and `expr.rs` have been deleted. Their implementations now live in the following directories. `compat.rs` re-exports the supported kernel interfaces at their original paths when `engine` is enabled.
 
 | Stratum | Current responsibilities | Migration state |
 |---|---|---|
-| S0 `syntax/` | Names, universe levels, natural literals, declaration metadata, environment storage and well-formedness | `theory.rs` and its storage/planning helpers retain stateful compatibility code. Root `expr.rs` still owns expression representation. |
-| S1 `nbe/` | Values, memoization, evaluation, application, reduction and recursors | Operational modules retain `TypeChecker` state coupling. |
-| S2 `check/` | Admission, typing, conversion, contexts, checker state and value operations | Stateful compatibility modules remain during migration. Root `induct.rs` retains inductive checking. |
+| S0 `syntax/` | Names, universe levels, natural literals, hash-consed expression DAG (`ExprBank`), declaration metadata, environment storage and well-formedness | `theory_wf.rs`, `expr_build.rs`, and `expr_subst.rs` are `b8`/`b9` pure; `expr.rs` (`Arc` fork base) and `theory.rs`, `theory_plans.rs`, and `theory_storage.rs` (checker cache) remain in `[code.legacy]` while expressions stay upward-blind (`b1b`). |
+| S1 `nbe/` | Dual-tier NbE values (`ValBank`/`Val`/`Clo` in `val.rs`), memoization, evaluation, application, reduction and recursors | `val.rs` and `memo.rs` are `b8`/`b9` pure; operational reduction modules retain `TypeChecker` state coupling. |
+| S2 `check/` | Admission, typing, conversion, contexts, checker state and value operations | `neutral.rs`, `state_cache.rs`, `state_reset.rs`, `value_env.rs`, and `values.rs` are `b8`/`b9` pure; remaining stateful compatibility modules stay in `[code.legacy]`. Root `induct.rs` retains inductive checking. |
 | S3 `io/` | NDJSON and `.olean` import and prelude construction | Readers and producers must pass checked kernel admission; `ClaimSet` audits candidate exports against pinned references. |
 | S3 peers | `solve/`, the language-neutral driver, and telemetry | Untrusted term producers and adapters. |
 | Rust facade | `surface.rs` and the dependency-free `leanker-macros` crate | Runtime Rust checks only; no authority to admit CIC declarations. |

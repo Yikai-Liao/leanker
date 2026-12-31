@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Names, universe levels, natural literals, and declaration storage.
+//! Names, universe levels, natural literals, expression syntax, and declaration storage.
 //!
 //! The theory modules preserve the Environment API and its checker cache during the
-//! refactor phase. Name, level, and literal operations remain upward-blind.
+//! refactor phase. Name, level, literal, and expression operations remain upward-blind.
 
+pub mod expr;
+pub(crate) mod expr_build;
+pub(crate) mod expr_subst;
 pub mod level;
 pub mod name;
 pub mod nat;
 
+pub use crate::syntax::expr::{BankSlice, BinderInfo, ExprBank, ExprId, ExprKind, FVarId};
 pub use crate::syntax::level::{
     LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelId, LevelMark, LevelMut, LevelRead, LevelScratch,
     LevelView, allowed_level_param_mask, check_level_params, intern_level_imax, intern_level_max,

@@ -108,9 +108,9 @@ impl ImporterSession {
                             let (bo, bp, bd) = self.wf_cache.get_raw(body);
                             let ds = self.dep_rec.on_pair_sum(ty, td, body, bd, here);
                             let tag = if matches!(line.kind, Lam) {
-                                crate::expr::TAG_LAM
+                                crate::syntax::expr::TAG_LAM
                             } else {
-                                crate::expr::TAG_PI
+                                crate::syntax::expr::TAG_PI
                             };
                             Some((
                                 self.env.exprs.bulk_binder(tag, ty, body),

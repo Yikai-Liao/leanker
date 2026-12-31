@@ -4,7 +4,7 @@
 
 use stria::{FlatMap, hash_u64_pair};
 
-use crate::expr::{DUMMY_VAL, NONE, OpenPinMark, SORT1_VAL, ValId, ValTier, ValueBank};
+use crate::nbe::val::{DUMMY_VAL, NONE, OpenPinMark, SORT1_VAL, ValBank, ValId, ValTier};
 use crate::nbe::{LevelSubTable, clear_const_level_slices, reset_level_subs};
 use crate::perf::TcCounters;
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelBank, LevelScratch, reset_level_scratch};
@@ -17,7 +17,7 @@ use crate::check::state::{
 impl SavedTcState {
     pub(crate) fn new(base_levels: &LevelBank) -> Self {
         let mut s = Self {
-            bank: ValueBank::new(),
+            bank: ValBank::new(),
             level_scratch: LevelScratch::new(base_levels),
             subs: LevelSubTable::new(),
             it: [

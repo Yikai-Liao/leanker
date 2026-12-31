@@ -3,8 +3,8 @@
 //! Discrete arithmetic preprocessing with kernel-checked linear certificates.
 
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{ExprId, ExprKind};
 use crate::solve::{HypEntry, SolveError, lookup_const, prove_decide, prove_linarith};
+use crate::syntax::expr::{ExprId, ExprKind};
 
 /// Proves discrete linear goals by translating strict order into successor order.
 pub fn prove_omega(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 use super::engine::RingEngine;
-use crate::expr::ExprId;
+use crate::syntax::expr::ExprId;
 
 pub(super) type PolyId = u32;
 

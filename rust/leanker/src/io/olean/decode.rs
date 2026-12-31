@@ -150,7 +150,7 @@ pub(crate) trait OleanDecodeBackend {
         Self: 'a;
     fn label(&self) -> &str;
     fn arch(&self) -> &OleanArchive<'_>;
-    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena);
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprBank);
     fn level_cached(&self, key: u64) -> Option<LevelId>;
     fn cache_level(&mut self, key: u64, id: LevelId);
     fn expr_cached(&self, key: u64) -> Option<ExprId>;

@@ -4,7 +4,7 @@
 
 use stria::hash_u64_pair;
 
-use crate::expr::{Head, IDX_MASK, NONE, VT_NEU, ValId, ValRaw, ValueBank, pack_u64};
+use crate::nbe::val::{Head, NONE, VT_NEU, ValBank, ValId, ValRaw, pack_u64, tier_index};
 use crate::nbe::{EMPTY_LEVELS, LevelSliceId};
 use crate::syntax::NameId;
 use stria::{hash_u32_pair_slices, mix64};
@@ -14,7 +14,7 @@ impl SavedTcState {
     #[cold]
     #[inline(never)]
     pub(crate) fn alloc_neu(
-        b: &mut ValueBank,
+        b: &mut ValBank,
         open: bool,
         head: Head,
         tw0: u64,
@@ -30,8 +30,7 @@ impl SavedTcState {
         } else {
             let s = b.tiers[t].spines.len() as u32;
             if len1 != 0 {
-                let t1 = ((st1 >> 30) & 1) as usize;
-                let i1 = (st1 & IDX_MASK) as usize;
+                let (t1, i1) = tier_index(st1);
                 if t1 == t {
                     b.tiers[t].spines.extend_from_within(i1..i1 + len1 as usize);
                 } else {

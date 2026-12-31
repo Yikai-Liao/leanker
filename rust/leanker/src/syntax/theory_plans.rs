@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicU8, AtomicU64};
 
-use crate::expr::{TAG_CONST, TAG_LAM, TAG_PI, TAG_PROJ, TAG_SORT};
+use crate::syntax::expr::{TAG_CONST, TAG_LAM, TAG_PI, TAG_PROJ, TAG_SORT};
 use crate::syntax::level_is_always_nonzero;
 
 use crate::syntax::theory::{

@@ -4,11 +4,12 @@
 
 use stria::mix64;
 
-use crate::expr::{
-    CHECKED_BIT, DUMMY_VAL, EMPTY_VENV, ExprEntry, ExprId, NONE, SORT1_VAL, TAG_APP, TAG_BVAR,
-    TAG_LAM, TAG_PI, TAG_SORT, VEnvId, VT_SORT, Val, ValId, pack_open, pack_u64,
+use crate::nbe::val::{
+    CHECKED_BIT, DUMMY_VAL, EMPTY_VENV, NONE, SORT1_VAL, VT_SORT, Val, ValEnvId, ValId, pack_open,
+    pack_u64,
 };
 use crate::nbe::{ID_LEVEL_SUB, LevelSubId};
+use crate::syntax::expr::{ExprEntry, ExprId, TAG_APP, TAG_BVAR, TAG_LAM, TAG_PI, TAG_SORT};
 use crate::syntax::theory::KernelError;
 use crate::syntax::{LevelId, intern_level_imax, level_is_zero};
 
@@ -130,7 +131,7 @@ impl<'env> TypeChecker<'env> {
     }
     pub(crate) fn ensure_sort_at(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         ty_e: ExprId,
     ) -> R<LevelId> {
@@ -140,7 +141,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn eval_checked_dom_raw(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         dom_e: ExprId,
     ) -> ValId {

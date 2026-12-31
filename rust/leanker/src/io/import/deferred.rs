@@ -267,22 +267,24 @@ pub(crate) fn prune_deferred_cone(
         while let Some(eid) = estack.pop() {
             let ent = env.exprs.entry(eid);
             match (ent.w0 & 0xF) as u8 {
-                crate::expr::TAG_CONST => push_c(ent.w1, &mut seen_const, &mut cstack),
-                crate::expr::TAG_APP | crate::expr::TAG_LAM | crate::expr::TAG_PI => {
+                crate::syntax::expr::TAG_CONST => push_c(ent.w1, &mut seen_const, &mut cstack),
+                crate::syntax::expr::TAG_APP
+                | crate::syntax::expr::TAG_LAM
+                | crate::syntax::expr::TAG_PI => {
                     push_e(ent.w1, &mut seen_expr, &mut estack);
                     push_e(ent.w2, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_LET => {
+                crate::syntax::expr::TAG_LET => {
                     push_e(ent.w1, &mut seen_expr, &mut estack);
                     push_e(ent.w2, &mut seen_expr, &mut estack);
                     push_e(ent.w3, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_PROJ => {
+                crate::syntax::expr::TAG_PROJ => {
                     push_c(ent.w1, &mut seen_const, &mut cstack);
                     push_e(ent.w3, &mut seen_expr, &mut estack);
                 }
-                crate::expr::TAG_NAT => push_c(env.wk.nat, &mut seen_const, &mut cstack),
-                crate::expr::TAG_STR => {
+                crate::syntax::expr::TAG_NAT => push_c(env.wk.nat, &mut seen_const, &mut cstack),
+                crate::syntax::expr::TAG_STR => {
                     let w = &env.wk;
                     for nm in [
                         w.nat,

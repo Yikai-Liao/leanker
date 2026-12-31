@@ -38,6 +38,7 @@ pub struct FoundationBundle {
     pub extracted: Vec<ExtractedDecl>,
     /// Axiom names in declaration order, indexed by the exact footprint bitsets.
     pub axiom_names: Vec<String>,
+    pub(in crate::io) axiom_ids: Vec<NameId>,
     /// Compact summary of complete footprints for admitted constants, when tracked.
     /// Bits 0 through 29 are individual axioms; see [`AXIOM_OVERFLOW_BIT`] and
     /// [`UNSAFE_OR_PARTIAL_BIT`] for the remaining bits. Use the exact footprint for policy.
@@ -74,6 +75,17 @@ impl ExactFootprint {
             return None;
         }
         Some(self.axiom_indices().map(|i| names[i].as_str()))
+    }
+
+    pub(in crate::io) fn axioms<'a>(
+        &'a self,
+        ids: &'a [NameId],
+        names: &'a [String],
+    ) -> Option<impl Iterator<Item = (NameId, &'a str)>> {
+        if self.incomplete {
+            return None;
+        }
+        Some(self.axiom_indices().map(|i| (ids[i], names[i].as_str())))
     }
 
     fn axiom_indices(&self) -> impl Iterator<Item = usize> + '_ {

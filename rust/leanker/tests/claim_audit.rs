@@ -125,6 +125,92 @@ fn policy_names_do_not_collapse_distinct_lean_names() {
 }
 
 #[test]
+fn challenge_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
+    use leanker::io::cone::load_ndjson_cone;
+    use leanker::io::equiv::{ComparatorConfig, audit_against_challenge_ndjson};
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("claim-policy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, body: String| {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    };
+    let ab_names = r#"{"in":1,"str":{"pre":0,"str":"A"}}
+{"in":2,"str":{"pre":1,"str":"B"}}
+{"in":3,"str":{"pre":0,"str":"A.B"}}
+{"in":4,"str":{"pre":0,"str":"PropId"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+"#;
+    let oracle_ab = write(
+        "oracle_ab.ndjson",
+        format!(
+            r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
+{{"axiom":{{"name":4,"type":4}}}}"#
+        ),
+    );
+    let spoof_ab = write(
+        "spoof_ab.ndjson",
+        format!(
+            r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
+{{"axiom":{{"name":3,"type":4}}}}
+{{"ie":5,"const":{{"name":3,"us":[]}}}}
+{{"thm":{{"name":4,"type":4,"value":5}}}}"#
+        ),
+    );
+    let cfg_ab = ComparatorConfig {
+        theorem_names: vec!["PropId".into()],
+        permitted_axioms: vec!["A.B".into()],
+        ..Default::default()
+    };
+    let mut loaded_spoof = load_ndjson_cone(&spoof_ab, &[], None, false).unwrap();
+    let rep = audit_against_challenge_ndjson(&oracle_ab, &mut loaded_spoof, &cfg_ab).unwrap();
+    assert!(
+        !rep.ok
+            && rep
+                .violations
+                .iter()
+                .any(|v| v.contains("unpermitted axiom")),
+        "{rep:?}"
+    );
+
+    let math_doc = r#"{"in":1,"str":{"pre":0,"str":"Math"}}
+{"in":2,"str":{"pre":1,"str":"1"}}
+{"in":3,"num":{"pre":1,"i":1}}
+{"in":4,"str":{"pre":0,"str":"PropId"}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+{"axiom":{"name":2,"type":4}}
+{"ie":5,"const":{"name":2,"us":[]}}
+"#;
+    let oracle_m = write(
+        "oracle_math.ndjson",
+        format!(r#"{math_doc}{{"axiom":{{"name":4,"type":4}}}}"#),
+    );
+    let cand_m = write(
+        "cand_math.ndjson",
+        format!(r#"{math_doc}{{"thm":{{"name":4,"type":4,"value":5}}}}"#),
+    );
+    let cfg_m = ComparatorConfig {
+        theorem_names: vec!["PropId".into()],
+        permitted_axioms: vec!["Math.1".into()],
+        ..Default::default()
+    };
+    let mut loaded_m = load_ndjson_cone(&cand_m, &[], None, false).unwrap();
+    let rep_m = audit_against_challenge_ndjson(&oracle_m, &mut loaded_m, &cfg_m).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(rep_m.ok, "{rep_m:?}");
+    assert_eq!(rep_m.axiom_footprints["PropId"], ["Math.1"]);
+}
+
+#[test]
 fn transient_axiom_checks_preserve_new_nodes_above_a_sealed_base() {
     let opts = CheckOptions::default();
     let mut session =

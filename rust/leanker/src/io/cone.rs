@@ -22,7 +22,7 @@ use crate::io::cone_scan::{
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety,
 };
-use crate::syntax::{LEVEL_ZERO, LevelId, NameId, lookup_dotted_name};
+use crate::syntax::{LEVEL_ZERO, LevelId, NameId, lookup_dotted_name, lookup_policy_name};
 use ingest::{Pass1State, pass1_record};
 use parse::{build_decl_sig_meta, pass2_ie_record};
 pub use records::{AXIOM_OVERFLOW_BIT, ExtractedDecl, FoundationBundle, UNSAFE_OR_PARTIAL_BIT};
@@ -99,7 +99,11 @@ pub fn load_ndjson_cone(
             }
         }
     }
-    let (axiom_names, mut footprints) = if track_ax {
+    let footprints::ResolvedFootprints {
+        axiom_names,
+        axiom_ids,
+        mut footprints,
+    } = if track_ax {
         footprints::resolve(&env.names, &raw_decls, &ie_edges, &let_extra)?
     } else {
         Default::default()
@@ -110,8 +114,13 @@ pub fn load_ndjson_cone(
     let mut keep_ie: Vec<u64> = vec![0u64; (ie_edges.len() + 63) >> 6];
     let mut withhold_ids: HashSet<NameId> = HashSet::new();
     for s in &withhold_set {
-        let nid = lookup_dotted_name(&env.names, s);
-        if let Some(id) = nid {
+        for id in [
+            lookup_policy_name(&env.names, s),
+            lookup_dotted_name(&env.names, s),
+        ]
+        .into_iter()
+        .flatten()
+        {
             withhold_ids.insert(id);
         }
     }
@@ -127,7 +136,13 @@ pub fn load_ndjson_cone(
         active_decl.resize(raw_decls.len(), false);
         let mut cstack: Vec<NameId> = withhold_ids.iter().copied().collect();
         for r in roots {
-            if let Some(id) = lookup_dotted_name(&env.names, r) {
+            for id in [
+                lookup_policy_name(&env.names, r),
+                lookup_dotted_name(&env.names, r),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 cstack.push(id);
             }
         }
@@ -509,6 +524,7 @@ pub fn load_ndjson_cone(
         env,
         extracted,
         axiom_names,
+        axiom_ids,
         const_axiom_masks,
         footprints,
     })

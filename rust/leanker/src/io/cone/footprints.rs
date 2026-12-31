@@ -95,12 +95,19 @@ impl Resolver<'_> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ResolvedFootprints {
+    pub(super) axiom_names: Vec<String>,
+    pub(super) axiom_ids: Vec<NameId>,
+    pub(super) footprints: HashMap<NameId, ExactFootprint>,
+}
+
 pub(super) fn resolve(
     names: &NameBank,
     decls: &[RawDeclRec],
     edges: &[[u32; 2]],
     lets: &[[u32; 2]],
-) -> Result<(Vec<String>, HashMap<NameId, ExactFootprint>), KernelError> {
+) -> Result<ResolvedFootprints, KernelError> {
     let mut resolver = Resolver {
         edges,
         lets,
@@ -112,6 +119,7 @@ pub(super) fn resolve(
         stack: Vec::new(),
     };
     let mut axioms = Vec::new();
+    let mut axiom_ids = Vec::new();
     for decl in decls {
         let mut footprint = ExactFootprint::default();
         resolver.scope += 1;
@@ -125,6 +133,7 @@ pub(super) fn resolve(
         if let RawDeclRec::Axiom { name, .. } = decl {
             footprint.add_axiom(axioms.len());
             axioms.push(format_name(names, *name));
+            axiom_ids.push(*name);
         }
         let mut result = Ok(());
         decl.visit_roots(|root| {
@@ -137,5 +146,9 @@ pub(super) fn resolve(
             resolver.declarations.insert(name, footprint.clone());
         });
     }
-    Ok((axioms, resolver.declarations))
+    Ok(ResolvedFootprints {
+        axiom_names: axioms,
+        axiom_ids,
+        footprints: resolver.declarations,
+    })
 }

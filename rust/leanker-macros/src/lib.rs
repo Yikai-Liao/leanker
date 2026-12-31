@@ -43,19 +43,32 @@ fn entry(kind: Kind, args: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Assert a boolean precondition before taking snapshots or executing the body.
 /// Stack the canonical `lk::` attributes contiguously on a synchronous `fn`.
-/// Checks run in test builds, or in every build with `runtime-contracts`.
+/// Activation follows the crate-root `lk::specs!` mode: default detached specs
+/// (`lk::specs!()`) and `lk::specs!(inline, test)` run in test builds of the
+/// defining crate; `lk::specs!(runtime)` runs in test builds and when the
+/// defining crate's local `runtime-contracts` feature is enabled; and
+/// `lk::specs!(inline)` runs in test builds and when `leanker/runtime-contracts`
+/// is enabled.
 ///
 /// ```compile_fail
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
 /// use leanker_macros as lk;
 /// #[lk::requires(true)]
 /// async fn unsupported() {}
+/// # fn main() {}
 /// ```
 /// ```compile_fail
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
 /// use leanker_macros as lk;
 /// #[lk::requires(true)]
 /// #[unknown_rewriter]
 /// #[lk::ensures(|r| *r)]
 /// fn split_group() -> bool { true }
+/// # fn main() {}
 /// ```
 #[proc_macro_attribute]
 pub fn requires(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -68,14 +81,22 @@ pub fn requires(args: TokenStream, item: TokenStream) -> TokenStream {
 /// run on both `return` and `?` exits, but not on unwinding.
 ///
 /// ```compile_fail
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
 /// use leanker_macros as lk;
 /// #[lk::ensures(|r| *r == old(*r))]
 /// fn result_is_not_pre_state(x: u8) -> u8 { x }
+/// # fn main() {}
 /// ```
 /// ```compile_fail
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
 /// use leanker_macros as lk;
 /// #[lk::ensures(|r| *r == old(old(x)))]
 /// fn nested_old(x: u8) -> u8 { x }
+/// # fn main() {}
 /// ```
 #[proc_macro_attribute]
 pub fn ensures(args: TokenStream, item: TokenStream) -> TokenStream {
@@ -87,11 +108,27 @@ pub fn ensures(args: TokenStream, item: TokenStream) -> TokenStream {
 /// primitive scalar values pass unchanged, other values by shared borrow.
 /// Mutable references are not supported. The result must implement `PartialEq`.
 ///
-/// ```compile_fail
+/// ```
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
 /// use leanker_macros as lk;
-/// fn reference(x: &mut u8) -> u8 { *x }
+/// fn reference(x: &u8) -> u8 { *x }
+/// #[lk::refines(reference)]
+/// fn can_refine_shared(x: &u8) -> u8 { *x }
+/// fn main() {
+///     assert_eq!(can_refine_shared(&7), 7);
+/// }
+/// ```
+/// ```compile_fail
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
+/// use leanker_macros as lk;
+/// fn reference(x: &u8) -> u8 { *x }
 /// #[lk::refines(reference)]
 /// fn cannot_refine_mutable(x: &mut u8) -> u8 { *x }
+/// # fn main() {}
 /// ```
 #[proc_macro_attribute]
 pub fn refines(args: TokenStream, item: TokenStream) -> TokenStream {

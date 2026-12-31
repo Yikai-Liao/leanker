@@ -15,7 +15,7 @@ use crate::syntax::theory::{ConstantInfo, DeclKind, Environment, KernelError, Sa
 use crate::syntax::{
     LEVEL_ZERO, LevelId, LevelView, NameBank, NameId, NameView, format_name, intern_level_imax,
     intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
-    level_view, lookup_dotted_name, name_view,
+    level_view, lookup_policy_name, name_view,
 };
 
 /// Parsed `comparator.json` verification challenge specification.
@@ -189,7 +189,7 @@ pub fn audit_against_challenge_ndjson(
         let Some((footprint, axioms)) = solution
             .footprints
             .get(&name)
-            .and_then(|fp| Some((fp, fp.axiom_names(&solution.axiom_names)?)))
+            .and_then(|fp| Some((fp, fp.axioms(&solution.axiom_ids, &solution.axiom_names)?)))
         else {
             report.violations.push(format!(
                 "{target}: complete checked proof footprint missing"
@@ -203,19 +203,26 @@ pub fn audit_against_challenge_ndjson(
             )
         });
         let mut reached = Vec::new();
-        for ax in axioms {
+        for (ax_id, ax) in axioms {
             reached.push(ax.to_owned());
             audit(target, &mut report.violations, || {
                 check(
-                    !matches!(ax, "sorryAx" | "__lk.todoAx") && permitted.contains(ax),
+                    !matches!(ax, "sorryAx" | "__lk.todoAx")
+                        && permitted.contains(ax)
+                        && lookup_policy_name(&xfer.dst.names, ax) == Some(ax_id),
                     &format!("transitively depends on unpermitted axiom `{ax}`"),
                 )?;
+                let actual_ax = xfer
+                    .dst
+                    .get(ax_id)
+                    .cloned()
+                    .ok_or_else(|| format!("missing `{ax}` in environment"))?;
                 let reference = lookup(xfer.src, ax)?;
                 check(
                     matches!(reference.kind, DeclKind::Axiom),
                     "permitted axiom missing from reference",
                 )?;
-                xfer.definition(reference.name, &lookup(xfer.dst, ax)?)
+                xfer.definition(reference.name, &actual_ax)
             });
         }
         reached.sort();
@@ -264,7 +271,10 @@ pub fn audit_strict_olean_equivalence(
                 seen.insert(oracle.info.name),
                 "duplicate oracle declaration",
             )?;
-            let admitted = lookup(solution_env, &name)?;
+            let admitted = solution_env
+                .get(oracle.info.name)
+                .cloned()
+                .ok_or_else(|| format!("missing `{name}` in environment"))?;
             let solution = candidates
                 .get(&oracle.info.name)
                 .ok_or("missing retained candidate declaration")?;
@@ -396,7 +406,7 @@ fn audit<T>(
         .ok()
 }
 fn lookup(env: &Environment, name: &str) -> Result<ConstantInfo, String> {
-    lookup_dotted_name(&env.names, name)
+    lookup_policy_name(&env.names, name)
         .and_then(|n| env.get(n))
         .cloned()
         .ok_or_else(|| format!("missing `{name}` in environment"))
@@ -420,19 +430,20 @@ pub fn is_alpha_eq(env: &Environment, a: ExprId, b: ExprId) -> bool {
 pub(crate) struct Xfer<'a> {
     pub(crate) src: &'a Environment,
     pub(crate) dst: &'a mut Environment,
-    pub(crate) verified: HashSet<NameId>,
-    pub(crate) active: HashSet<NameId>,
+    pub(crate) verified: HashSet<(NameId, NameId)>,
+    pub(crate) active: HashSet<(NameId, NameId)>,
 }
 
 impl Xfer<'_> {
     fn definition(&mut self, name: NameId, dst: &ConstantInfo) -> Result<(), String> {
-        if self.verified.contains(&name) || self.active.contains(&name) {
+        let pair = (name, dst.name);
+        if self.verified.contains(&pair) || self.active.contains(&pair) {
             return Ok(());
         }
         let Some(src) = self.src.get(name).cloned() else {
             return Ok(());
         };
-        self.active.insert(name);
+        self.active.insert(pair);
         let result = (|| {
             check(
                 src.safety == dst.safety,
@@ -524,9 +535,9 @@ impl Xfer<'_> {
             }
             Ok(())
         })();
-        self.active.remove(&name);
+        self.active.remove(&pair);
         if result.is_ok() {
-            self.verified.insert(name);
+            self.verified.insert(pair);
         }
         result
     }
@@ -595,9 +606,7 @@ impl Xfer<'_> {
                         format_name(&self.src.names, cname)
                     )
                 })?;
-                if !self.verified.contains(&cname) && !self.active.contains(&cname) {
-                    self.definition(cname, &di)?;
-                }
+                self.definition(cname, &di)?;
                 let lvls: Vec<LevelId> = self
                     .src
                     .exprs

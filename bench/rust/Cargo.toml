@@ -9,4 +9,4 @@ name = "leanker-bench-worker"
 path = "src/main.rs"
 
 [dependencies]
-leanker = { path = "../../rust/leanker", default-features = false, features = ["engine"] }
+leanker = { path = "../../rust/leanker" }

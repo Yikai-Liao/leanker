@@ -1,132 +1,120 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use flexser::{Error as SerError, ErrorCode, JsonCursor};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use flexser::{Error, ErrorCode, JsonCursor};
 
 pub(super) struct DriverReq {
     pub(super) cmd: String,
-    pub(super) foundation_ndjson: Option<String>,
-    pub(super) withhold: Vec<String>,
-    pub(super) lift_targets: Vec<String>,
-    pub(super) lift_out_path: Option<String>,
+    pub(super) base: Option<String>,
     pub(super) sources: Vec<String>,
-    pub(super) inline_sources: Vec<String>,
-    pub(super) challenge_ndjson: Option<String>,
-    pub(super) comparator_json: Option<String>,
-    pub(super) oracle_oleans: Vec<String>,
-    pub(super) check_withheld_equiv: bool,
+    pub(super) against: Option<String>,
+    pub(super) candidate: Vec<String>,
     pub(super) session_id: Option<u64>,
     pub(super) allowed_axioms: Option<Vec<String>>,
     pub(super) jobs: usize,
     pub(super) require: Vec<String>,
-    pub(super) olean_roots: Vec<String>,
+    pub(super) olean_roots: Vec<PathBuf>,
 }
 
-pub(super) fn parse_req(req_json: &str) -> Result<DriverReq, String> {
-    let mut scratch = Vec::with_capacity(128);
-    let mut cur = JsonCursor::new(req_json.as_bytes(), &mut scratch);
+fn strings(c: &mut JsonCursor<'_, '_>, items: &mut Vec<String>) -> flexser::Result<()> {
+    c.read_array(|e| {
+        items.push(e.read_str()?.as_str().to_owned());
+        Ok(())
+    })
+}
+
+pub(super) fn parse_req(json: &str) -> Result<DriverReq, String> {
+    let mut scratch = Vec::new();
+    let mut cur = JsonCursor::new(json.as_bytes(), &mut scratch);
+    let mut fields = HashSet::new();
+    let mut roots = Vec::new();
     let mut req = DriverReq {
         cmd: "verify".to_owned(),
-        foundation_ndjson: None,
-        withhold: Vec::new(),
-        lift_targets: Vec::new(),
-        lift_out_path: None,
+        base: None,
         sources: Vec::new(),
-        inline_sources: Vec::new(),
-        challenge_ndjson: None,
-        comparator_json: None,
-        oracle_oleans: Vec::new(),
-        check_withheld_equiv: false,
+        against: None,
+        candidate: Vec::new(),
         session_id: None,
         allowed_axioms: None,
         jobs: 1,
         require: Vec::new(),
         olean_roots: Vec::new(),
     };
-    cur.read_object(|k, c| match k {
-        "cmd" => {
-            req.cmd = c.read_str()?.as_str().to_owned();
-            Ok(())
+    let error = |e| format!("unsupported_format: malformed driver request JSON: {e}");
+    cur.read_object(|key, c| {
+        let key = if key == "foundation_ndjson" {
+            "base"
+        } else {
+            key
+        };
+        if !fields.insert(key.to_owned()) {
+            return Err(Error::new(ErrorCode::InvalidSyntax, c.position()));
         }
-        "base" | "foundation_ndjson" => {
-            if req_json.contains(r#""base":null"#) {
-                c.skip_value()
-            } else {
+        match key {
+            "cmd" => req.cmd = c.read_str()?.as_str().to_owned(),
+            "base" if c.peek_ws()? == b'n' => c.read_null()?,
+            "base" => {
                 let value = c.read_str()?.as_str().to_owned();
                 if value != "core" {
-                    req.foundation_ndjson = Some(value);
+                    req.base = Some(value);
                 }
-                Ok(())
             }
+            "against" => req.against = Some(c.read_str()?.as_str().to_owned()),
+            "candidate" if c.peek_ws()? == b'[' => strings(c, &mut req.candidate)?,
+            "candidate" => req.candidate.push(c.read_str()?.as_str().to_owned()),
+            "sources" => strings(c, &mut req.sources)?,
+            "allowed_axioms" => strings(c, req.allowed_axioms.insert(Vec::new()))?,
+            "require" => strings(c, &mut req.require)?,
+            "olean_roots" => strings(c, &mut roots)?,
+            "jobs" => {
+                req.jobs = usize::try_from(c.read_u64()?)
+                    .map_err(|_| Error::new(ErrorCode::InvalidSyntax, c.position()))?
+            }
+            "session_id" => req.session_id = Some(c.read_u64()?),
+            _ => c.skip_value()?,
         }
-        "withhold" => c.read_array(|c2| {
-            req.withhold.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "lift_targets" => c.read_array(|c2| {
-            req.lift_targets.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "lift_out_path" => {
-            req.lift_out_path = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "sources" => c.read_array(|c2| {
-            req.sources.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "inline_sources" => c.read_array(|c2| {
-            req.inline_sources.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "challenge_ndjson" => {
-            req.challenge_ndjson = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "comparator_json" => {
-            req.comparator_json = Some(c.read_str()?.as_str().to_owned());
-            Ok(())
-        }
-        "oracle_oleans" => c.read_array(|c2| {
-            req.oracle_oleans.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "allowed_axioms" => {
-            req.allowed_axioms = Some(Vec::new());
-            c.read_array(|c2| {
-                req.allowed_axioms
-                    .as_mut()
-                    .unwrap()
-                    .push(c2.read_str()?.as_str().to_owned());
-                Ok(())
-            })
-        }
-        "require" => c.read_array(|c2| {
-            req.require.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "jobs" => {
-            req.jobs = c.read_u64()? as usize;
-            Ok(())
-        }
-        "olean_roots" => c.read_array(|c2| {
-            req.olean_roots.push(c2.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "session_id" => {
-            req.session_id = Some(c.read_u64()?);
-            Ok(())
-        }
-        "check_withheld_equiv" => {
-            req.check_withheld_equiv = c.read_bool()?;
-            Ok(())
-        }
-        _ => c.skip_value(),
+        Ok(())
     })
-    .map_err(|se: SerError| {
-        format!(
-            "malformed driver request JSON ({:?}): {se}",
-            ErrorCode::InvalidSyntax
-        )
-    })?;
+    .map_err(error)?;
+    cur.finish().map_err(error)?;
+    let allowed: &[&str] = match req.cmd.as_str() {
+        "check" | "verify" => &[
+            "sources",
+            "session_id",
+            "allowed_axioms",
+            "require",
+            "jobs",
+            "olean_roots",
+        ],
+        "audit_claims" => &[
+            "against",
+            "candidate",
+            "session_id",
+            "allowed_axioms",
+            "require",
+            "jobs",
+            "olean_roots",
+        ],
+        "session_open" => &["base", "allowed_axioms", "jobs", "olean_roots"],
+        "session_close" => &["session_id"],
+        _ => {
+            return Err(format!(
+                "unsupported_format: unsupported command {}",
+                req.cmd
+            ));
+        }
+    };
+    if let Some(field) = fields
+        .iter()
+        .find(|k| *k != "cmd" && !allowed.contains(&k.as_str()))
+    {
+        return Err(format!(
+            "unsupported_format: unsupported field {field} for {}",
+            req.cmd
+        ));
+    }
+    req.olean_roots = roots.into_iter().map(PathBuf::from).collect();
     Ok(req)
 }

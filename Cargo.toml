@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 [workspace]
 resolver = "3"
-members = ["rust/leanker", "rust/leanker-ffi", "bench/rust"]
+members = ["rust/leanker", "rust/leanker-macros", "bench/rust"]
 
 [workspace.package]
 edition = "2024"

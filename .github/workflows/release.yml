@@ -3,7 +3,7 @@ name: Release
 
 on:
   push:
-    tags: ['v[0-9]*', 'python/v[0-9]*']
+    tags: ['v[0-9]*']
   workflow_dispatch:
 
 concurrency:
@@ -16,62 +16,42 @@ permissions:
 jobs:
   preflight:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Validate versions and tag notes
+      - name: Validate Rust versions and tag notes
+        id: version
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python - <<'PY'
-          import os
-          import re
-          import subprocess
-          import tomllib
-          from pathlib import Path
-
-          files = ["pyproject.toml", "rust/leanker/Cargo.toml", "rust/leanker-ffi/Cargo.toml"]
-          versions = [
-              tomllib.loads(Path(p).read_text())[
-                  "project" if p.endswith("pyproject.toml") else "package"
-              ]["version"]
-              for p in files
-          ]
-          assert len(set(versions)) == 1, f"version mismatch across manifests: {versions}"
-          version = versions[0]
-          if os.environ["EVENT_NAME"] == "push":
-              tag = os.environ["REF_NAME"]
-              subprocess.run(
-                  ["git", "fetch", "--no-tags", "--force", "origin", f"refs/tags/{tag}:refs/tags/{tag}"],
-                  check=True,
-              )
-              obj_type = subprocess.check_output(["git", "cat-file", "-t", f"refs/tags/{tag}"], text=True).strip()
-              assert obj_type == "tag", f"release tag {tag} must be an annotated tag, got {obj_type}"
-              tag_ver = re.sub(r"^(python/)?v", "", tag)
-              assert tag_ver == version, f"tag version {tag_ver} != manifest version {version}"
-              notes = subprocess.check_output(
-                  ["git", "for-each-ref", "--format=%(contents:subject)%0a%0a%(contents:body)", f"refs/tags/{tag}"],
-                  text=True,
-              )
-              notes = re.split(r"\n-----BEGIN (?:PGP|SSH) SIGNATURE-----", notes)[0].strip()
-              assert notes and re.search(r"(?m)^#", notes), "annotated tag notes must contain a Markdown heading"
-          else:
-              notes = "# Release rehearsal\n\nDry-run build and multi-platform smoke test; nothing is published.\n"
-          Path(os.environ["RUNNER_TEMP"], "release-notes.md").write_text(notes + "\n")
-          PY
+          set -euo pipefail
+          version=$(awk -F '"' '/^version = / { print $2; exit }' rust/leanker/Cargo.toml)
+          macro_version=$(awk -F '"' '/^version = / { print $2; exit }' rust/leanker-macros/Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.+-]+)?$ && "$version" == "$macro_version" ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [[ "$EVENT_NAME" == push ]]; then
+            [[ "$RELEASE_TAG" == "v$version" ]]
+            git fetch --no-tags --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+            [[ "$(git cat-file -t "refs/tags/$RELEASE_TAG")" == tag ]]
+            git for-each-ref --format='%(contents:subject)%0a%0a%(contents:body)' "refs/tags/$RELEASE_TAG" \
+              | awk '/^-----BEGIN (PGP|SSH) SIGNATURE-----/ {sig=1} !sig' > "$notes"
+            grep -q '^#' "$notes"
+          else
+            printf '# Release rehearsal\n\nNative build and smoke test; nothing is published.\n' > "$notes"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-notes
           path: ${{ runner.temp }}/release-notes.md
           if-no-files-found: error
 
-  wheels:
+  native:
     needs: preflight
     strategy:
       fail-fast: false
@@ -86,125 +66,59 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.preflight.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
           key: release-${{ matrix.target }}
-      # Build the CLI and FFI together so the wheel backend reuses the release artifacts.
-      - run: cargo build --release --locked -p leanker-ffi -p leanker
-      - run: uv build --wheel --no-build-isolation --out-dir dist
-      - name: Smoke test wheel in clean environment
+      - run: cargo build --release --locked -p leanker --bins --target ${{ matrix.target }}
+      - name: Smoke and package both native binaries
         shell: bash
         run: |
-          venv_dir="${RUNNER_TEMP}/leanker-wheel-venv"
-          python -m venv "$venv_dir"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            vbin="$venv_dir/Scripts"
-          else
-            vbin="$venv_dir/bin"
+          set -euo pipefail
+          build="target/$TARGET/release"
+          stage="$RUNNER_TEMP/leanker-native"
+          mkdir -p "$stage" cli-dist
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          for bin in leanker lk; do
+            cp "$build/$bin$suffix" "$stage/"
+            "$stage/$bin$suffix" --help
+            [[ "$("$stage/$bin$suffix" --version)" == "$bin $VERSION" ]]
+          done
+          "$stage/leanker$suffix" check proofs/prop_id.leanker
+          "$stage/lk$suffix" audit --against proofs/prop_id.claim.ndjson proofs/prop_id.leanker
+          if "$stage/lk$suffix" audit --against proofs/prop_id.claim.ndjson proofs/prop_id.claim.ndjson; then
+            echo 'An unproved claim was accepted' >&2
+            exit 1
           fi
-          "$vbin/pip" install "$GITHUB_WORKSPACE"/dist/*.whl
-          cd "$RUNNER_TEMP"
-          "$vbin/lk" --version
-          "$vbin/python" - <<'PY'
-          import os
-          from pathlib import Path
-          import leanker as lk
-
-          ws = Path(os.environ["GITHUB_WORKSPACE"])
-          tmp = Path(os.environ["RUNNER_TEMP"])
-          assert lk.__version__ == "0.1.0"
-          spec = ws / "proofs" / "arxiv_2612_15100_spec.py"
-          proof = ws / "proofs" / "arxiv_2612_15100_proof.py"
-          ok = lk.ClaimSet(spec, proof).verify()
-          assert ok.get("ok") is True, ok
-          bad = tmp / "bad_candidate.py"
-          bad.write_text("import leanker as lk\n@lk.axiom\ndef bad() -> lk.Proof:\n    ...\n")
-          rejected = lk.ClaimSet(spec, bad).verify()
-          assert rejected.get("ok") is False, rejected
-          PY
-          "$vbin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
-      - name: Package standalone CLI binaries
-        shell: bash
-        run: |
-          mkdir -p cli-dist
-          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            7z a "cli-dist/leanker-$version-${{ matrix.target }}.zip" target/release/leanker.exe target/release/lk.exe LICENSE README.md
+          cp LICENSE README.md "$stage/"
+          output="$PWD/cli-dist/leanker-$VERSION-$TARGET"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            (cd "$stage" && 7z a "$output.zip" leanker.exe lk.exe LICENSE README.md)
           else
-            tar -czf "cli-dist/leanker-$version-${{ matrix.target }}.tar.gz" -C target/release leanker lk -C "$GITHUB_WORKSPACE" LICENSE README.md
+            tar -czf "$output.tar.gz" -C "$stage" leanker lk LICENSE README.md
           fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.target }}
-          path: dist/*.whl
-          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
           path: cli-dist/*
           if-no-files-found: error
 
-  sdist:
-    needs: preflight
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: release-sdist-ubuntu-24.04
-      - run: uv build --sdist --out-dir dist
-      - name: Rehearse standalone sdist installation outside checkout
-        shell: bash
-        run: |
-          mkdir -p "${RUNNER_TEMP}/sdist-rehearsal"
-          cp dist/*.tar.gz "${RUNNER_TEMP}/sdist-rehearsal/"
-          cd "${RUNNER_TEMP}/sdist-rehearsal"
-          python -m venv .venv
-          .venv/bin/pip install ./*.tar.gz
-          .venv/bin/lk --version
-          .venv/bin/python -m unittest discover -s "$GITHUB_WORKSPACE/python/tests" -v
-      - uses: actions/upload-artifact@v4
-        with:
-          name: python-sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
   publish:
-    needs: [preflight, wheels, sdist]
+    needs: [preflight, native]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheel-*
-          path: release-assets
-          merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
           pattern: cli-*
@@ -212,40 +126,15 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@v4
         with:
-          name: python-sdist
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
           name: release-notes
           path: ${{ runner.temp }}/notes
-      - name: Generate SHA-256 checksums and publish GitHub Release
+      - name: Checksum and publish the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           git fetch --no-tags --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           (cd release-assets && sha256sum -- * > SHA256SUMS.txt)
-          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "$RELEASE_TAG" --notes-file "${RUNNER_TEMP}/notes/release-notes.md"
-
-  pypi:
-    needs: [preflight, wheels, sdist, publish]
-    if: github.event_name == 'push' && vars.PYPI_PUBLISH == 'true'
-    runs-on: ubuntu-24.04
-    environment: pypi
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheel-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        with:
-          name: python-sdist
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          skip-existing: true
+          gh release create "$RELEASE_TAG" release-assets/* --verify-tag --title "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes/release-notes.md"

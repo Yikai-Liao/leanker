@@ -15,85 +15,81 @@ pub struct DeclFootprint {
     pub has_unsafe: bool,
     /// Whether the todo axiom is reachable.
     pub has_todo: bool,
+    /// Whether a reachable declaration lacks a required body.
+    pub incomplete: bool,
 }
 
 /// Collects the unbounded declaration footprint reachable from expression roots.
+/// Each expression and constant is visited at most once, in this environment only.
 pub fn collect_expr_footprint(
     env: &Environment,
     roots: &[ExprId],
     extra_bodies: &HashMap<NameId, ExprId>,
-    memo: &mut HashMap<NameId, DeclFootprint>,
 ) -> DeclFootprint {
-    fn merge(into: &mut DeclFootprint, other: DeclFootprint) {
-        into.axioms.extend(other.axioms);
-        into.has_unsafe |= other.has_unsafe;
-        into.has_todo |= other.has_todo;
-    }
-    fn expr(
-        env: &Environment,
-        id: ExprId,
-        extra: &HashMap<NameId, ExprId>,
-        memo: &mut HashMap<NameId, DeclFootprint>,
-        active: &mut HashSet<NameId>,
-        out: &mut DeclFootprint,
-    ) {
+    collect(env, roots, extra_bodies, &mut HashSet::new())
+}
+
+fn collect(
+    env: &Environment,
+    roots: &[ExprId],
+    extra_bodies: &HashMap<NameId, ExprId>,
+    seen: &mut HashSet<ExprId>,
+) -> DeclFootprint {
+    // Accumulate one union, not per-node partial results: recursive declaration
+    // edges neither recurse forever nor require publishing an unfinished result.
+    let mut out = DeclFootprint::default();
+    let mut constants = HashSet::new();
+    let mut pending = roots.to_vec();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if id as usize >= env.exprs.len() {
+            out.incomplete = true;
+            continue;
+        }
         match env.exprs.kind(id) {
-            ExprKind::Const(cid, _) => {
-                if let Some(found) = memo.get(&cid) {
-                    merge(out, found.clone());
-                    return;
+            ExprKind::Const(cid, _) | ExprKind::Proj(cid, _, _) => {
+                if let ExprKind::Proj(_, _, structure) = env.exprs.kind(id) {
+                    pending.push(structure);
                 }
-                if !active.insert(cid) {
-                    return;
+                if !constants.insert(cid) {
+                    continue;
                 }
-                let mut fp = DeclFootprint::default();
-                if let Some(info) = env.get(cid) {
-                    let name = format_name(&env.names, info.name);
-                    fp.has_unsafe = info.safety != Safety::Safe;
-                    fp.has_todo = name == "__lk.todoAx";
-                    if matches!(info.kind, DeclKind::Axiom) && !fp.has_todo {
-                        fp.axioms.insert(name);
-                    }
-                    expr(env, info.ty, extra, memo, active, &mut fp);
-                    match &info.kind {
-                        DeclKind::Def { value: Some(v), .. } => {
-                            expr(env, *v, extra, memo, active, &mut fp)
-                        }
-                        DeclKind::Recursor { rules, .. } => {
-                            for rule in rules {
-                                expr(env, rule.rhs, extra, memo, active, &mut fp);
-                            }
-                        }
-                        _ => {}
-                    }
-                    if let Some(body) = extra.get(&cid) {
-                        expr(env, *body, extra, memo, active, &mut fp);
-                    }
+                let Some(info) = env.get(cid) else {
+                    out.incomplete = true;
+                    continue;
+                };
+                let name = format_name(&env.names, info.name);
+                out.has_unsafe |= info.safety != Safety::Safe;
+                if name == "__lk.todoAx" {
+                    out.has_todo = true;
+                } else if matches!(info.kind, DeclKind::Axiom) {
+                    out.axioms.insert(name);
                 }
-                active.remove(&cid);
-                memo.insert(cid, fp.clone());
-                merge(out, fp);
+                pending.push(info.ty);
+                match &info.kind {
+                    DeclKind::Def { value: Some(v), .. } => pending.push(*v),
+                    DeclKind::Recursor { rules, .. } => {
+                        pending.extend(rules.iter().map(|rule| rule.rhs));
+                    }
+                    _ => {}
+                }
+                if let Some(&body) = extra_bodies.get(&cid) {
+                    pending.push(body);
+                } else if matches!(
+                    info.kind,
+                    DeclKind::Theorem | DeclKind::Opaque | DeclKind::Def { value: None, .. }
+                ) {
+                    out.incomplete = true;
+                }
             }
-            ExprKind::App(a, b) => {
-                expr(env, a, extra, memo, active, out);
-                expr(env, b, extra, memo, active, out);
+            ExprKind::App(a, b) | ExprKind::Lam(_, _, a, b) | ExprKind::Pi(_, _, a, b) => {
+                pending.extend([a, b]);
             }
-            ExprKind::Lam(_, _, a, b) | ExprKind::Pi(_, _, a, b) => {
-                expr(env, a, extra, memo, active, out);
-                expr(env, b, extra, memo, active, out);
-            }
-            ExprKind::Let(_, a, b, c) => {
-                expr(env, a, extra, memo, active, out);
-                expr(env, b, extra, memo, active, out);
-                expr(env, c, extra, memo, active, out);
-            }
+            ExprKind::Let(_, a, b, c) => pending.extend([a, b, c]),
             _ => {}
         }
-    }
-    let mut out = DeclFootprint::default();
-    let mut active = HashSet::new();
-    for &root in roots {
-        expr(env, root, extra_bodies, memo, &mut active, &mut out);
     }
     out
 }
@@ -103,6 +99,24 @@ mod tests {
     use super::*;
     use crate::syntax::theory::{ConstantInfo, DeclKind};
     use crate::syntax::{LEVEL_ZERO, intern_dotted_name};
+
+    #[test]
+    fn shared_application_dag_visits_each_expression_once() {
+        let mut env = Environment::new();
+        let leaf = env.exprs.mk_bvar(0);
+        let add = env.exprs.mk_bvar(1);
+        let mut root = leaf;
+        for _ in 0..30 {
+            let lhs = env.exprs.mk_app(add, root);
+            root = env.exprs.mk_app(lhs, root);
+        }
+        let mut seen = HashSet::new();
+        assert_eq!(
+            collect(&env, &[root, leaf], &HashMap::new(), &mut seen),
+            DeclFootprint::default()
+        );
+        assert_eq!(seen.len(), 62);
+    }
 
     #[test]
     fn footprint_reaches_axiom_beyond_29_bit_mask() {
@@ -124,8 +138,7 @@ mod tests {
             axiom_ids.push(id);
         }
         let proof = env.exprs.mk_const(&env.levels, axiom_ids[32], &[]);
-        let mut memo = HashMap::new();
-        let footprint = collect_expr_footprint(&env, &[proof], &HashMap::new(), &mut memo);
+        let footprint = collect_expr_footprint(&env, &[proof], &HashMap::new());
         assert_eq!(footprint.axioms.into_iter().collect::<Vec<_>>(), ["Ax32"]);
         assert!(!footprint.has_unsafe);
         assert!(!footprint.has_todo);

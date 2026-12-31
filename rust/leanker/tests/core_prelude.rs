@@ -166,23 +166,91 @@ fn core_prelude_is_zero_axiom_and_admits_core_theorems() {
     let theorem = id(&mut env, "test_not");
     add_theorem_checked(&mut env, theorem, vec![], not_ty, not_proof).unwrap();
 
-    for source in [
-        "@lk.theorem\ndef weaken(x: lk.Nat) -> lk.Proof:\n    lk.given(h=(x <= 254))\n    lk.ensures(x <= 255)\n    return lk.qed()\n",
-        "@lk.theorem\ndef increment(x: lk.Nat) -> lk.Proof:\n    lk.given(h=(x <= 254))\n    lk.ensures(x + 1 <= 255)\n    return lk.qed()\n",
-        "@lk.theorem\ndef max_ground() -> lk.Proof:\n    lk.ensures(254 <= 18446744073709551615)\n    return lk.decide()\n",
-        "@lk.theorem\ndef pow_five() -> lk.Proof:\n    lk.ensures(2 ** 5 == 32)\n    return lk.qed()\n",
-        "@lk.theorem\ndef pow_compare() -> lk.Proof:\n    lk.ensures(3 * 5 + 4 < 2 ** 5)\n    return lk.qed()\n",
-        "@lk.theorem\ndef pow_compare_large() -> lk.Proof:\n    lk.ensures(3 * (5 + 1) + 2 ** 3 < 2 ** (3 + 5))\n    return lk.qed()\n",
-        "@lk.theorem\ndef le_four_five() -> lk.Proof:\n    lk.ensures(4 <= 5)\n    return lk.qed()\n",
-        "@lk.theorem\ndef le_five_five() -> lk.Proof:\n    lk.ensures(5 <= 5)\n    return lk.qed()\n",
-    ] {
-        leanker::lang::compile_module(&mut env, source).expect("computable Nat order theorem");
+    check_nat_order(&mut env, nat, eq);
+}
+
+fn check_nat_order(env: &mut leanker::Environment, nat: u32, eq: u32) {
+    use leanker::solve::{HypEntry, prove_decide, prove_omega};
+    use leanker::syntax::NatLit;
+    let [le, lt, add, mul, pow] =
+        ["Nat.le", "Nat.lt", "Nat.add", "Nat.mul", "Nat.pow"].map(|name| c(env, name, &[]));
+    let [
+        one,
+        two,
+        three,
+        four,
+        five,
+        nineteen,
+        thirty_two,
+        bound,
+        upper,
+        max,
+    ] = [1, 2, 3, 4, 5, 19, 32, 254, 255, u64::MAX].map(|n| env.exprs.intern_nat(NatLit::Small(n)));
+    let app = |env: &mut leanker::Environment, op, a, b| env.exprs.mk_app_many(op, &[a, b]);
+    for (name, increment) in [("weaken", false), ("increment", true)] {
+        let x = env.exprs.mk_bvar(0);
+        let hyp = app(env, le, x, bound);
+        let x = env.exprs.mk_bvar(1);
+        let lhs = if increment { app(env, add, x, one) } else { x };
+        let goal = app(env, le, lhs, upper);
+        let proof = env.with_scoped_tc(|tc| {
+            tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+            tc.push_binder_open(nat, None);
+            let open_hyp = tc.open_bvars(hyp);
+            tc.push_binder_open(open_hyp, None);
+            let shifted = tc.tc.exprs.lift_loose_bvars(hyp, 0, 1);
+            let h = tc.tc.exprs.mk_bvar(0);
+            let hyps = [HypEntry {
+                name: None,
+                expr: h,
+                ty: shifted,
+            }];
+            let proof = prove_decide(tc, &hyps, goal).or_else(|_| prove_omega(tc, goal, &hyps));
+            tc.pop_binder();
+            tc.pop_binder();
+            proof.unwrap_or_else(|err| panic!("{name}: {err}"))
+        });
+        let ty = env.exprs.mk_pi(0, BinderInfo::Default, hyp, goal);
+        let ty = env.exprs.mk_pi(0, BinderInfo::Default, nat, ty);
+        let proof = env.exprs.mk_lam(0, BinderInfo::Default, hyp, proof);
+        let proof = env.exprs.mk_lam(0, BinderInfo::Default, nat, proof);
+        let name = id(env, name);
+        add_theorem_checked(env, name, vec![], ty, proof).unwrap();
     }
-    assert!(
-        leanker::lang::compile_module(
-            &mut env,
-            "@lk.theorem\ndef false_lt() -> lk.Proof:\n    lk.ensures(32 < 19)\n    return lk.qed()\n",
-        )
-        .is_err()
-    );
+    let two_to_five = app(env, pow, two, five);
+    let product = app(env, mul, three, five);
+    let compare_lhs = app(env, add, product, four);
+    let sum = app(env, add, five, one);
+    let product = app(env, mul, three, sum);
+    let two_to_three = app(env, pow, two, three);
+    let large_lhs = app(env, add, product, two_to_three);
+    let exponent = app(env, add, three, five);
+    let large_rhs = app(env, pow, two, exponent);
+    for (name, goal) in [
+        ("max_ground", app(env, le, bound, max)),
+        (
+            "pow_five",
+            env.exprs.mk_app_many(eq, &[nat, two_to_five, thirty_two]),
+        ),
+        ("pow_compare", app(env, lt, compare_lhs, two_to_five)),
+        ("pow_compare_large", app(env, lt, large_lhs, large_rhs)),
+        ("le_four_five", app(env, le, four, five)),
+        ("le_five_five", app(env, le, five, five)),
+    ] {
+        let proof = env
+            .with_scoped_tc(|tc| {
+                tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+                prove_decide(tc, &[], goal).or_else(|_| prove_omega(tc, goal, &[]))
+            })
+            .unwrap_or_else(|err| panic!("{name}: {err}"));
+        let name = id(env, name);
+        add_theorem_checked(env, name, vec![], goal, proof).unwrap();
+    }
+    let rejected = app(env, lt, thirty_two, nineteen);
+    env.with_scoped_tc(|tc| {
+        tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+        assert!(prove_decide(tc, &[], rejected).is_err());
+        assert!(prove_omega(tc, rejected, &[]).is_err());
+    });
+    assert!(env.axiom_names().is_empty());
 }

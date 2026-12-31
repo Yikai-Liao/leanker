@@ -1,84 +1,44 @@
 # Getting started
 
-Install and check the package:
+Install the two binaries from a [native release](../../RELEASING.md), or build them from a checkout:
 
 ```sh
-python -m pip install leanker
-python -c "import leanker as lk; print(lk.__version__)"
+cargo install --locked --path rust/leanker --bins
 lk --version
+leanker --version
 ```
 
-Wheels include the native library. No Rust or Lean installation is required.
+## Check and audit proof artifacts
 
-## 1. Check and audit exports
+`lk` accepts Lean `.olean` modules, packed `.leanker` frames, and Lean export NDJSON:
 
-The Python API checks standalone `.leanker`, `.ndjson`, and `.olean` inputs:
-
-```python
-import leanker as lk
-
-lk.check(["export.leanker"])
-lk.verify(
-    ["export.leanker"],
-    jobs=2,
-    allowed_axioms=[],
-    require=["Main"],
-)
-lk.ClaimSet(
-    "prop_id.claim.ndjson",
-    "prop_id.leanker",
-    require=["PropId"],
-).verify()
+```sh
+lk check proofs/prop_id.leanker
+lk verify --jobs 2 --require PropId proofs/prop_id.leanker
+lk audit --against proofs/prop_id.claim.ndjson --require PropId proofs/prop_id.leanker
 ```
 
-Equivalent CLI commands are `lk check export.leanker` and `lk verify export.leanker --jobs 2 --require Main` when no axioms are allowed. To whitelist an axiom, add `--allow-axioms Ax`, for example `lk verify export.leanker --allow-axioms Ax --require Main`. Run `lk --help` for exact option syntax.
+An audit pins the independently supplied reference, and by default allows no axioms in the candidate. Omit `--require` to infer a nonempty set of proposition-signature and theorem goals from the reference only. Use `--allow-axioms Ax` to permit a reference-pinned assumption. For `.olean` dependencies, supply `--olean-root DIR` as needed. See [checked claims](../design/checked-claims.md) for policy details.
 
-## 2. Author and falsify a theorem
+The default Rust feature `engine` also exposes `leanker::ClaimSet`, `leanker::check_path_auto`, and `leanker::driver::run_json_cmd`. Named JSON sessions can be reused within one process, not across CLI invocations. See the [conformance specification](../../conformance/semantics.md#5-claim-audits-and-driver-error-classification) for error codes and isolation guarantees.
 
-A Python theorem module is also executable Python. False finite bounds raise a replayable `CounterexampleError`.
+## Add Rust contracts
 
-```python
-import leanker as lk
+Use `default-features = false` for the dependency-free `no_std` Rust surface. The example assumes your crate depends on `leanker` and mounts its detached predicates (an empty module is sufficient for this inline-only example):
 
-class Probe(lk.Struct):
-    cell: lk.Nat
-    word: lk.Nat
+```rust
+use leanker as lk;
+lk::specs!(inline);
 
-def bound(w: lk.Nat) -> lk.Nat:
-    return 3 * w + 4
-
-@lk.theorem
-def bound_at_five() -> lk.Proof:
-    lk.ensures(bound(5) < 2**6)
-    return lk.calc(
-        bound(5),
-        ("==", 19, lk.decide()),
-        ("<", 2**5, lk.decide()),
-        ("<=", 2**6, lk.decide()),
-    )
-
-try:
-    lk.ensures(lk.forall(bound(w) < 20 for w in lk.Nat))
-except lk.CounterexampleError as error:
-    print(error.counterexample)  # {'w': 6}
-
-# The real ClaimSet API pairs a claim/spec export with a proof export.
-lk.ClaimSet(
-    "proofs/prop_id.claim.ndjson",  # spec/claim export
-    "proofs/prop_id.leanker",       # proof export
-).verify(allowed_axioms=[])
+#[lk::requires(x < u8::MAX)]
+#[lk::ensures(|res| *res == old(x) + 1)]
+fn advance(x: u8) -> u8 {
+    x + 1
+}
 ```
 
-The theorem compiler and proof helpers are described in the runnable examples in `proofs/`; standalone exports remain independently checkable.
+Choose contract activation with `lk::specs!` at crate root. `lk::specs!()` mounts `src/specs/mod.rs` and runs detached contracts only in that crate's test builds; `lk::specs!(pub)` makes that module public. To run detached contracts in normal builds too, use `lk::specs!(runtime)` (or `lk::specs!(pub, runtime)`) and declare a `runtime-contracts` feature in your crate that forwards to `leanker/runtime-contracts`. Enabling the dependency feature elsewhere in the workspace does not activate test-only detached contracts.
 
-## 3. Errors and trust boundary
+For inline predicates, `lk::specs!(inline)` needs no `src/specs/mod.rs` and activates in tests or when `leanker/runtime-contracts` is enabled. Use `lk::specs!(inline, test)` to make inline contracts test-only even if Cargo unifies features. `lk::proofs!()` mounts `src/proofs/mod.rs` for test helpers. Use `#[lk::refines(reference_function)]` to compare a return value against a reference implementation at runtime.
 
-| Error | Meaning |
-|---|---|
-| `ProofRejectedError` | A term or proof fails kernel checking |
-| `PolicyViolationError` | Verification policy is not satisfied |
-| `UnsupportedFormatError` | Input format is not supported |
-| `MissingImportError` | A required imported declaration is absent |
-| `EngineInternalError` | Unexpected engine failure |
-
-These driver categories inherit from `VerifyError` / `LeankerError`. See [conformance semantics](../../conformance/semantics.md) for the `S0..S2` trusted computing base boundary.
+These assertions check executed calls only. They do not verify Rust source, authorize removing safety guards, or tie an arbitrary claim artifact to a Rust program.

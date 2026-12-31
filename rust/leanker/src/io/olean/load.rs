@@ -244,6 +244,9 @@ pub(crate) fn load_olean_paths(
     if paths.is_empty() {
         return Err(kerr("no .olean files provided"));
     }
+    for p in paths {
+        validate_olean_path(p)?;
+    }
     let norm_paths: Vec<PathBuf> = paths.iter().map(|p| normalize_base_olean(p)).collect();
     let roots = discover_olean_roots(&norm_paths, extra_roots);
 
@@ -380,6 +383,7 @@ pub fn decode_olean_path_decls(
     path: &Path,
     env: &mut Environment,
 ) -> Result<Vec<(ConstantInfo, Option<ExprId>)>, KernelError> {
+    validate_olean_path(path)?;
     let base = normalize_base_olean(path);
     let canon = fs::canonicalize(&base)
         .map_err(|e| kerr(format!("failed opening `{}`: {e}", base.display())))?;

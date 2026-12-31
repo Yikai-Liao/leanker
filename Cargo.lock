@@ -53,6 +53,7 @@ version = "0.1.0"
 dependencies = [
  "fearless_simd",
  "flexser",
+ "leanker-macros",
  "rayon",
  "stria",
  "tessera-order",
@@ -66,11 +67,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "leanker-ffi"
+name = "leanker-macros"
 version = "0.1.0"
-dependencies = [
- "leanker",
-]
 
 [[package]]
 name = "rayon"

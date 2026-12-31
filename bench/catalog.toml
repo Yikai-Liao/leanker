@@ -7,7 +7,7 @@ title = "leanker"
 repo = "Yikai-Liao/leanker"
 primary = "leanker"
 language = "rust"
-library_paths = ["rust/leanker"]
+library_paths = ["rust", "Cargo.toml", "Cargo.lock"]
 
 [build]
 type = "cargo"
@@ -46,19 +46,3 @@ reference = "leanker"
 unit = "ops"
 primary_display = "throughput"
 description = "Peano recursion, delta/beta/iota WHNF reduction, and definitional equality in TypeChecker."
-
-[[operations]]
-id = "lk_python_compile"
-label = "Python 3.12+ lk Frontend & Tactic Lowering"
-reference = "leanker"
-unit = "items"
-primary_display = "throughput"
-description = "Lexing, parsing, DeclSigMeta-guided lowering, certifying solvers, and kernel admission on prefix-watermark arena rollback."
-
-[[operations]]
-id = "lk_resugar_lift"
-label = "Direct-on-ExprArena DAG Resugar & Lift"
-reference = "leanker"
-unit = "items"
-primary_display = "throughput"
-description = "Single-pass DAG CSE resugaring from kernel ConstantInfo to valid Python 3.12+ lk source."

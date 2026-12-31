@@ -7,7 +7,7 @@ title = "leanker"
 repo = "Yikai-Liao/leanker"
 primary = "leanker"
 language = "rust"
-library_paths = ["rust/leanker"]
+library_paths = ["rust", "Cargo.toml", "Cargo.lock"]
 
 [build]
 type = "cargo"

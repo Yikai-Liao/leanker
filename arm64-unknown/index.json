@@ -24,21 +24,7 @@
       "axes": {
         "scale": "decls_32"
       }
-    },
-    {
-      "id": "lk_python_compile/scale=mod_8@serial",
-      "operation": "lk_python_compile",
-      "axes": {
-        "scale": "mod_8"
-      }
-    },
-    {
-      "id": "lk_resugar_lift/scale=decls_16@serial",
-      "operation": "lk_resugar_lift",
-      "axes": {
-        "scale": "decls_16"
-      }
     }
   ],
-  "updated_at": "2026-12-25T06:04:09.008Z"
+  "updated_at": "2026-12-31T13:50:43.455Z"
 }

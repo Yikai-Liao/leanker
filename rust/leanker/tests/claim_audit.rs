@@ -125,17 +125,7 @@ fn policy_names_do_not_collapse_distinct_lean_names() {
 }
 
 #[test]
-fn challenge_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
-    use leanker::io::cone::load_ndjson_cone;
-    use leanker::io::equiv::{ComparatorConfig, audit_against_challenge_ndjson};
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("claim-policy-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let write = |name: &str, body: String| {
-        let p = dir.join(name);
-        std::fs::write(&p, body).unwrap();
-        p
-    };
+fn claim_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
     let ab_names = r#"{"in":1,"str":{"pre":0,"str":"A"}}
 {"in":2,"str":{"pre":1,"str":"B"}}
 {"in":3,"str":{"pre":0,"str":"A.B"}}
@@ -146,37 +136,23 @@ fn challenge_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
 {"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
 {"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
 "#;
-    let oracle_ab = write(
-        "oracle_ab.ndjson",
-        format!(
-            r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
+    let oracle_ab = format!(
+        r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
 {{"axiom":{{"name":4,"type":4}}}}"#
-        ),
     );
-    let spoof_ab = write(
-        "spoof_ab.ndjson",
-        format!(
-            r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
+    let spoof_ab = format!(
+        r#"{ab_names}{{"axiom":{{"name":2,"type":0}}}}
 {{"axiom":{{"name":3,"type":4}}}}
 {{"ie":5,"const":{{"name":3,"us":[]}}}}
 {{"thm":{{"name":4,"type":4,"value":5}}}}"#
-        ),
     );
-    let cfg_ab = ComparatorConfig {
-        theorem_names: vec!["PropId".into()],
-        permitted_axioms: vec!["A.B".into()],
-        ..Default::default()
+    let opts_ab = CheckOptions {
+        allowed_axioms: Some(vec!["A.B".into()]),
+        required_constants: vec!["PropId".into()],
+        ..CheckOptions::default()
     };
-    let mut loaded_spoof = load_ndjson_cone(&spoof_ab, &[], None, false).unwrap();
-    let rep = audit_against_challenge_ndjson(&oracle_ab, &mut loaded_spoof, &cfg_ab).unwrap();
-    assert!(
-        !rep.ok
-            && rep
-                .violations
-                .iter()
-                .any(|v| v.contains("unpermitted axiom")),
-        "{rep:?}"
-    );
+    let claims_ab = ClaimSet::from_bytes(oracle_ab.as_bytes(), &opts_ab).unwrap();
+    claims_ab.check_bytes(spoof_ab.as_bytes()).unwrap_err();
 
     let math_doc = r#"{"in":1,"str":{"pre":0,"str":"Math"}}
 {"in":2,"str":{"pre":1,"str":"1"}}
@@ -190,50 +166,18 @@ fn challenge_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
 {"axiom":{"name":2,"type":4}}
 {"ie":5,"const":{"name":2,"us":[]}}
 "#;
-    let oracle_m = write(
-        "oracle_math.ndjson",
-        format!(r#"{math_doc}{{"axiom":{{"name":4,"type":4}}}}"#),
+    let oracle_m = format!(r#"{math_doc}{{"axiom":{{"name":4,"type":4}}}}"#);
+    let cand_m = format!(
+        r#"{math_doc}{{"thm":{{"name":3,"type":4,"value":5}}}}
+{{"thm":{{"name":4,"type":4,"value":5}}}}"#
     );
-    let cand_m = write(
-        "cand_math.ndjson",
-        format!(r#"{math_doc}{{"thm":{{"name":4,"type":4,"value":5}}}}"#),
-    );
-    let cfg_m = ComparatorConfig {
-        theorem_names: vec!["PropId".into()],
-        permitted_axioms: vec!["Math.1".into()],
-        ..Default::default()
+    let opts_m = CheckOptions {
+        allowed_axioms: Some(vec!["Math.1".into()]),
+        required_constants: vec!["PropId".into()],
+        ..CheckOptions::default()
     };
-    let mut loaded_m = load_ndjson_cone(&cand_m, &[], None, false).unwrap();
-    let rep_m = audit_against_challenge_ndjson(&oracle_m, &mut loaded_m, &cfg_m).unwrap();
-    assert!(rep_m.ok, "{rep_m:?}");
-    assert_eq!(rep_m.axiom_footprints["PropId"], ["Math.1"]);
-
-    let sibling_cone = write(
-        "sibling_cone.ndjson",
-        r#"{"in":1,"str":{"pre":0,"str":"Math"}}
-{"in":2,"str":{"pre":1,"str":"1"}}
-{"in":3,"num":{"pre":1,"i":1}}
-{"ie":0,"sort":0}
-{"ie":1,"bvar":0}
-{"ie":2,"bvar":1}
-{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
-{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
-{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
-{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
-{"thm":{"name":2,"type":4,"value":6}}
-{"ie":7,"const":{"name":2,"us":[]}}
-{"thm":{"name":3,"type":4,"value":7}}
-"#
-        .into(),
-    );
-    let sliced = load_ndjson_cone(&sibling_cone, &["Math.1".into()], Some(&[]), false).unwrap();
-    let policy_cone =
-        load_ndjson_cone(&sibling_cone, &[], Some(&["Math.1".into()]), false).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(sliced.extracted.len(), 1);
-    assert_eq!(sliced.env.len(), 1);
-    assert!(policy_cone.extracted.is_empty());
-    assert_eq!(policy_cone.env.len(), 1);
+    let claims_m = ClaimSet::from_bytes(oracle_m.as_bytes(), &opts_m).unwrap();
+    claims_m.check_bytes(cand_m.as_bytes()).unwrap();
 }
 
 #[test]

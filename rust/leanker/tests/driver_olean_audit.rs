@@ -6,13 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use leanker::driver::run_json_cmd;
-use leanker::io::cone::{AXIOM_OVERFLOW_BIT, ExtractedDecl, load_ndjson_cone};
-use leanker::io::equiv::{
-    ComparatorConfig, audit_against_challenge_ndjson, audit_strict_olean_equivalence,
-};
 use leanker::io::olean::{check_olean_paths, decode_olean_path_decls};
-use leanker::syntax::intern_dotted_name;
-use leanker::{DeclKind, Environment, add_decl_checked, add_theorem_checked};
+use leanker::{CheckOptions, ClaimSet, Environment, check_ndjson};
 
 const OBJECT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -215,88 +210,21 @@ fn claims_reject_changed_statement_context_and_axiom_type() {
 }
 
 #[test]
-fn ndjson_cone_checks_statement_kind_and_footprint() {
+fn importer_and_driver_check_the_proof_body_of_a_valid_proposition() {
     let scratch = Scratch::new();
-    let good = scratch.write(
-        "good.ndjson",
-        format!(r#"{TERMS}{{"thm":{{"name":2,"type":4,"value":6}}}}"#),
-    );
-    let bad_type = scratch.write(
-        "type.ndjson",
-        format!(r#"{TERMS}{{"thm":{{"name":2,"type":7,"value":8}}}}"#),
-    );
-    let bad_kind = scratch.write(
-        "kind.ndjson",
-        format!(r#"{TERMS}{{"axiom":{{"name":2,"type":4}}}}"#),
-    );
-    let axiom = scratch.write(
-        "footprint.ndjson",
-        format!(
-            r#"{TERMS}{{"axiom":{{"name":1,"type":4}}}}
-{{"ie":9,"const":{{"name":1,"us":[]}}}}
-{{"thm":{{"name":2,"type":4,"value":9}}}}"#
-        ),
-    );
     let mismatched = scratch.write("binary.ndjson", std::fs::read(OBJECT).unwrap());
     reject(
         &format!(r#"{{"cmd":"verify","sources":[{mismatched:?}]}}"#),
         "unsupported_format",
     );
-    let cfg = ComparatorConfig {
-        theorem_names: vec!["PropId".into()],
-        ..Default::default()
-    };
-    for (path, accepted) in [
-        (good, true),
-        (bad_type, false),
-        (bad_kind, false),
-        (axiom.clone(), false),
-    ] {
-        let mut loaded = load_ndjson_cone(Path::new(&path), &[], None, false).unwrap();
-        let report = audit_against_challenge_ndjson(Path::new(CLAIM), &mut loaded, &cfg).unwrap();
-        assert_eq!(report.ok, accepted, "{path}: {report:?}");
-        if accepted {
-            let mut untracked =
-                load_ndjson_cone(Path::new(&path), &[], Some(&cfg.theorem_names), false).unwrap();
-            let report =
-                audit_against_challenge_ndjson(Path::new(CLAIM), &mut untracked, &cfg).unwrap();
-            assert!(
-                !report.ok
-                    && report
-                        .violations
-                        .iter()
-                        .any(|v| v.contains("footprint missing"))
-            );
-        }
-    }
-    let pinned = ComparatorConfig {
-        permitted_axioms: vec!["Aux".into()],
-        ..cfg
-    };
-    let mut loaded = load_ndjson_cone(Path::new(&axiom), &[], None, false).unwrap();
-    for (ty, accepted) in [(4, true), (7, false)] {
-        let reference = scratch.write(
-            "reference.ndjson",
-            format!(
-                r#"{TERMS}{{"axiom":{{"name":1,"type":{ty}}}}}
-{{"axiom":{{"name":2,"type":4}}}}"#
-            ),
-        );
-        let report =
-            audit_against_challenge_ndjson(Path::new(&reference), &mut loaded, &pinned).unwrap();
-        assert_eq!(report.ok, accepted, "{report:?}");
-    }
-}
 
-#[test]
-fn cone_and_driver_check_the_proof_body_of_a_valid_proposition() {
     let bad = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/support/ill_typed.ndjson"
     );
-    let error = load_ndjson_cone(Path::new(bad), &[], None, false)
-        .err()
-        .expect("ill-typed proof admitted");
+    let bad_bytes = std::fs::read(bad).unwrap();
+    let error =
+        check_ndjson(&bad_bytes, &CheckOptions::default()).expect_err("ill-typed proof admitted");
     let mismatch = "body type does not match declared signature";
     assert!(error.to_string().contains(mismatch), "{error}");
     let verify = |path: &str| format!(r#"{{"cmd":"verify","sources":[{path:?}]}}"#);
@@ -306,17 +234,15 @@ fn cone_and_driver_check_the_proof_body_of_a_valid_proposition() {
         "{result}"
     );
 
-    // Extend the same term table with the proof's actual proposition; keep value 4.
-    let good = include_str!("support/ill_typed.ndjson").replace(
+    let good_text = include_str!("support/ill_typed.ndjson").replace(
         r#"{"thm":{"name":1,"type":2,"value":4}}"#,
         r#"{"ie":5,"bvar":1}
 {"ie":6,"forallE":{"name":0,"type":1,"body":5,"binderInfo":"default"}}
 {"ie":7,"forallE":{"name":0,"type":0,"body":6,"binderInfo":"default"}}
 {"thm":{"name":1,"type":7,"value":4}}"#,
     );
-    let scratch = Scratch::new();
-    let good = scratch.write("well_typed.ndjson", good);
-    load_ndjson_cone(Path::new(&good), &[], None, false).unwrap();
+    check_ndjson(good_text.as_bytes(), &CheckOptions::default()).unwrap();
+    let good = scratch.write("well_typed.ndjson", good_text);
     success(&verify(&good));
 }
 
@@ -353,266 +279,120 @@ fn explicit_olean_parts_need_their_predecessors() {
     );
     missing(&private);
     success(&verify(&public));
-    // A requested companion that exists must be decoded, not just checked for existence.
     scratch.write("Proof.olean.server", b"not a Lean archive");
     reject(&verify(&server), "unsupported_format");
 }
 
 #[test]
-fn cone_exact_footprints_survive_record_order_and_multiple_words() {
-    let scratch = Scratch::new();
+fn importer_rejects_forward_references_and_checks_multi_word_axiom_whitelists() {
     let p = r#"{"axiom":{"name":1,"type":4}}"#;
     let p_ref = r#"{"const":{"name":1,"us":[]},"ie":9}"#;
     let names = TERMS.replace("\"Aux\"", "\"P\"");
+    let mut all_allowed = vec!["P".to_owned()];
     let mut prefix = names.clone();
     for i in 3..69 {
-        writeln!(
-            prefix,
-            r#"{{"in":{i},"str":{{"pre":0,"str":"Unused{i}"}}}}"#
-        )
-        .unwrap();
+        let name = format!("Unused{i}");
+        writeln!(prefix, r#"{{"in":{i},"str":{{"pre":0,"str":"{name}"}}}}"#).unwrap();
         writeln!(prefix, r#"{{"axiom":{{"name":{i},"type":0}}}}"#).unwrap();
+        all_allowed.push(name);
     }
-    let oracle = scratch.write(
-        "oracle.ndjson",
-        format!("{names}{p}\n{}", r#"{"axiom":{"name":2,"type":4}}"#),
-    );
-    let mut cfg = ComparatorConfig {
-        theorem_names: vec!["PropId".into()],
-        ..Default::default()
-    };
+    let oracle = format!("{names}{p}\n{}", r#"{"axiom":{"name":2,"type":4}}"#);
     for (first, second) in [(p_ref, p), (p, p_ref)] {
-        let candidate = scratch.write(
-            "ordered.ndjson",
-            format!(
-                r#"{prefix}{first}
+        let candidate = format!(
+            r#"{prefix}{first}
 {second}
 {{"ie":10,"letE":{{"name":0,"type":4,"value":9,"body":1}}}}
 {{"thm":{{"name":2,"type":4,"value":10}}}}"#
-            ),
         );
-        let mut loaded = load_ndjson_cone(Path::new(&candidate), &[], None, false).unwrap();
-        assert_eq!(loaded.axiom_names.len(), 67);
-        let name = leanker::syntax::lookup_dotted_name(&loaded.env.names, "PropId").unwrap();
-        assert_eq!(loaded.const_axiom_masks[&name], AXIOM_OVERFLOW_BIT);
-        assert_eq!(
-            loaded.exact_axioms(name).unwrap().collect::<Vec<_>>(),
-            ["P"]
-        );
-        cfg.permitted_axioms.clear();
-        let report = audit_against_challenge_ndjson(Path::new(&oracle), &mut loaded, &cfg).unwrap();
-        assert!(
-            !report.ok
-                && report
-                    .violations
-                    .iter()
-                    .any(|v| v.contains("unpermitted axiom `P`")),
-            "{report:?}"
-        );
-        cfg.permitted_axioms.push("P".into());
-        let report = audit_against_challenge_ndjson(Path::new(&oracle), &mut loaded, &cfg).unwrap();
-        assert!(report.ok, "{report:?}");
-        assert_eq!(report.axiom_footprints["PropId"], ["P"]);
-    }
-    let forward = scratch.write(
-        "forward.ndjson",
-        format!(
-            r#"{names}{p_ref}
-{{"thm":{{"name":2,"type":4,"value":9}}}}
-{p}"#
-        ),
-    );
-    let error = load_ndjson_cone(Path::new(&forward), &[], None, false)
-        .err()
-        .unwrap();
-    assert!(
-        error.to_string().contains("unknown constant `P`"),
-        "{error}"
-    );
-}
-
-#[test]
-fn definition_only_audits_check_kind_safety_and_exact_footprints() {
-    let scratch = Scratch::new();
-    let header = r#"{"in":1,"str":{"pre":0,"str":"A"}}
-{"in":2,"str":{"pre":0,"str":"D"}}
-{"ie":0,"sort":0}
-{"axiom":{"name":1,"type":0}}
-{"ie":1,"const":{"name":1,"us":[]}}
-"#;
-    let definition = scratch.write(
-        "definition.ndjson",
-        format!(r#"{header}{{"def":{{"name":2,"type":0,"value":1}}}}"#),
-    );
-    let axiom = scratch.write(
-        "axiom.ndjson",
-        format!(r#"{header}{{"axiom":{{"name":2,"type":0}}}}"#),
-    );
-    let partial = scratch.write(
-        "partial.ndjson",
-        format!(r#"{header}{{"def":{{"name":2,"type":0,"value":1,"safety":"partial"}}}}"#),
-    );
-    let mut cfg = ComparatorConfig {
-        definition_names: vec!["D".into()],
-        ..Default::default()
-    };
-    for path in [&axiom, &partial] {
-        for (oracle, candidate) in [(path, path), (path, &definition), (&definition, path)] {
-            let mut loaded = load_ndjson_cone(Path::new(candidate), &[], None, false).unwrap();
-            let report =
-                audit_against_challenge_ndjson(Path::new(oracle), &mut loaded, &cfg).unwrap();
-            assert!(
-                !report.ok
-                    && report
-                        .violations
-                        .iter()
-                        .any(|v| v.contains("safe definitions with bodies")),
-                "{report:?}"
-            );
-        }
-    }
-    let mut loaded = load_ndjson_cone(Path::new(&definition), &[], None, false).unwrap();
-    for allowed in [false, true] {
-        if allowed {
-            cfg.permitted_axioms.push("A".into());
-        }
-        let report =
-            audit_against_challenge_ndjson(Path::new(&definition), &mut loaded, &cfg).unwrap();
-        assert_eq!(report.ok, allowed, "{report:?}");
-        assert_eq!(report.axiom_footprints["D"], ["A"]);
-        if !allowed {
-            assert!(
-                report.violations[0].contains("unpermitted axiom `A`"),
-                "{report:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn binary_equivalence_returns_body_certificates_and_rejects_mismatch() {
-    let mut env = Environment::new();
-    let mut declarations = Vec::new();
-    for (info, value) in decode_olean_path_decls(Path::new(OBJECT), &mut env).unwrap() {
-        if matches!(info.kind, DeclKind::Theorem) {
-            add_theorem_checked(
-                &mut env,
-                info.name,
-                info.level_params.clone(),
-                info.ty,
-                value.unwrap(),
-            )
-            .unwrap();
-        } else {
-            add_decl_checked(&mut env, info.clone()).unwrap();
-        }
-        declarations.push(ExtractedDecl { info, value });
-    }
-    let report =
-        audit_strict_olean_equivalence(&mut env, &[OBJECT.into()], &[], &declarations).unwrap();
-    assert!(report.ok, "{report:?}");
-    assert_eq!(report.decl_certs.len(), 2);
-    assert!(
-        report
-            .decl_certs
+        let deny_p: Vec<String> = all_allowed
             .iter()
-            .all(|c| c.type_def_eq && c.value_def_eq && c.exact_expr_id_eq)
-    );
+            .filter(|a| a.as_str() != "P")
+            .cloned()
+            .collect();
+        let err = check_ndjson(
+            candidate.as_bytes(),
+            &CheckOptions {
+                allowed_axioms: Some(deny_p),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unauthorized axiom"), "{err}");
 
-    let mut changed = declarations
-        .iter()
-        .find(|d| matches!(d.info.kind, DeclKind::Def { .. }))
-        .unwrap()
-        .clone();
-    let b0 = env.exprs.mk_bvar(0);
-    changed.value = Some(
-        env.exprs
-            .mk_pi(0, leanker::BinderInfo::Default, changed.info.ty, b0),
-    );
-    let report = audit_strict_olean_equivalence(&mut env, &[], &[changed], &declarations).unwrap();
-    assert!(
-        !report.ok && report.violations.iter().any(|m| m.contains("body differs")),
-        "{report:?}"
-    );
-
-    let mut changed = declarations
-        .iter()
-        .find(|d| matches!(d.info.kind, DeclKind::Def { .. }))
-        .unwrap()
-        .clone();
-    let level = leanker::syntax::LEVEL_ONE;
-    changed.value = Some(env.exprs.mk_sort(&env.levels, level));
-    let next = leanker::syntax::intern_level_succ(&mut env.levels, level);
-    changed.info.ty = env.exprs.mk_sort(&env.levels, next);
-    let report = audit_strict_olean_equivalence(&mut env, &[], &[changed], &declarations).unwrap();
-    assert!(
-        !report.ok && report.violations.iter().any(|m| m.contains("type differs")),
-        "{report:?}"
-    );
-}
-
-#[test]
-fn strict_olean_audit_rejects_shared_ax_or_bodiless_theorem() {
-    use leanker::{BinderInfo, ConstantInfo};
-    for axiom in [true, false] {
-        let mut env = Environment::new();
-        let (info, proof) = decode_olean_path_decls(Path::new(OBJECT), &mut env)
-            .unwrap()
-            .into_iter()
-            .find(|(info, _)| matches!(info.kind, DeclKind::Theorem))
-            .unwrap();
-        let oracle = ExtractedDecl {
-            info: info.clone(),
-            value: proof,
-        };
-        let leaf = intern_dotted_name(&mut env.names, "Leaf");
-        if axiom {
-            add_decl_checked(
-                &mut env,
-                ConstantInfo {
-                    name: leaf,
-                    kind: DeclKind::Axiom,
-                    ..info.clone()
-                },
-            )
-            .unwrap();
-        } else {
-            add_theorem_checked(
-                &mut env,
-                leaf,
-                info.level_params.clone(),
-                info.ty,
-                proof.unwrap(),
-            )
-            .unwrap();
-        }
-
-        let vars = &mut env.exprs;
-        let argument = vars.mk_bvar(0);
-        let second = vars.mk_lam(0, BinderInfo::Default, info.ty, argument);
-        let pair = vars.mk_lam(0, BinderInfo::Default, info.ty, second);
-        let mut body = vars.mk_const(&env.levels, leaf, &[]);
-        for _ in 0..30 {
-            let lhs = vars.mk_app(pair, body);
-            body = vars.mk_app(lhs, body);
-        }
-        add_theorem_checked(
-            &mut env,
-            info.name,
-            info.level_params.clone(),
-            info.ty,
-            body,
+        let rep = check_ndjson(
+            candidate.as_bytes(),
+            &CheckOptions {
+                allowed_axioms: Some(all_allowed.clone()),
+                required_constants: vec!["PropId".into()],
+                ..Default::default()
+            },
         )
         .unwrap();
-        let candidate = ExtractedDecl {
-            info,
-            value: Some(body),
-        };
-        let report =
-            audit_strict_olean_equivalence(&mut env, &[], &[oracle], &[candidate]).unwrap();
+        assert_eq!(rep.axioms.len(), 67);
+
+        let unapproved_unused = ClaimSet::from_bytes(
+            oracle.as_bytes(),
+            &CheckOptions {
+                allowed_axioms: Some(vec!["P".into()]),
+                required_constants: vec!["PropId".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(unapproved_unused.check_bytes(candidate.as_bytes()).is_err());
+    }
+    let forward = format!(
+        r#"{names}{p_ref}
+{{"thm":{{"name":2,"type":4,"value":9}}}}
+{p}"#
+    );
+    assert!(check_ndjson(forward.as_bytes(), &CheckOptions::default()).is_err());
+}
+
+#[test]
+fn pinned_context_definitions_require_matching_kind_safety_and_body() {
+    let header = format!(
+        r#"{TERMS}{{"in":3,"str":{{"pre":0,"str":"D"}}}}
+{{"axiom":{{"name":1,"type":4}}}}
+{{"ie":9,"const":{{"name":1,"us":[]}}}}"#
+    );
+    let reference = format!(
+        r#"{header}
+{{"def":{{"name":3,"type":4,"value":6,"safety":"safe"}}}}
+{{"axiom":{{"name":2,"type":4}}}}"#
+    );
+    let valid_candidate = format!(
+        r#"{header}
+{{"def":{{"name":3,"type":4,"value":6,"safety":"safe"}}}}
+{{"thm":{{"name":2,"type":4,"value":9}}}}"#
+    );
+    let claims_no_ax = ClaimSet::from_bytes(
+        reference.as_bytes(),
+        &CheckOptions {
+            allowed_axioms: Some(vec!["Aux".into()]),
+            required_constants: vec!["PropId".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    claims_no_ax
+        .check_bytes(valid_candidate.as_bytes())
+        .unwrap();
+
+    for mutated_def in [
+        r#"{"axiom":{"name":3,"type":4}}"#,
+        r#"{"opaque":{"name":3,"type":4,"value":6}}"#,
+        r#"{"def":{"name":3,"type":4,"value":6,"safety":"partial"}}"#,
+        r#"{"def":{"name":3,"type":4,"value":9,"safety":"safe"}}"#,
+    ] {
+        let bad = format!(
+            r#"{header}
+{mutated_def}
+{{"thm":{{"name":2,"type":4,"value":9}}}}"#
+        );
         assert!(
-            !report.ok && report.violations.iter().any(|m| m.contains("footprint")),
-            "{report:?}"
+            claims_no_ax.check_bytes(bad.as_bytes()).is_err(),
+            "accepted mutated pinned definition: {mutated_def}"
         );
     }
 }

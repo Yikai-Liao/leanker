@@ -7,14 +7,14 @@
 #       * S0 syntax <= 1,800 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S1 nbe    <= 1,700 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#   - Non-TCB S3 peers (io, solve, lang, polyglot, driver, perf): per-file caps and explicit legacy ratchets
+#   - Non-TCB S3 peers (io, solve, surface, driver, perf): per-file caps and explicit legacy ratchets
 #     No aggregate S3 ceiling is enforced during refactor.
 schema = 1
 phase = "refactor"
 
 [license]
 spdx = "BSD-2-Clause"
-include = ["rust/**/*.rs", "bench/rust/**/*.rs", "python/**/*.py", "proofs/**/*.py"]
+include = ["rust/**/*.rs", "bench/rust/**/*.rs"]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
@@ -93,8 +93,6 @@ io = [
   "rust/leanker/src/audit.rs",
 ]
 solve = ["rust/leanker/src/solve/**/*.rs"]
-lang = ["rust/leanker/src/lang/**/*.rs"]
-polyglot = ["rust/leanker/src/polyglot/**/*.rs"]
 surface = [
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
@@ -132,12 +130,6 @@ extensions = [".rs"]
 allow_files = ["admission.rs", "api.rs", "checker.rs", "conv.rs", "delta.rs", "infer.rs", "mod.rs", "neutral.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs", "context.rs"]
 reason = "Refactor-phase check contains the enumerated CIC judgment modules plus mod.rs."
 
-[[directory_allowlists]]
-name = "s3-polyglot-allowlist"
-dir = "rust/leanker/src/polyglot"
-extensions = [".rs"]
-allow_files = []
-reason = "Restricted source and SSA extraction with checked kernel admission."
 
 # ============================================================================
 # Mechanical Boundaries (4-Stratum DAG, Capability Sealing, Paradigm P3)
@@ -197,13 +189,13 @@ reason = "src/lib.rs is a module manifest with zero inline tests, functions, or 
 name = "b1-s0-syntax-upward-blind"
 files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs"]
 forbid_imports = [
-  '^crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:nbe|check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
   '\bTAG_FVAR\b',
-  'crate::(?:nbe|check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:nbe|check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
 reason = "The passive syntax foundation remains upward-blind while theory storage is governed by the refactor firewall."
 
@@ -211,14 +203,14 @@ reason = "The passive syntax foundation remains upward-blind while theory storag
 name = "b2-s1-nbe-policy-free-vm"
 files = ["rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_imports = [
-  '^crate::(?:check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
   '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
   '\b(?:type_of_val|val_type|is_prop|TAG_FVAR)\b',
-  'crate::(?:check|io|open|solve|lang|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
 ]
 reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theory with zero CIC typing or upward perf coupling."
 
@@ -226,12 +218,12 @@ reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theor
 name = "b3-s2-check-tcb-firewall"
 files = ["rust/leanker/src/check/**/*.rs"]
 forbid_imports = [
-  '^crate::(?:io|open|solve|lang|driver|olean|import|audit)\b',
+  '^crate::(?:io|open|solve|driver|olean|import|audit)\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
-  'crate::(?:io|open|solve|lang|driver|olean|import|audit)\b',
+  'crate::(?:io|open|solve|driver|olean|import|audit)\b',
 ]
 reason = "Refactor-phase checking retains expression, inductive, and telemetry dependencies while excluding all untrusted frontend and I/O subsystems."
 
@@ -265,7 +257,6 @@ files = [
   "rust/leanker/src/check/recursor.rs",
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
-  "rust/leanker/src/lang/**/*.rs",
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
@@ -299,7 +290,6 @@ files = [
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
-  "rust/leanker/src/lang/**/*.rs",
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
@@ -375,7 +365,6 @@ files = [
   "rust/leanker/src/induct.rs",
 ]
 forbid_imports = [
-  "crate::lang",
   "crate::surface",
   "crate::compat",
   "leanker_macros",
@@ -388,7 +377,7 @@ forbid_imports = [
   "crate::audit",
 ]
 forbid_patterns = [
-  'crate::(?:lang|solve|io|open|olean|import|driver|audit)\b',
+  'crate::(?:solve|io|open|olean|import|driver|audit)\b',
 ]
 reason = "Surviving flat TCB modules under migration must never depend on S3 frontend, tactics, I/O readers, or driver."
 
@@ -402,17 +391,17 @@ forbid_patterns = [
   "LFunction",
   "IsPrimitive",
 ]
-reason = "Mathematical domain constants belong in imported Lean environments and user Python proofs, never hardcoded in the Rust compiler or lifter."
+reason = "Mathematical domain constants belong in imported Lean environments and external proof artifacts, never hardcoded in the Rust engine."
 
 [[boundaries]]
 name = "no-axiom-smuggling-in-solvers-and-proofs"
-files = ["rust/leanker/src/solve/**/*.rs", "proofs/**/*.py"]
+files = ["rust/leanker/src/solve/**/*.rs"]
 forbid_patterns = ["sorryAx"]
-reason = "Certifying solvers and verified proof suites must construct genuine CIC proof terms without sorryAx."
+reason = "Certifying solvers must construct genuine CIC proof terms without sorryAx."
 
 [[boundaries]]
 name = "no-hardcoded-host-paths"
-files = ["rust/**/*.rs", "bench/rust/**/*.rs", "python/**/*.py", "proofs/**/*.py", ".github/**/*.yml"]
+files = ["rust/**/*.rs", "bench/rust/**/*.rs", ".github/**/*.yml"]
 forbid_patterns = ["/Users/", "/home/runner/work/"]
 reason = "Source code and workflows must remain host-path agnostic."
 
@@ -429,10 +418,6 @@ reason = "Crate root contains only module declarations and retained public compa
 [[max_loc]]
 name = "zero-logic-facade-cap"
 files = [
-  "rust/leanker/src/lang/mod.rs",
-  "rust/leanker/src/lang/expr_lower/mod.rs",
-  "rust/leanker/src/lang/lower/mod.rs",
-  "rust/leanker/src/lang/parser/mod.rs",
   "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/solve/ring/mod.rs",
   "rust/leanker/src/solve/linarith/mod.rs",
@@ -441,7 +426,6 @@ files = [
   "rust/leanker/src/check/mod.rs",
   "rust/leanker/src/io/mod.rs",
   "rust/leanker/src/io/prelude/mod.rs",
-  "rust/leanker/src/io/lift/mod.rs",
 ]
 max_lines = 45
 reason = "Stratum mod.rs facades hold only //! contracts, pub mod, and pub use declarations (<= 45 Production SLOC)."
@@ -471,8 +455,6 @@ reason = "Root driver, perf reporting, audit, and CLI binaries stay compact (rat
 name = "s3-modular-cap"
 files = [
   "rust/leanker/src/io/**/*.rs",
-  "rust/leanker/src/polyglot/**/*.rs",
-  "rust/leanker/src/lang/**/*.rs",
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
@@ -516,8 +498,8 @@ reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src
 [[boundaries]]
 name = "refactor-theory-and-reduction-firewall"
 files = ["rust/leanker/src/syntax/theory*.rs", "rust/leanker/src/nbe/eval.rs", "rust/leanker/src/nbe/apply.rs", "rust/leanker/src/nbe/whnf.rs", "rust/leanker/src/nbe/recursor.rs", "rust/leanker/src/nbe/derive.rs"]
-forbid_imports = ['^crate::(?:io|open|solve|lang|driver|audit|import|olean)\b']
-forbid_patterns = ['crate::(?:io|open|solve|lang|driver|audit|import|olean)\b']
+forbid_imports = ['^crate::(?:io|open|solve|driver|audit|import|olean)\b']
+forbid_patterns = ['crate::(?:io|open|solve|driver|audit|import|olean)\b']
 reason = "Migrated storage and reduction retain existing checker coupling and cannot depend on untrusted producers."
 
 [[boundaries]]

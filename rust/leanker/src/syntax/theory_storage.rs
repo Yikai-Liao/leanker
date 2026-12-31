@@ -3,7 +3,7 @@
 //! Environment construction, transactions, declaration lookup, and admission.
 
 use std::sync::Arc;
-use stria::{FlatMap, FlatSet};
+use stria::FlatSet;
 
 use crate::expr::ExprArena;
 use crate::syntax::{
@@ -12,7 +12,7 @@ use crate::syntax::{
 };
 
 use crate::syntax::theory::{
-    CachedTcHolder, ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError,
+    CachedTcHolder, ConstantInfo, DeclKind, EnvMark, Environment, KernelError,
 };
 
 impl Environment {
@@ -33,7 +33,6 @@ impl Environment {
             wk,
             const_vec: Vec::with_capacity(ccap),
             const_idx: vec![u32::MAX; (ccap * 4).max(1024)],
-            sigs: FlatMap::new(),
             axioms_used: FlatSet::new(),
             nat_verified: false,
             nat_verified_at: u32::MAX,
@@ -57,7 +56,6 @@ impl Environment {
                     wk: base.wk,
                     const_vec: Vec::with_capacity(256),
                     const_idx: vec![u32::MAX; base.names.len().max(1024)],
-                    sigs: FlatMap::new(),
                     axioms_used: FlatSet::new(),
                     nat_verified: false,
                     nat_verified_at: u32::MAX,
@@ -102,7 +100,6 @@ impl Environment {
             self.tc_saved.0 = None;
             self.sealed_plans = None;
         }
-        let _ = self.sigs.remove(&name);
         let _ = self.axioms_used.remove(&name);
     }
 
@@ -184,7 +181,6 @@ impl Environment {
                 if let Some(slot) = self.const_idx.get_mut(name as usize) {
                     *slot = u32::MAX;
                 }
-                let _ = self.sigs.remove(&name);
                 let _ = self.axioms_used.remove(&name);
                 on_remove(name);
             }
@@ -203,18 +199,6 @@ impl Environment {
         if let Some(ref mut s) = self.tc_saved.0 {
             s.reset_all(&self.levels);
         }
-    }
-
-    /// Attaches surface binder signature metadata for constant `name`.
-    pub fn set_sig_meta(&mut self, name: NameId, meta: DeclSigMeta) {
-        if !meta.params.is_empty() || !meta.val_binders.is_empty() {
-            self.sigs.insert(name, meta);
-        }
-    }
-
-    /// Looks up surface binder signature metadata for constant `name`.
-    pub fn get_sig_meta(&self, name: NameId) -> Option<&DeclSigMeta> {
-        self.sigs.get(&name)
     }
 
     /// Runs a single-threaded typechecker pass inside a transient expression overlay when sealed.

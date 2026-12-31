@@ -30,13 +30,10 @@ The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been dele
 2. **`Prop` large elimination restriction**: an inductive type `I : ... -> Prop` may eliminate into `Sort u` with `u != 0` (`Type _`) only when `I` has zero constructors (`False`), or `I` has exactly one constructor and every non-parameter field of that constructor either inhabits `Prop` or appears as an index of `I` (syntactic subsingleton criterion; e.g., `Eq`, `Acc`). Multi-constructor `Prop` inductives (`Or`) and existential wrappers carrying data (`Exists`, `PBoxNat`) cannot eliminate or project (`ExprKind::Proj`) into `Type _`.
 3. **Canonical recursor synthesis**: `induct.rs` synthesizes canonical eliminator signatures and reduction rules (`RecRule`); imported recursors whose type or iota-rules diverge from the synthesized signature are rejected.
 
-## 4. Definitional Equality, Proof Irrelevance, and Anti-Masking (`check/`, `nbe/`, `io/equiv.rs`)
+## 4. Definitional Equality and Proof Irrelevance (`check/`, `nbe/`)
 
 1. **Reduction and proof irrelevance**: `is_def_eq` decides beta, delta (respecting `Reducibility` hints and `Theorem`/`Opaque` opacity barriers), zeta (`let`), iota (recursor rules), structure eta, `Proj` reduction, `Quot.lift` (`Quot.mk`), kernel `Nat` literal arithmetic, and **proof irrelevance** (any two inhabitants `p, q : P` where `P : Prop` are definitionally equal).
 2. **Dual-tier open/closed NbE isolation**: Closed global declarations evaluate in `Tier 0` (`OPEN_BIT == 0`), while binder-opened local variables and tentative inductive block constants route at birth to `Tier 1` (`OPEN_BIT == 1`) and truncate in `O(1)` at declaration boundaries without polluting closed caches or conversion verdicts.
-3. **Anti-masking equivalence auditing (`io/equiv.rs`)**:
-   - `audit_against_challenge_ndjson` loads the trusted challenge environment independently, transfers the reference target type into the checked candidate environment, checks `is_def_eq(candidate_ty, target_ty)` across a fresh `TypeChecker`, requires a safe proven theorem in the candidate, and checks its complete, exact transitive axiom footprint against `permitted_axioms` and the pinned oracle signatures. Definition targets require safe definitions with retained values on both sides, compare type and body, and pass the same footprint policy. Incomplete footprints, non-safe dependencies, `sorryAx`, and `__lk.todoAx` are rejected.
-   - `audit_strict_olean_equivalence` checks candidates against decoded `.olean` or independently retained declarations. A certificate distinguishes definitional equality, structural alpha-equivalence, and exact expression identity. Strict comparison rejects prohibited footprints; proof irrelevance alone cannot certify body identity.
 
 ## 5. Claim Audits and Driver Error Classification
 

@@ -28,8 +28,8 @@ pub use crate::perf::{
 };
 pub use crate::syntax::{LevelBank, LevelId, LevelView, NameBank, NameId, NameView, NatLit};
 pub use env::{
-    ConstantInfo, DeclKind, DeclSigMeta, EnvMark, Environment, KernelError, ParamMeta, QuotKind,
-    RecRule, Reducibility, Safety,
+    ConstantInfo, DeclKind, EnvMark, Environment, KernelError, QuotKind, RecRule, Reducibility,
+    Safety,
 };
 pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,

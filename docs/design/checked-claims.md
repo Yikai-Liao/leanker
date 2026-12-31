@@ -7,6 +7,4 @@ An audit checks a candidate artifact against a separately reviewed reference. Th
 - Audits pin non-goal declarations and check the types of permitted axioms, including proof-only assumptions. The default permits no candidate axioms. `sorryAx` is never an approved audit assumption.
 - CLI and JSON audits can infer goals from the reference when `require` is absent or empty. The inferred set must be nonempty; imported `.olean` dependencies provide context, not inferred goals. Rust `ClaimSet` constructors take explicit goals.
 
-`io::equiv` exposes separate reference comparisons: an NDJSON challenge cone audit and a strict `.olean` comparison with retained bodies. These are kernel-artifact comparisons, not source or build correspondence checks. In particular, definitional equality of proof terms under proof irrelevance does not imply identical terms or identical dependencies. Consult the [conformance specification](../../conformance/semantics.md) for the checked boundary.
-
 The [Rust contract surface](../guide/getting-started.md#add-rust-contracts) runs assertions on concrete executions and does not emit static verification receipts. Future source verification needs a trusted pipeline to connect the selected build, program semantics, complete obligation inventory, and checked proof artifacts; see the [roadmap](../../ROADMAP.md).

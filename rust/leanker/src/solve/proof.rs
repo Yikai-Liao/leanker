@@ -38,7 +38,7 @@ pub struct HypEntry {
 
 use super::decide::{as_eq_open, lookup_const, mk_const_open};
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{BinderInfo, ExprId};
+use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId, NameId};
 use std::fmt;
 
@@ -265,6 +265,76 @@ pub(crate) fn mk_eq_mpr(
     let prop_sort = tc.tc.mk_sort(LEVEL_ZERO);
     let sym = mk_eq_symm(tc, one, prop_sort, p, q, h_eq)?;
     mk_eq_mp(tc, q, p, sym, h_q)
+}
+
+/// Elaborates a constant lemma over `ExprArena`'s `BinderInfo`-erased `Pi` telescope:
+/// `Sort` domains bind `carrier_ty`, resolvable dictionary domains distinct from
+/// `carrier_ty` synthesize an instance, and remaining parameters consume `explicit_args`.
+/// Every candidate term is validated through `ScopedTcSession::infer_open`.
+pub(crate) fn apply_const_lemma<'env, S>(
+    state: &mut S,
+    u: LevelId,
+    carrier_ty: ExprId,
+    dotted: &str,
+    explicit_args: &[ExprId],
+    tc_of: for<'r> fn(&'r mut S) -> &'r mut ScopedTcSession<'env>,
+    resolve_inst: fn(&mut S, ExprId) -> Option<ExprId>,
+) -> Option<ExprId> {
+    let (mut cur, mut cur_ty) = {
+        let tc = tc_of(state);
+        let id = lookup_const(tc.tc.env, dotted)?;
+        let param_len = tc.tc.env.get(id)?.level_params.len();
+        let us = vec![u; param_len];
+        let cur = tc.tc.mk_const(id, &us);
+        let cur_ty = tc.infer_open(cur).ok()?;
+        (cur, cur_ty)
+    };
+    let mut exp_idx = 0usize;
+    loop {
+        let next_pi = {
+            let tc = tc_of(state);
+            match tc.tc.exprs.kind(cur_ty) {
+                ExprKind::Pi(_, _, dom, _) => {
+                    Some((dom, matches!(tc.tc.exprs.kind(dom), ExprKind::Sort(_))))
+                }
+                _ => None,
+            }
+        };
+        let keep_going = exp_idx < explicit_args.len()
+            || next_pi.is_some_and(|(d, is_sort)| {
+                is_sort || (d != carrier_ty && resolve_inst(state, d).is_some())
+            });
+        if !keep_going {
+            break;
+        }
+        let (dom, body, dom_is_sort) = {
+            let tc = tc_of(state);
+            cur_ty = tc.whnf_open(cur_ty).ok()?;
+            let ExprKind::Pi(_, _, dom, body) = tc.tc.exprs.kind(cur_ty) else {
+                break;
+            };
+            let dom_is_sort = matches!(tc.tc.exprs.kind(dom), ExprKind::Sort(_));
+            (dom, body, dom_is_sort)
+        };
+        let arg = if dom_is_sort {
+            carrier_ty
+        } else if dom != carrier_ty
+            && let Some(inst) = resolve_inst(state, dom)
+        {
+            inst
+        } else if exp_idx < explicit_args.len() {
+            let a = explicit_args[exp_idx];
+            exp_idx += 1;
+            a
+        } else {
+            break;
+        };
+        let tc = tc_of(state);
+        cur = tc.tc.exprs.mk_app(cur, arg);
+        cur_ty = tc.tc.exprs.instantiate1(body, arg);
+    }
+    let tc = tc_of(state);
+    (exp_idx == explicit_args.len() && tc.infer_open(cur).is_ok()).then_some(cur)
 }
 
 /// Certifies an equality goal `@Eq.{u}(ty, lhs, rhs)` via kernel definitional equality (`@Eq.refl`).

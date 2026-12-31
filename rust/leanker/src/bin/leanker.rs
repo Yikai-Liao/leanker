@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use leanker::driver::json_quote;
 use leanker::{CheckOptions, ClaimSet, ImporterSession, check_path_auto, pack_ndjson_to_leanker};
 
 fn usage() -> &'static str {
@@ -31,26 +32,6 @@ fn policy_names(raw: &str) -> Option<Vec<String>> {
             }
         })
         .collect()
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,7 +145,7 @@ fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
                 if json_out {
                     println!(
                         "{{\"mode\":\"audit\",\"ok\":false,\"error\":{},\"results\":[]}}",
-                        json_escape(&format!("invalid reference: {error}"))
+                        json_quote(&format!("invalid reference: {error}"))
                     );
                 } else {
                     eprintln!("invalid reference: {error}");
@@ -192,7 +173,7 @@ fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
                     let axs = rep
                         .axioms
                         .iter()
-                        .map(|a| json_escape(a))
+                        .map(|a| json_quote(a))
                         .collect::<Vec<_>>()
                         .join(",");
                     let prof_field = match &rep.profile {
@@ -201,7 +182,7 @@ fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
                     };
                     json_entries.push(format!(
                         "{{\"file\":{},\"ok\":true,\"constants\":{},\"declarations\":{},\"axioms\":[{axs}],\"elapsedMs\":{ms:.3}{prof_field}}}",
-                        json_escape(path),
+                        json_quote(path),
                         rep.constants,
                         rep.declarations
                     ));
@@ -229,8 +210,8 @@ fn cmd_check(args: &[String], mode: CliMode) -> ExitCode {
                 if json_out {
                     json_entries.push(format!(
                         "{{\"file\":{},\"ok\":false,\"elapsedMs\":{ms:.3},\"error\":{}}}",
-                        json_escape(path),
-                        json_escape(&msg)
+                        json_quote(path),
+                        json_quote(&msg)
                     ));
                 } else {
                     eprintln!("FAIL {path} ({ms:.2} ms): {msg}");
@@ -390,7 +371,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
                 let _ = writeln!(
                     stdout,
                     "{{\"ok\":false,\"elapsedMs\":{ms:.3},\"error\":{}}}",
-                    json_escape(&ke.to_string())
+                    json_quote(&ke.to_string())
                 );
             }
         }

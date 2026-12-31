@@ -44,23 +44,13 @@ pub(super) fn parse_req(json: &str) -> Result<DriverReq, String> {
     };
     let error = |e| format!("unsupported_format: malformed driver request JSON: {e}");
     cur.read_object(|key, c| {
-        let key = if key == "foundation_ndjson" {
-            "base"
-        } else {
-            key
-        };
         if !fields.insert(key.to_owned()) {
             return Err(Error::new(ErrorCode::InvalidSyntax, c.position()));
         }
         match key {
             "cmd" => req.cmd = c.read_str()?.as_str().to_owned(),
             "base" if c.peek_ws()? == b'n' => c.read_null()?,
-            "base" => {
-                let value = c.read_str()?.as_str().to_owned();
-                if value != "core" {
-                    req.base = Some(value);
-                }
-            }
+            "base" => req.base = Some(c.read_str()?.as_str().to_owned()),
             "against" => req.against = Some(c.read_str()?.as_str().to_owned()),
             "candidate" if c.peek_ws()? == b'[' => strings(c, &mut req.candidate)?,
             "candidate" => req.candidate.push(c.read_str()?.as_str().to_owned()),

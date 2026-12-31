@@ -90,6 +90,27 @@ fn reports_five_error_kinds() {
             "{result}"
         );
     }
+    for (bad_req, expected_kind) in [
+        (
+            format!(r#"{{"cmd":"session_open","foundation_ndjson":"{valid}"}}"#),
+            "unsupported_format",
+        ),
+        (
+            format!(r#"{{"cmd":"verify","sources":["{valid}"],"unexpected":1}}"#),
+            "unsupported_format",
+        ),
+        (
+            r#"{"cmd":"session_open","base":"core"}"#.to_owned(),
+            "unsupported_format",
+        ),
+    ] {
+        let out = req(&bad_req);
+        assert!(
+            out.contains("\"ok\":false")
+                && out.contains(&format!("\"error_kind\":\"{expected_kind}\"")),
+            "{bad_req}: {out}"
+        );
+    }
 }
 
 fn cli(bin: &str, args: &[&str]) -> std::process::Output {

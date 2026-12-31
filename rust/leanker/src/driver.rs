@@ -3,6 +3,7 @@
 //! JSON command driver for standalone proof artifacts and process-local sessions.
 
 use crate::io::import::CheckOptions;
+pub use crate::perf::json_quote;
 use crate::syntax::theory::{EnvMark, Environment};
 
 mod exports;
@@ -38,8 +39,8 @@ pub fn run_json_cmd(req_json: &str) -> String {
         Ok(json) => json,
         Err(err) => format!(
             "{{\"ok\":false,\"error_kind\":{},\"error\":{}}}",
-            session::json_str(exports::classify_error_kind(&err)),
-            session::json_str(&err)
+            json_quote(exports::classify_error_kind(&err)),
+            json_quote(&err)
         ),
     }
 }

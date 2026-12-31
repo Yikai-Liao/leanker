@@ -5,7 +5,7 @@
 
 use std::process::ExitCode;
 
-use leanker::driver::run_json_cmd;
+use leanker::driver::{json_quote, run_json_cmd};
 
 const USAGE: &str = "Usage:
   lk json '<json_request>'
@@ -13,20 +13,6 @@ const USAGE: &str = "Usage:
   lk audit --against <reference> [--require A,B] [--allow-axioms C,D] [--jobs N] [--olean-root DIR] <candidate...>
 
 Artifacts: .olean, .leanker, .ndjson";
-
-fn quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
 
 fn request(cmd: &str, args: &[String]) -> Result<String, String> {
     if cmd == "json" {
@@ -37,7 +23,7 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
     }
     let mut fields = vec![format!(
         "\"cmd\":{}",
-        quote(match cmd {
+        json_quote(match cmd {
             "audit" | "audit_claims" => "audit_claims",
             "check" | "verify" => cmd,
             _ => return Err(format!("unknown command {cmd}")),
@@ -51,7 +37,7 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if !arg.starts_with('-') {
-            paths.push(quote(arg));
+            paths.push(json_quote(arg));
             continue;
         }
         let key = match arg.as_str() {
@@ -70,19 +56,23 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
             return Err(format!("duplicate flag {arg}"));
         }
         match key {
-            "against" => against = Some(quote(value)),
+            "against" => against = Some(json_quote(value)),
             "jobs" => {
                 let jobs = value
                     .parse::<usize>()
                     .map_err(|_| "--jobs requires an integer")?;
                 fields.push(format!("\"jobs\":{jobs}"));
             }
-            "olean_roots" => roots.push(quote(value)),
+            "olean_roots" => roots.push(json_quote(value)),
             _ => {
                 if value.split(',').any(str::is_empty) {
                     return Err(format!("empty name in {arg}"));
                 }
-                let names = value.split(',').map(quote).collect::<Vec<_>>().join(",");
+                let names = value
+                    .split(',')
+                    .map(json_quote)
+                    .collect::<Vec<_>>()
+                    .join(",");
                 fields.push(format!("\"{key}\":[{names}]"));
             }
         }

@@ -319,7 +319,8 @@ fn pct(part: u64, whole: u64) -> f64 {
     }
 }
 
-fn json_esc(s: &str) -> String {
+/// Escapes `s` as a double-quoted RFC 8259 JSON string literal.
+pub fn json_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -493,7 +494,7 @@ impl PerfReport {
         let (s, a, c) = (&self.stages, &self.arena, &self.counters);
         let hs: Vec<String> = self.hotspots.iter().map(|h| format!(
             "{{\"name\":{},\"namespace\":{},\"kind\":{},\"elapsedMs\":{:.3},\"steps\":{},\"defEqCalls\":{}}}",
-            json_esc(&h.name), json_esc(&h.namespace), json_esc(h.kind), h.elapsed_us as f64 / 1000.0, h.reduction_steps, h.def_eq_calls
+            json_quote(&h.name), json_quote(&h.namespace), json_quote(h.kind), h.elapsed_us as f64 / 1000.0, h.reduction_steps, h.def_eq_calls
         )).collect();
         let ns: Vec<String> = self
             .namespaces
@@ -501,7 +502,7 @@ impl PerfReport {
             .map(|n| {
                 format!(
                     "{{\"namespace\":{},\"cpuMs\":{:.3},\"decls\":{}}}",
-                    json_esc(&n.namespace),
+                    json_quote(&n.namespace),
                     n.total_ms,
                     n.decl_count
                 )

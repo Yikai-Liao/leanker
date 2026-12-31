@@ -3,6 +3,7 @@
 //! Linear arithmetic proof-term synthesis and certification methods.
 
 use crate::expr::{BinderInfo, ExprId, ExprKind};
+use crate::solve::proof::apply_const_lemma;
 use crate::solve::{
     CongrSpec, HypEntry, SolveError, lookup_const, mk_congr, mk_congr_arg, mk_const_open, mk_eq_mp,
     mk_eq_refl, prove_ring,
@@ -597,65 +598,15 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         dotted: &str,
         explicit_args: &[ExprId],
     ) -> Option<ExprId> {
-        let id = lookup_const(self.tc.tc.env, dotted)?;
-        let info = self.tc.tc.env.get(id)?.clone();
-        let sig = self
-            .tc
-            .tc
-            .env
-            .get_sig_meta(id)
-            .map(|m| m.params.clone())
-            .unwrap_or_default();
-        let us = vec![self.ctx.u; info.level_params.len()];
-        let mut cur = self.tc.tc.mk_const(id, &us);
-        let mut cur_ty = self.tc.infer_open(cur).ok()?;
-        let mut idx = 0usize;
-        let mut slot_idx = 0usize;
-        while idx < explicit_args.len()
-            || sig
-                .get(slot_idx)
-                .is_some_and(|p| p.bi != BinderInfo::Default)
-            || matches!(self.tc.tc.exprs.kind(cur_ty), ExprKind::Pi(_, _, d, _) if matches!(self.tc.tc.exprs.kind(d), ExprKind::Sort(_)) || (d != self.ctx.ty && self.resolve_order_inst_arg(d).is_some()))
-        {
-            cur_ty = self.tc.whnf_open(cur_ty).ok()?;
-            let ExprKind::Pi(_, raw_bi, dom, body) = self.tc.tc.exprs.kind(cur_ty) else {
-                break;
-            };
-            let bi = sig.get(slot_idx).map_or(raw_bi, |p| p.bi);
-            slot_idx += 1;
-            let arg = match bi {
-                BinderInfo::Implicit | BinderInfo::StrictImplicit => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
-                        self.ctx.ty
-                    } else if idx < explicit_args.len() {
-                        let a = explicit_args[idx];
-                        idx += 1;
-                        a
-                    } else {
-                        break;
-                    }
-                }
-                BinderInfo::InstImplicit => self.resolve_order_inst_arg(dom)?,
-                BinderInfo::Default => {
-                    if matches!(self.tc.tc.exprs.kind(dom), ExprKind::Sort(_)) {
-                        self.ctx.ty
-                    } else if dom != self.ctx.ty
-                        && let Some(inst) = self.resolve_order_inst_arg(dom)
-                    {
-                        inst
-                    } else if idx < explicit_args.len() {
-                        let a = explicit_args[idx];
-                        idx += 1;
-                        a
-                    } else {
-                        break;
-                    }
-                }
-            };
-            cur = self.tc.tc.exprs.mk_app(cur, arg);
-            cur_ty = self.tc.tc.exprs.instantiate1(body, arg);
-        }
-        (idx == explicit_args.len() && self.tc.infer_open(cur).is_ok()).then_some(cur)
+        apply_const_lemma(
+            self,
+            self.ctx.u,
+            self.ctx.ty,
+            dotted,
+            explicit_args,
+            |s| s.tc,
+            Self::resolve_order_inst_arg,
+        )
     }
 
     pub(super) fn resolve_order_inst_arg(&mut self, dom: ExprId) -> Option<ExprId> {

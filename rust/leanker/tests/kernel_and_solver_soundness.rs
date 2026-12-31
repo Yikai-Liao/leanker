@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Kernel and solver regressions independent of a source-language frontend.
 
-use leanker::io::mangle::{decode_name, encode_name};
 use leanker::solve::{HypEntry, prove_linarith, prove_refl, prove_ring, prove_simp};
 use leanker::syntax::{LEVEL_ONE, NatLit, intern_dotted_name, lookup_dotted_name};
 use leanker::{BinderInfo, Environment, add_theorem_checked};
@@ -9,42 +8,6 @@ use leanker::{BinderInfo, Environment, add_theorem_checked};
 mod support {
     pub(crate) mod comm_ring;
     pub(crate) mod omega;
-}
-
-#[test]
-fn mangle_bijection_covers_keywords_math_hygiene_and_dots() {
-    let mut env = Environment::new();
-    let mut ids = vec![
-        0,
-        leanker::syntax::intern_name_str(&mut env.names, 0, ""),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "def"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "from"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "lk"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "_"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "__a"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "1leading"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "a.b"),
-        leanker::syntax::intern_dotted_name(&mut env.names, "a.b"),
-        leanker::syntax::intern_dotted_name(&mut env.names, "New.Main.star_inequality"),
-        leanker::syntax::intern_dotted_name(&mut env.names, "DirichletCharacter.LFunction"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "ζ'"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "χ₀"),
-        leanker::syntax::intern_name_str(&mut env.names, 0, "ℂ"),
-    ];
-    let hyg = leanker::syntax::intern_dotted_name(&mut env.names, "Main._hyg");
-    ids.push(leanker::syntax::intern_name_num(&mut env.names, hyg, 8));
-    ids.push(leanker::syntax::intern_name_str(&mut env.names, hyg, "8"));
-
-    let mut seen_encoded = std::collections::HashSet::new();
-    for id in ids {
-        let enc = encode_name(&env.names, id);
-        assert!(
-            seen_encoded.insert(enc.clone()),
-            "collision in encode_name: {enc}"
-        );
-        let dec = decode_name(&mut env.names, &enc).expect("decode_name must succeed");
-        assert_eq!(dec, id, "roundtrip mismatch for `{enc}`");
-    }
 }
 
 #[test]

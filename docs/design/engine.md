@@ -11,7 +11,7 @@ The root monoliths `import.rs`, `olean.rs`, `env.rs`, and `tc.rs` have been dele
 | S0 `syntax/` | Names, universe levels, natural literals, declaration metadata, environment storage and well-formedness | `theory.rs` and its storage/planning helpers retain stateful compatibility code. Root `expr.rs` still owns expression representation. |
 | S1 `nbe/` | Values, memoization, evaluation, application, reduction and recursors | Operational modules retain `TypeChecker` state coupling. |
 | S2 `check/` | Admission, typing, conversion, contexts, checker state and value operations | Stateful compatibility modules remain during migration. Root `induct.rs` retains inductive checking. |
-| S3 `io/` | NDJSON and `.olean` import, prelude construction, dependency cones, and equivalence auditing | Readers and producers must pass checked kernel admission. |
+| S3 `io/` | NDJSON and `.olean` import and prelude construction | Readers and producers must pass checked kernel admission; `ClaimSet` audits candidate exports against pinned references. |
 | S3 peers | `solve/`, the language-neutral driver, and telemetry | Untrusted term producers and adapters. |
 | Rust facade | `surface.rs` and the dependency-free `leanker-macros` crate | Runtime Rust checks only; no authority to admit CIC declarations. |
 

@@ -17,9 +17,7 @@ fn environment_and_checker_paths_share_types() {
     let _: leanker::env::WorkerTcSession = worker;
     let _: Option<leanker::env::ConstantInfo> = None::<leanker::ConstantInfo>;
     let _: Option<leanker::env::DeclKind> = None::<leanker::DeclKind>;
-    let _: Option<leanker::env::DeclSigMeta> = None::<leanker::DeclSigMeta>;
     let _: Option<leanker::env::EnvMark> = None::<leanker::EnvMark>;
-    let _: Option<leanker::env::ParamMeta> = None::<leanker::ParamMeta>;
     let _: Option<leanker::env::QuotKind> = None::<leanker::QuotKind>;
     let _: Option<leanker::env::RecRule> = None::<leanker::RecRule>;
     let _: Option<leanker::env::Reducibility> = None::<leanker::Reducibility>;

@@ -6,15 +6,9 @@
 //! solver (`ring`, `linarith`, `simp`), `lk.Struct` / `match`, and `EnvMark` tests.
 
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
-use leanker::{BinderInfo, ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Safety};
+use leanker::{BinderInfo, ConstantInfo, DeclKind, Environment, Safety};
 
-fn add_axiom_with_sig(
-    env: &mut Environment,
-    dotted: &str,
-    lparams: Vec<u32>,
-    ty: u32,
-    bis: &[BinderInfo],
-) {
+fn add_axiom(env: &mut Environment, dotted: &str, lparams: Vec<u32>, ty: u32) {
     let id = leanker::syntax::intern_dotted_name(&mut env.names, dotted);
     leanker::add_decl_checked(
         env,
@@ -28,16 +22,6 @@ fn add_axiom_with_sig(
         },
     )
     .expect("insert seed axiom");
-    if !bis.is_empty() {
-        let params = bis.iter().map(|&bi| ParamMeta { name: 0, bi }).collect();
-        env.set_sig_meta(
-            id,
-            DeclSigMeta {
-                params,
-                val_binders: Vec::new(),
-            },
-        );
-    }
 }
 
 /// Seeds a minimal sound kernel foundation (`Prop` connectives, `Nat`, `Eq`, abstract
@@ -339,7 +323,7 @@ fn seed_order_and_algebra_axioms(env: &mut Environment, nat: u32, add: u32) {
     let nat_prop = env.exprs.mk_pi(0, explicit, nat, prop);
     let relation = env.exprs.mk_pi(0, explicit, nat, nat_prop);
     for name in ["Nat.le", "Nat.lt"] {
-        add_axiom_with_sig(env, name, vec![], relation, &[explicit; 2]);
+        add_axiom(env, name, vec![], relation);
     }
     let [mul, le, lt, zero, succ, eq, falsity] = [
         ("Nat.mul", &[][..]),
@@ -385,8 +369,7 @@ fn seed_order_and_algebra_axioms(env: &mut Environment, nat: u32, add: u32) {
             for _ in 0..count {
                 ty = env.exprs.mk_pi(0, explicit, nat, ty);
             }
-            add_axiom_with_sig(env, concat!("Nat.", $name), vec![], ty,
-                &vec![explicit; count + hyps.len()]);
+            add_axiom(env, concat!("Nat.", $name), vec![], ty);
         }};
     }
     law!("add_comm" [a,b] [] (eq (add a b) (add b a)));

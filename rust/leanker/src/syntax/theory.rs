@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
-use stria::{FlatMap, FlatSet};
+use stria::FlatSet;
 
-use crate::expr::{BinderInfo, ExprArena, ExprId};
+use crate::expr::{ExprArena, ExprId};
 use crate::syntax::{LevelBank, LevelMark, NameBank, NameId, intern_dotted_name};
 
 pub(crate) fn kerr(msg: impl Into<String>) -> KernelError {
@@ -213,24 +213,6 @@ impl std::fmt::Display for KernelError {
 
 impl std::error::Error for KernelError {}
 
-/// Surface binder name and implicitness metadata for one telescope slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ParamMeta {
-    /// Original binder name.
-    pub name: NameId,
-    /// Original Lean binder info.
-    pub bi: BinderInfo,
-}
-
-/// Surface signature metadata attached to a [`ConstantInfo`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DeclSigMeta {
-    /// Outer `Pi` telescope parameter names and `BinderInfo`s.
-    pub params: Vec<ParamMeta>,
-    /// Outer `Lam` + leading `Let` binder names/infos on the body.
-    pub val_binders: Vec<ParamMeta>,
-}
-
 /// Single-owner watermark capturing [`Environment`] state for O(|delta|) session rollback.
 #[derive(Clone, Debug)]
 pub struct EnvMark {
@@ -307,7 +289,6 @@ pub struct Environment {
     pub wk: WellKnownNames,
     pub(crate) const_vec: Vec<ConstantInfo>,
     pub(crate) const_idx: Vec<u32>,
-    pub(crate) sigs: FlatMap<NameId, DeclSigMeta>,
     pub(crate) axioms_used: FlatSet<NameId>,
     /// True only after `Nat` has been verified with standard `zero` / `succ` shape.
     pub nat_verified: bool,

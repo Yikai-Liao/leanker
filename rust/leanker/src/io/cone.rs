@@ -114,13 +114,7 @@ pub fn load_ndjson_cone(
     let mut keep_ie: Vec<u64> = vec![0u64; (ie_edges.len() + 63) >> 6];
     let mut withhold_ids: HashSet<NameId> = HashSet::new();
     for s in &withhold_set {
-        for id in [
-            lookup_policy_name(&env.names, s),
-            lookup_dotted_name(&env.names, s),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        if let Some(id) = lookup_dotted_name(&env.names, s) {
             withhold_ids.insert(id);
         }
     }
@@ -136,13 +130,7 @@ pub fn load_ndjson_cone(
         active_decl.resize(raw_decls.len(), false);
         let mut cstack: Vec<NameId> = withhold_ids.iter().copied().collect();
         for r in roots {
-            for id in [
-                lookup_policy_name(&env.names, r),
-                lookup_dotted_name(&env.names, r),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            if let Some(id) = lookup_policy_name(&env.names, r) {
                 cstack.push(id);
             }
         }

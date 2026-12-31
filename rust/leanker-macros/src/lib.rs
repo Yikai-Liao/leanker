@@ -59,13 +59,26 @@ fn entry(kind: Kind, args: TokenStream, item: TokenStream) -> TokenStream {
 /// async fn unsupported() {}
 /// # fn main() {}
 /// ```
+/// ```
+/// # #[macro_export]
+/// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
+/// # pub(crate) mod specs {}
+/// use leanker_macros::{self as lk, partial as rewriter};
+/// #[rewriter]
+/// #[lk::requires(true)]
+/// #[lk::ensures(|r| *r)]
+/// fn rewriter_before_group() -> bool { true }
+/// fn main() {
+///     assert!(rewriter_before_group());
+/// }
+/// ```
 /// ```compile_fail
 /// # #[macro_export]
 /// # macro_rules! __lk_if_active { ($a:block, $b:block) => { $a }; }
 /// # pub(crate) mod specs {}
-/// use leanker_macros as lk;
+/// use leanker_macros::{self as lk, partial as rewriter};
 /// #[lk::requires(true)]
-/// #[unknown_rewriter]
+/// #[rewriter]
 /// #[lk::ensures(|r| *r)]
 /// fn split_group() -> bool { true }
 /// # fn main() {}

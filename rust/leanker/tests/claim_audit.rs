@@ -205,9 +205,35 @@ fn challenge_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
     };
     let mut loaded_m = load_ndjson_cone(&cand_m, &[], None, false).unwrap();
     let rep_m = audit_against_challenge_ndjson(&oracle_m, &mut loaded_m, &cfg_m).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(rep_m.ok, "{rep_m:?}");
     assert_eq!(rep_m.axiom_footprints["PropId"], ["Math.1"]);
+
+    let sibling_cone = write(
+        "sibling_cone.ndjson",
+        r#"{"in":1,"str":{"pre":0,"str":"Math"}}
+{"in":2,"str":{"pre":1,"str":"1"}}
+{"in":3,"num":{"pre":1,"i":1}}
+{"ie":0,"sort":0}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":0,"type":0,"body":3,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":0,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":0,"type":0,"body":5,"binderInfo":"default"}}
+{"thm":{"name":2,"type":4,"value":6}}
+{"ie":7,"const":{"name":2,"us":[]}}
+{"thm":{"name":3,"type":4,"value":7}}
+"#
+        .into(),
+    );
+    let sliced = load_ndjson_cone(&sibling_cone, &["Math.1".into()], Some(&[]), false).unwrap();
+    let policy_cone =
+        load_ndjson_cone(&sibling_cone, &[], Some(&["Math.1".into()]), false).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sliced.extracted.len(), 1);
+    assert_eq!(sliced.env.len(), 1);
+    assert!(policy_cone.extracted.is_empty());
+    assert_eq!(policy_cone.env.len(), 1);
 }
 
 #[test]

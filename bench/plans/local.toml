@@ -15,11 +15,3 @@ axes = { scale = ["decls_32"] }
 [[include]]
 operation = "kernel_def_eq_whnf"
 axes = { scale = ["depth_32"] }
-
-[[include]]
-operation = "lk_python_compile"
-axes = { scale = ["mod_8"] }
-
-[[include]]
-operation = "lk_resugar_lift"
-axes = { scale = ["decls_16"] }

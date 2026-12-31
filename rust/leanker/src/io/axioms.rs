@@ -15,6 +15,8 @@ pub struct DeclFootprint {
     pub has_unsafe: bool,
     /// Whether the todo axiom is reachable.
     pub has_todo: bool,
+    /// Whether a reachable declaration lacks a required body.
+    pub incomplete: bool,
 }
 
 /// Collects the unbounded declaration footprint reachable from expression roots.
@@ -28,6 +30,7 @@ pub fn collect_expr_footprint(
         into.axioms.extend(other.axioms);
         into.has_unsafe |= other.has_unsafe;
         into.has_todo |= other.has_todo;
+        into.incomplete |= other.incomplete;
     }
     fn expr(
         env: &Environment,
@@ -38,7 +41,10 @@ pub fn collect_expr_footprint(
         out: &mut DeclFootprint,
     ) {
         match env.exprs.kind(id) {
-            ExprKind::Const(cid, _) => {
+            ExprKind::Const(cid, _) | ExprKind::Proj(cid, _, _) => {
+                if let ExprKind::Proj(_, _, structure) = env.exprs.kind(id) {
+                    expr(env, structure, extra, memo, active, out);
+                }
                 if let Some(found) = memo.get(&cid) {
                     merge(out, found.clone());
                     return;
@@ -68,7 +74,14 @@ pub fn collect_expr_footprint(
                     }
                     if let Some(body) = extra.get(&cid) {
                         expr(env, *body, extra, memo, active, &mut fp);
+                    } else if matches!(
+                        info.kind,
+                        DeclKind::Theorem | DeclKind::Opaque | DeclKind::Def { value: None, .. }
+                    ) {
+                        fp.incomplete = true;
                     }
+                } else {
+                    fp.incomplete = true;
                 }
                 active.remove(&cid);
                 memo.insert(cid, fp.clone());

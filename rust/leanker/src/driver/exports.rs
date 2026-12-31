@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use crate::audit::ClaimSet;
-use crate::io::import::CheckOptions;
-use crate::io::olean::load_path;
-use crate::syntax::theory::DeclKind;
-use flexser::{Error as SerError, ErrorCode, JsonCursor};
+use std::collections::{BTreeSet, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use crate::audit::ClaimSet;
+use crate::io::import::{CheckOptions, LEANKER_MAGIC, VerifiedExport};
+use crate::io::olean::{decode_olean_path_decls, load_path};
+use crate::syntax::theory::{DeclKind, Environment, Safety};
+use crate::syntax::{format_name, lookup_policy_name};
+
+use super::req::DriverReq;
+use super::session::fmt_str_array;
 
 pub(crate) fn classify_error_kind(err: &str) -> &'static str {
     for (prefix, kind) in [
@@ -50,10 +56,8 @@ pub(crate) fn classify_error_kind(err: &str) -> &'static str {
     }
     if [
         "No such file",
-        "reading Python module",
-        "foundation load error",
-        "missing import",
         "file not found",
+        "missing import",
         "cannot locate imported module",
     ]
     .iter()
@@ -73,7 +77,6 @@ pub(crate) fn classify_error_kind(err: &str) -> &'static str {
         "differs from reference",
         "statement mismatch",
         "sorryAx is forbidden",
-        "todo holes",
         "required constant",
         "audit requires",
         "universe parameter count changed",
@@ -88,206 +91,171 @@ pub(crate) fn classify_error_kind(err: &str) -> &'static str {
     "proof_rejected"
 }
 
-pub(crate) fn supported_path(path: &str) -> bool {
-    [".py", ".ndjson", ".leanker", ".olean", ".olean.private"]
+fn is_olean(path: &str) -> bool {
+    [".olean", ".olean.private", ".olean.server"]
         .iter()
-        .any(|s| path.ends_with(s))
+        .any(|ext| path.ends_with(ext))
 }
 
-pub(crate) fn validate_path(path: &str) -> Result<(), String> {
-    if !Path::new(path).exists() {
-        return Err(format!("missing_import: file not found {}", path));
+fn validate_format(path: &str) -> Result<(), String> {
+    let olean = is_olean(path);
+    if !(olean || path.ends_with(".ndjson") || path.ends_with(".leanker")) {
+        return Err(format!(
+            "unsupported_format: unsupported artifact path {path:?}"
+        ));
     }
-    if !supported_path(path) {
-        return Err(format!("unsupported_format: unsupported path {}", path));
+    // `.olean` companion paths are normalized and opened by the bundle loader.
+    if !olean {
+        let file = std::fs::File::open(path).map_err(|e| format!("missing_import: {path}: {e}"))?;
+        let mut magic = Vec::with_capacity(5);
+        file.take(5)
+            .read_to_end(&mut magic)
+            .map_err(|e| format!("unsupported_format: {path}: {e}"))?;
+        if magic.is_empty()
+            || magic.starts_with(b"olean")
+            || magic.starts_with(&LEANKER_MAGIC) != path.ends_with(".leanker")
+        {
+            return Err(format!(
+                "unsupported_format: format does not match {path:?}"
+            ));
+        }
     }
     Ok(())
 }
 
-fn json_array(items: &[String]) -> String {
-    format!(
-        "[{}]",
-        items
-            .iter()
-            .map(|s| super::session::json_str(s))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+pub(super) fn load(
+    path: &str,
+    roots: &[PathBuf],
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<VerifiedExport, String> {
+    validate_format(path)?;
+    let loaded = load_path(Path::new(path), roots, opts, syntax).map_err(|e| e.to_string())?;
+    if loaded.report.declarations == 0 || loaded.env.is_empty() {
+        return Err(format!("unsupported_format: empty export {path:?}"));
+    }
+    Ok(loaded)
 }
 
-type AuditRequest = (
-    String,
-    Vec<String>,
-    Vec<String>,
-    Vec<String>,
-    usize,
-    Vec<String>,
-);
-
-fn parse_audit(req_json: &str) -> Result<AuditRequest, String> {
-    let (mut against, mut candidates, mut require, mut allowed, mut roots) = (
-        String::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-    );
-    let mut jobs = 1;
-    let mut scratch = Vec::new();
-    let mut cur = JsonCursor::new(req_json.as_bytes(), &mut scratch);
-    cur.read_object(|key, c| match key {
-        "against" => {
-            against = c.read_str()?.as_str().to_owned();
-            Ok(())
-        }
-        "candidate" => {
-            if req_json.contains("\"candidate\":[") {
-                c.read_array(|e| {
-                    candidates.push(e.read_str()?.as_str().to_owned());
-                    Ok(())
+pub(super) fn check(
+    req: &DriverReq,
+    opts: &CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<String, String> {
+    if req.sources.is_empty() {
+        return Err("unsupported_format: check and verify require at least one artifact".into());
+    }
+    let (mut constants, mut declarations) = (0, 0);
+    let mut axioms = BTreeSet::new();
+    let mut required: HashSet<_> = req.require.iter().collect();
+    for path in &req.sources {
+        let loaded = load(path, &req.olean_roots, opts, syntax)?;
+        required.retain(|name| {
+            !lookup_policy_name(&loaded.env.names, name)
+                .and_then(|id| loaded.env.get(id))
+                .is_some_and(|info| {
+                    info.safety == Safety::Safe && !matches!(info.kind, DeclKind::Axiom)
                 })
-            } else {
-                candidates.push(c.read_str()?.as_str().to_owned());
-                Ok(())
-            }
-        }
-        "require" => c.read_array(|e| {
-            require.push(e.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "allowed_axioms" => c.read_array(|e| {
-            allowed.push(e.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        "jobs" => {
-            jobs = c.read_u64()? as usize;
-            Ok(())
-        }
-        "olean_roots" => c.read_array(|e| {
-            roots.push(e.read_str()?.as_str().to_owned());
-            Ok(())
-        }),
-        _ => c.skip_value(),
-    })
-    .map_err(|e: SerError| {
-        format!(
-            "malformed driver request JSON ({:?}): {e}",
-            ErrorCode::InvalidSyntax
-        )
-    })?;
-    Ok((against, candidates, require, allowed, jobs, roots))
-}
-
-pub(crate) fn dispatch_audit_claims(req_json: &str) -> Result<String, String> {
-    let (against, candidates, mut require, allowed, jobs, root_strings) = parse_audit(req_json)?;
-    if against.is_empty() || candidates.is_empty() {
-        return Err("policy_violation: against and candidate are required".to_owned());
+        });
+        constants += loaded.report.constants;
+        declarations += loaded.report.declarations;
+        axioms.extend(loaded.report.axioms);
     }
-    validate_path(&against)?;
-    if against.ends_with(".py") != candidates.iter().all(|c| c.ends_with(".py")) {
-        return Err(
-            "unsupported_format: audit_claims requires matching Python or kernel export formats"
-                .to_owned(),
-        );
+    if let Some(name) = required.into_iter().min() {
+        return Err(format!("policy_violation: missing required {name}"));
     }
-    for path in &candidates {
-        validate_path(path)?;
-    }
-    let roots: Vec<PathBuf> = root_strings.into_iter().map(PathBuf::from).collect();
-    if against.ends_with(".py") {
-        return crate::io::claims::run_audit_claims(req_json);
-    }
-    let opts = CheckOptions {
-        jobs,
-        ..Default::default()
-    };
-    if require.is_empty() {
-        let loaded = load_path(Path::new(&against), &roots, &opts, None)
-            .map_err(|e| format!("policy_violation: {e}"))?;
-        let allowed_set = allowed.iter().collect::<std::collections::HashSet<_>>();
-        for decl in loaded.env.declarations() {
-            let name = crate::syntax::format_name(&loaded.env.names, decl.name);
-            match decl.kind {
-                DeclKind::Axiom if !allowed_set.contains(&name) => require.push(name),
-                DeclKind::Theorem => require.push(name),
-                _ => {}
-            }
-        }
-        if require.is_empty() {
-            return Err(
-                "policy_violation: specification declares zero required theorems".to_owned(),
-            );
-        }
-    }
-    let mut reference_axioms = allowed;
-    reference_axioms.extend(require.iter().cloned());
-    let claim_opts = CheckOptions {
-        jobs,
-        allowed_axioms: Some(reference_axioms),
-        required_constants: require.clone(),
-        ..Default::default()
-    };
-    let claims = ClaimSet::from_path(Path::new(&against), &roots, &claim_opts)
-        .map_err(|e| format!("policy_violation: {e}"))?;
-    let mut verified = Vec::new();
-    let mut axioms = Vec::new();
-    for path in &candidates {
-        let report = claims
-            .check_path(Path::new(path), &roots)
-            .map_err(|e| e.to_string())?;
-        verified.extend(require.iter().cloned());
-        axioms.extend(report.axioms);
-    }
-    verified.sort();
-    verified.dedup();
-    axioms.sort();
-    axioms.dedup();
+    let axioms = fmt_str_array(&axioms.into_iter().collect::<Vec<_>>());
+    let hit = syntax.is_some();
     Ok(format!(
-        "{{\"ok\":true,\"verified_theorems\":{},\"axioms\":{}}}",
-        json_array(&verified),
-        json_array(&axioms)
+        "{{\"ok\":true,\"sessionHit\":{hit},\"constants\":{constants},\"declarations\":{declarations},\"axioms\":{axioms}}}"
     ))
 }
 
-pub(crate) fn check_standalone(
-    paths: &[String],
-    roots: &[PathBuf],
-    jobs: usize,
-    allowed_axioms: Option<Vec<String>>,
-    required: &[String],
-) -> Result<(usize, usize, Vec<String>, Vec<String>), String> {
-    let opts = CheckOptions {
-        jobs,
-        allowed_axioms,
-        ..Default::default()
+pub(super) fn audit_claims(
+    req: &DriverReq,
+    mut policy: CheckOptions,
+    syntax: Option<&mut Environment>,
+) -> Result<String, String> {
+    let against = req
+        .against
+        .as_deref()
+        .ok_or("policy_violation: audit requires against")?;
+    if req.candidate.is_empty() {
+        return Err("policy_violation: audit requires at least one candidate".into());
+    }
+    let allowed = policy.allowed_axioms.get_or_insert_with(Vec::new).clone();
+    let mut require = req.require.clone();
+    let mut reference_policy = policy.clone();
+    reference_policy.allowed_axioms = if require.is_empty() {
+        None // Read the independent signatures before knowing their names.
+    } else {
+        let mut signatures = allowed.clone();
+        signatures.extend(require.iter().cloned());
+        Some(signatures)
     };
-    let mut constants = 0;
-    let mut declarations = 0;
-    let mut axioms = Vec::new();
-    let mut names = std::collections::HashSet::new();
-    for path in paths {
-        let report = crate::io::olean::check_path_auto(Path::new(path), roots, &opts)
-            .map_err(|e| e.to_string())?;
-        let loaded = load_path(Path::new(path), roots, &opts, None).map_err(|e| e.to_string())?;
-        for decl in loaded.env.declarations() {
-            if decl.safety == crate::syntax::theory::Safety::Safe
-                && !matches!(decl.kind, DeclKind::Axiom)
+    let mut reference = load(
+        against,
+        &req.olean_roots,
+        &reference_policy,
+        syntax.as_deref(),
+    )?
+    .env;
+    if require.is_empty() {
+        // A binary reference's imported dependencies are pinned context, not
+        // inferred targets. Decode the root's inventory in the leased scratch.
+        let root_names = if is_olean(against) {
+            let arena = syntax.unwrap_or(&mut reference);
+            Some(
+                decode_olean_path_decls(Path::new(against), arena)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(decl, _)| format_name(&arena.names, decl.name))
+                    .collect::<HashSet<_>>(),
+            )
+        } else {
+            None
+        };
+        for decl in reference.declarations() {
+            let name = format_name(&reference.names, decl.name);
+            if root_names
+                .as_ref()
+                .is_none_or(|names| names.contains(&name))
+                && (matches!(decl.kind, DeclKind::Theorem)
+                    || matches!(decl.kind, DeclKind::Axiom) && !allowed.contains(&name))
             {
-                names.insert(crate::syntax::format_name(&loaded.env.names, decl.name));
+                require.push(name);
             }
         }
-        constants += report.constants;
-        declarations += report.declarations;
+    }
+    require.sort();
+    require.dedup();
+    if allowed.iter().chain(&require).any(|ax| ax == "sorryAx") {
+        return Err("policy_violation: sorryAx is forbidden in an audit".into());
+    }
+    reference_policy.allowed_axioms = Some(allowed.iter().chain(&require).cloned().collect());
+    reference_policy
+        .validate_policy(&reference)
+        .map_err(|e| e.to_string())?;
+    let goals = require
+        .iter()
+        .map(|name| {
+            lookup_policy_name(&reference.names, name)
+                .ok_or_else(|| format!("policy_violation: missing reference statement {name}"))
+        })
+        .collect::<Result<_, _>>()?;
+    policy.required_constants = require.clone();
+    let claims = ClaimSet::from_checked_env(reference, goals, policy).map_err(|e| e.to_string())?;
+    let mut axioms = BTreeSet::new();
+    for path in &req.candidate {
+        validate_format(path)?;
+        let report = claims
+            .check_path(Path::new(path), &req.olean_roots)
+            .map_err(|e| e.to_string())?;
         axioms.extend(report.axioms);
     }
-    for name in required {
-        if !names.contains(name) {
-            return Err(format!("policy_violation: missing required {name}"));
-        }
-    }
-    axioms.sort();
-    axioms.dedup();
-    let mut names: Vec<_> = names.into_iter().collect();
-    names.sort();
-    Ok((constants, declarations, axioms, names))
+    Ok(format!(
+        "{{\"ok\":true,\"verified_theorems\":{},\"axioms\":{}}}",
+        fmt_str_array(&require),
+        fmt_str_array(&axioms.into_iter().collect::<Vec<_>>())
+    ))
 }

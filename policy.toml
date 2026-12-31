@@ -31,7 +31,7 @@ core = [
   "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
-exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "python/tests/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
+exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
 
 [code.legacy]
 # Owned by the S0..S2 migration. Retain checked admission and existing tests.
@@ -95,9 +95,15 @@ io = [
 solve = ["rust/leanker/src/solve/**/*.rs"]
 lang = ["rust/leanker/src/lang/**/*.rs"]
 polyglot = ["rust/leanker/src/polyglot/**/*.rs"]
+surface = [
+  "rust/leanker/src/surface.rs",
+  "rust/leanker/src/compat.rs",
+  "rust/leanker-macros/src/**/*.rs",
+]
 driver = [
   "rust/leanker/src/lib.rs",
   "rust/leanker/src/driver.rs",
+  "rust/leanker/src/driver/**/*.rs",
   "rust/leanker/src/perf.rs",
 ]
 
@@ -130,7 +136,7 @@ reason = "Refactor-phase check contains the enumerated CIC judgment modules plus
 name = "s3-polyglot-allowlist"
 dir = "rust/leanker/src/polyglot"
 extensions = [".rs"]
-allow_files = ["mod.rs", "extract.rs", "hash.rs", "ir.rs", "verify.rs", "cfg_ir.rs", "cfg_parse.rs", "cfg_dom.rs", "cfg_values.rs", "cfg_verify.rs"]
+allow_files = []
 reason = "Restricted source and SSA extraction with checked kernel admission."
 
 # ============================================================================
@@ -139,7 +145,7 @@ reason = "Restricted source and SSA extraction with checked kernel admission."
 
 [[boundaries]]
 name = "zero-unsafe-and-lint-downgrade"
-files = ["rust/leanker/src/**/*.rs"]
+files = ["rust/leanker/src/**/*.rs", "rust/leanker-macros/src/**/*.rs"]
 forbid_patterns = [
   '\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)',
   '\bextern\s+"C"',
@@ -260,8 +266,12 @@ files = [
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/lang/**/*.rs",
+  "rust/leanker/src/surface.rs",
+  "rust/leanker/src/compat.rs",
+  "rust/leanker-macros/src/**/*.rs",
   "rust/leanker/src/lib.rs",
   "rust/leanker/src/driver.rs",
+  "rust/leanker/src/driver/**/*.rs",
   "rust/leanker/src/perf.rs",
   "rust/leanker/src/audit.rs",
 ]
@@ -290,8 +300,12 @@ files = [
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/lang/**/*.rs",
+  "rust/leanker/src/surface.rs",
+  "rust/leanker/src/compat.rs",
+  "rust/leanker-macros/src/**/*.rs",
   "rust/leanker/src/lib.rs",
   "rust/leanker/src/driver.rs",
+  "rust/leanker/src/driver/**/*.rs",
   "rust/leanker/src/perf.rs",
 ]
 forbid_patterns = ['\bmint_wf_expr\b']
@@ -362,6 +376,9 @@ files = [
 ]
 forbid_imports = [
   "crate::lang",
+  "crate::surface",
+  "crate::compat",
+  "leanker_macros",
   "crate::solve",
   "crate::io",
   "crate::open",
@@ -456,6 +473,9 @@ files = [
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/polyglot/**/*.rs",
   "rust/leanker/src/lang/**/*.rs",
+  "rust/leanker/src/surface.rs",
+  "rust/leanker/src/compat.rs",
+  "rust/leanker-macros/src/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
   "rust/leanker/src/driver/**/*.rs",
 ]

@@ -6,7 +6,6 @@
 //! solver (`ring`, `linarith`, `simp`), `lk.Struct` / `match`, and `EnvMark` tests.
 
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
-use leanker::lang::compile_module;
 use leanker::{BinderInfo, ConstantInfo, DeclKind, DeclSigMeta, Environment, ParamMeta, Safety};
 
 fn add_axiom_with_sig(
@@ -271,7 +270,6 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
     );
     let b0 = env.exprs.mk_bvar(0);
     let b1 = env.exprs.mk_bvar(1);
-    let b2 = env.exprs.mk_bvar(2);
     let bin_nat_ty = {
         let p1 = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
         env.exprs.mk_pi(0, BinderInfo::Default, nat_c, p1)
@@ -331,138 +329,91 @@ fn seed_nat_semiring_and_order_laws(env: &mut Environment) {
         },
     )
     .expect("Nat.mul");
-    let _ = b2;
+    seed_order_and_algebra_axioms(env, nat_c, add_c);
+}
 
-    let nat_laws_py = r#"
-import leanker as lk
-
-@lk.axiom(export_name="Nat.le")
-def nat_le(a: lk.Nat, b: lk.Nat) -> lk.Prop: ...
-
-@lk.axiom(export_name="Nat.lt")
-def nat_lt(a: lk.Nat, b: lk.Nat) -> lk.Prop: ...
-
-@lk.axiom(export_name="Nat.add_comm")
-def nat_add_comm(a: lk.Nat, b: lk.Nat) -> lk.Prop:
-    lk.goal_type(a + b == b + a)
-
-@lk.axiom(export_name="Nat.add_assoc")
-def nat_add_assoc(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.goal_type((a + b) + c == a + (b + c))
-
-@lk.axiom(export_name="Nat.zero_add")
-def nat_zero_add(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(0 + a == a)
-
-@lk.axiom(export_name="Nat.add_zero")
-def nat_add_zero(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(a + 0 == a)
-
-@lk.axiom(export_name="Nat.mul_comm")
-def nat_mul_comm(a: lk.Nat, b: lk.Nat) -> lk.Prop:
-    lk.goal_type(a * b == b * a)
-
-@lk.axiom(export_name="Nat.mul_assoc")
-def nat_mul_assoc(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.goal_type((a * b) * c == a * (b * c))
-
-@lk.axiom(export_name="Nat.one_mul")
-def nat_one_mul(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(1 * a == a)
-
-@lk.axiom(export_name="Nat.mul_one")
-def nat_mul_one(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(a * 1 == a)
-
-@lk.axiom(export_name="Nat.zero_mul")
-def nat_zero_mul(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(0 * a == 0)
-
-@lk.axiom(export_name="Nat.mul_zero")
-def nat_mul_zero(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(a * 0 == 0)
-
-@lk.axiom(export_name="Nat.right_distrib")
-def nat_right_distrib(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.goal_type((a + b) * c == a * c + b * c)
-
-@lk.axiom(export_name="Nat.le_refl")
-def nat_le_refl(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(a <= a)
-
-@lk.axiom(export_name="Nat.le_trans")
-def nat_le_trans(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(a <= b, b <= c)
-    lk.goal_type(a <= c)
-
-@lk.axiom(export_name="Nat.le_antisymm")
-def nat_le_antisymm(a: lk.Nat, b: lk.Nat) -> lk.Prop:
-    lk.requires(a <= b, b <= a)
-    lk.goal_type(a == b)
-
-@lk.axiom(export_name="Nat.le_of_lt")
-def nat_le_of_lt(a: lk.Nat, b: lk.Nat) -> lk.Prop:
-    lk.requires(a < b)
-    lk.goal_type(a <= b)
-
-@lk.axiom(export_name="Nat.lt_of_lt_of_le")
-def nat_lt_of_lt_of_le(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(a < b, b <= c)
-    lk.goal_type(a < c)
-
-@lk.axiom(export_name="Nat.lt_of_le_of_lt")
-def nat_lt_of_le_of_lt(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(a <= b, b < c)
-    lk.goal_type(a < c)
-
-@lk.axiom(export_name="Nat.add_le_add")
-def nat_add_le_add(a: lk.Nat, b: lk.Nat, c: lk.Nat, d: lk.Nat) -> lk.Prop:
-    lk.requires(a <= b, c <= d)
-    lk.goal_type(a + c <= b + d)
-
-@lk.axiom(export_name="Nat.add_lt_add")
-def nat_add_lt_add(a: lk.Nat, b: lk.Nat, c: lk.Nat, d: lk.Nat) -> lk.Prop:
-    lk.requires(a < b, c < d)
-    lk.goal_type(a + c < b + d)
-
-@lk.axiom(export_name="Nat.add_lt_add_of_lt_of_le")
-def nat_add_lt_le(a: lk.Nat, b: lk.Nat, c: lk.Nat, d: lk.Nat) -> lk.Prop:
-    lk.requires(a < b, c <= d)
-    lk.goal_type(a + c < b + d)
-
-@lk.axiom(export_name="Nat.add_lt_add_of_le_of_lt")
-def nat_add_le_lt(a: lk.Nat, b: lk.Nat, c: lk.Nat, d: lk.Nat) -> lk.Prop:
-    lk.requires(a <= b, c < d)
-    lk.goal_type(a + c < b + d)
-
-@lk.axiom(export_name="Nat.le_of_add_le_add_right")
-def nat_le_cancel_r(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(a + b <= c + b)
-    lk.goal_type(a <= c)
-
-@lk.axiom(export_name="Nat.lt_of_add_lt_add_right")
-def nat_lt_cancel_r(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(a + b < c + b)
-    lk.goal_type(a < c)
-
-@lk.axiom(export_name="Nat.succ_le_of_lt")
-def nat_succ_le_of_lt(a: lk.Nat, b: lk.Nat) -> lk.Prop:
-    lk.requires(a < b)
-    lk.goal_type(a + 1 <= b)
-
-@lk.axiom(export_name="Nat.zero_le")
-def nat_zero_le(a: lk.Nat) -> lk.Prop:
-    lk.goal_type(0 <= a)
-
-@lk.axiom(export_name="Nat.zero_lt_one")
-def nat_zero_lt_one() -> lk.Prop:
-    lk.goal_type(0 < 1)
-
-@lk.axiom(export_name="Nat.lt_irrefl")
-def nat_lt_irrefl(a: lk.Nat) -> lk.Prop:
-    lk.requires(a < a)
-    lk.goal_type(__kwFalse__)
-"#;
-    let _ = add_axiom_with_sig;
-    compile_module(env, nat_laws_py).expect("seed Nat semiring and order laws");
+fn seed_order_and_algebra_axioms(env: &mut Environment, nat: u32, add: u32) {
+    use leanker::syntax::{LEVEL_ONE, LEVEL_ZERO, intern_dotted_name};
+    let explicit = BinderInfo::Default;
+    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+    let nat_prop = env.exprs.mk_pi(0, explicit, nat, prop);
+    let relation = env.exprs.mk_pi(0, explicit, nat, nat_prop);
+    for name in ["Nat.le", "Nat.lt"] {
+        add_axiom_with_sig(env, name, vec![], relation, &[explicit; 2]);
+    }
+    let [mul, le, lt, zero, succ, eq, falsity] = [
+        ("Nat.mul", &[][..]),
+        ("Nat.le", &[]),
+        ("Nat.lt", &[]),
+        ("Nat.zero", &[]),
+        ("Nat.succ", &[]),
+        ("Eq", &[LEVEL_ONE]),
+        ("False", &[]),
+    ]
+    .map(|(name, levels)| {
+        let id = intern_dotted_name(&mut env.names, name);
+        env.exprs.mk_const(&env.levels, id, levels)
+    });
+    let eq = env.exprs.mk_app(eq, nat);
+    let one = env.exprs.mk_app(succ, zero);
+    // Each proposition below starts in the Nat parameter context. Shift it
+    // under the preceding hypotheses when constructing the final telescope.
+    macro_rules! term {
+        (($head:ident $lhs:tt $rhs:tt)) => {{
+            let lhs = term!($lhs);
+            let rhs = term!($rhs);
+            env.exprs.mk_app_many($head, &[lhs, rhs])
+        }};
+        ($atom:ident) => {
+            $atom
+        };
+    }
+    macro_rules! law {
+        ($name:literal [$($param:ident),*] [$($hyp:tt),*] $goal:tt) => {{
+            let params: &[&str] = &[$(stringify!($param)),*];
+            let count = params.len();
+            let mut indices = (0..count as u32).rev();
+            $(let $param = env.exprs.mk_bvar(indices.next().unwrap());)*
+            assert!(indices.next().is_none());
+            let hyps: &[u32] = &[$(term!($hyp)),*];
+            let goal = term!($goal);
+            let mut ty = env.exprs.lift_loose_bvars(goal, 0, hyps.len() as u32);
+            for (i, &hyp) in hyps.iter().enumerate().rev() {
+                let hyp = env.exprs.lift_loose_bvars(hyp, 0, i as u32);
+                ty = env.exprs.mk_pi(0, explicit, hyp, ty);
+            }
+            for _ in 0..count {
+                ty = env.exprs.mk_pi(0, explicit, nat, ty);
+            }
+            add_axiom_with_sig(env, concat!("Nat.", $name), vec![], ty,
+                &vec![explicit; count + hyps.len()]);
+        }};
+    }
+    law!("add_comm" [a,b] [] (eq (add a b) (add b a)));
+    law!("add_assoc" [a,b,c] [] (eq (add (add a b) c) (add a (add b c))));
+    law!("zero_add" [a] [] (eq (add zero a) a));
+    law!("add_zero" [a] [] (eq (add a zero) a));
+    law!("mul_comm" [a,b] [] (eq (mul a b) (mul b a)));
+    law!("mul_assoc" [a,b,c] [] (eq (mul (mul a b) c) (mul a (mul b c))));
+    law!("one_mul" [a] [] (eq (mul one a) a));
+    law!("mul_one" [a] [] (eq (mul a one) a));
+    law!("zero_mul" [a] [] (eq (mul zero a) zero));
+    law!("mul_zero" [a] [] (eq (mul a zero) zero));
+    law!("right_distrib" [a,b,c] [] (eq (mul (add a b) c) (add (mul a c) (mul b c))));
+    law!("le_refl" [a] [] (le a a));
+    law!("le_trans" [a,b,c] [(le a b),(le b c)] (le a c));
+    law!("le_antisymm" [a,b] [(le a b),(le b a)] (eq a b));
+    law!("le_of_lt" [a,b] [(lt a b)] (le a b));
+    law!("lt_of_lt_of_le" [a,b,c] [(lt a b),(le b c)] (lt a c));
+    law!("lt_of_le_of_lt" [a,b,c] [(le a b),(lt b c)] (lt a c));
+    law!("add_le_add" [a,b,c,d] [(le a b),(le c d)] (le (add a c) (add b d)));
+    law!("add_lt_add" [a,b,c,d] [(lt a b),(lt c d)] (lt (add a c) (add b d)));
+    law!("add_lt_add_of_lt_of_le" [a,b,c,d] [(lt a b),(le c d)] (lt (add a c) (add b d)));
+    law!("add_lt_add_of_le_of_lt" [a,b,c,d] [(le a b),(lt c d)] (lt (add a c) (add b d)));
+    law!("le_of_add_le_add_right" [a,b,c] [(le (add a b) (add c b))] (le a c));
+    law!("lt_of_add_lt_add_right" [a,b,c] [(lt (add a b) (add c b))] (lt a c));
+    law!("succ_le_of_lt" [a,b] [(lt a b)] (le (add a one) b));
+    law!("zero_le" [a] [] (le zero a));
+    law!("zero_lt_one" [] [] (lt zero one));
+    law!("lt_irrefl" [a] [(lt a a)] falsity);
 }

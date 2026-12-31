@@ -1,6 +1,6 @@
 # Working on leanker
 
-Build a small, reliable engine with shared semantics across language implementations, thin public adapters, and mechanical governance. Prefer fewer concepts and states over extra abstraction. Code and documentation are in English.
+Build a small, reliable Rust proof engine with thin public adapters and mechanical governance. Prefer fewer concepts and states over extra abstraction. Code and documentation are in English.
 
 ## Start with the task
 
@@ -24,4 +24,4 @@ bun run --silent tools compare peers --blocks 3
 bun run --silent tools status --pr NUMBER
 ```
 
-Keep raw benchmark outputs outside Git. Each language implementation follows its own language idioms inside `cpp/`, `rust/`, `go/`, or `python/` while sharing [`conformance/semantics.md`](conformance/semantics.md) and `conformance/vectors/`.
+Keep raw benchmark outputs outside Git. Rust code lives in `rust/`; integration tests in `rust/leanker/tests/` exercise the [engine semantics](conformance/semantics.md).

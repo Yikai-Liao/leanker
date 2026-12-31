@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause
+[package]
+name = "leanker-macros"
+version = "0.1.0"
+description = "Dependency-free procedural macros for the Leanker Rust contract surface"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+runtime-contracts = []
+
+[lints]
+workspace = true

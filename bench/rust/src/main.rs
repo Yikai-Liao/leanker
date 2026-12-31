@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 //! `benchkit.ipc.v1` benchmark worker for `leanker` (`kernel_ndjson_verify`,
-//! `kernel_def_eq_whnf`, `lk_python_compile`, `lk_resugar_lift`).
+//! `kernel_def_eq_whnf`).
 
 mod benchkit_sdk;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
 
-use benchkit_sdk::{CaseDef, Kernel, VerifyResult, fnv1a64, run_cli};
-use leanker::induct::{RawCtor, RawIndType, declare_inductive};
-use leanker::io::lift::{ExtractedDecl, lift_decls_to_python};
-use leanker::lang::compile_module_with_masks;
-use leanker::{
-    BinderInfo, CheckOptions, ConstantInfo, DeclKind, EnvMark, Environment, ExprId, Reducibility,
-    Safety, TypeChecker, check_ndjson, check_ndjson_reader,
-};
+use benchkit_sdk::{CaseDef, Kernel, VerifyResult, run_cli};
+use leanker::{CheckOptions, Environment, ExprId, TypeChecker, check_ndjson, check_ndjson_reader};
 
 fn build_ndjson_fixture(num_decls: usize) -> Vec<u8> {
     let mut s = String::from(
@@ -170,248 +164,6 @@ impl Kernel for DefEqWhnfKernel {
     }
 }
 
-fn seed_eq_and_nat_env() -> Environment {
-    let mut env = Environment::new();
-    // 1. Nat : Type 0 := zero | succ(n : Nat)
-    let nat_id = env.wk.nat;
-    let zero_id = env.wk.nat_zero;
-    let succ_id = env.wk.nat_succ;
-    let type0 = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ONE);
-    let nat_c = env.exprs.mk_const(&env.levels, nat_id, &[]);
-    let succ_ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
-    declare_inductive(
-        &mut env,
-        vec![RawIndType {
-            name: nat_id,
-            level_params: Vec::new(),
-            ty: type0,
-            num_params: 0,
-            num_indices: 0,
-            all: vec![nat_id],
-            ctors: vec![zero_id, succ_id],
-            num_nested: 0,
-            is_rec: true,
-            is_reflexive: false,
-            unsafe_decl: false,
-        }],
-        vec![
-            RawCtor {
-                name: zero_id,
-                level_params: Vec::new(),
-                ty: nat_c,
-                induct: nat_id,
-                cidx: 0,
-                num_params: 0,
-                num_fields: 0,
-                unsafe_decl: false,
-            },
-            RawCtor {
-                name: succ_id,
-                level_params: Vec::new(),
-                ty: succ_ty,
-                induct: nat_id,
-                cidx: 1,
-                num_params: 0,
-                num_fields: 1,
-                unsafe_decl: false,
-            },
-        ],
-    )
-    .expect("declare Nat");
-
-    // 2. Eq.{u} : {α : Sort u} -> α -> α -> Prop
-    let u_nm = leanker::syntax::intern_dotted_name(&mut env.names, "u");
-    let u_lvl = leanker::syntax::intern_level_param(&mut env.levels, u_nm);
-    let sort_u = env.exprs.mk_sort(&env.levels, u_lvl);
-    let prop = env.exprs.mk_sort(&env.levels, leanker::syntax::LEVEL_ZERO);
-    let eq_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq");
-    let eq_refl_id = leanker::syntax::intern_dotted_name(&mut env.names, "Eq.refl");
-    let b0 = env.exprs.mk_bvar(0);
-    let b1 = env.exprs.mk_bvar(1);
-    let p_rhs = env.exprs.mk_pi(0, BinderInfo::Default, b1, prop);
-    let p_lhs = env.exprs.mk_pi(0, BinderInfo::Default, b0, p_rhs);
-    let eq_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, p_lhs);
-    let eq_c = env.exprs.mk_const(&env.levels, eq_id, &[u_lvl]);
-    let refl_ret = env.exprs.mk_app_many(eq_c, &[b1, b0, b0]);
-    let refl_inner = env.exprs.mk_pi(0, BinderInfo::Default, b0, refl_ret);
-    let refl_ty = env.exprs.mk_pi(0, BinderInfo::Implicit, sort_u, refl_inner);
-    declare_inductive(
-        &mut env,
-        vec![RawIndType {
-            name: eq_id,
-            level_params: vec![u_nm],
-            ty: eq_ty,
-            num_params: 2,
-            num_indices: 1,
-            all: vec![eq_id],
-            ctors: vec![eq_refl_id],
-            num_nested: 0,
-            is_rec: false,
-            is_reflexive: false,
-            unsafe_decl: false,
-        }],
-        vec![RawCtor {
-            name: eq_refl_id,
-            level_params: vec![u_nm],
-            ty: refl_ty,
-            induct: eq_id,
-            cidx: 0,
-            num_params: 2,
-            num_fields: 0,
-            unsafe_decl: false,
-        }],
-    )
-    .expect("declare Eq");
-    env
-}
-
-const BENCH_PY_MOD_8: &str = r#"
-import leanker as lk
-
-class Pair[T](lk.Struct):
-    first: T
-    second: T
-
-type Bit = ZeroBit | OneBit
-
-def flip_bit(b: Bit) -> Bit:
-    match b:
-        case ZeroBit:
-            return OneBit
-        case OneBit:
-            return ZeroBit
-
-def make_nat_pair(x: lk.Nat) -> Pair[lk.Nat]:
-    return Pair(x, x)
-
-@lk.prop
-def PairFstEqSnd(x: lk.Nat) -> lk.Prop:
-    return make_nat_pair(x).first == make_nat_pair(x).second
-
-@lk.theorem(implements=PairFstEqSnd)
-def pair_fst_eq_snd(x: lk.Nat) -> lk.Prop:
-    return lk.refl()
-
-@lk.theorem
-def flip_flip_zero() -> lk.Prop:
-    assert flip_bit(flip_bit(ZeroBit)) == ZeroBit, lk.refl()
-
-@lk.theorem
-def simp_trans_chain(a: lk.Nat, b: lk.Nat, c: lk.Nat) -> lk.Prop:
-    lk.requires(h1=a == b, h2=b == c)
-    assert a == c, lk.simp()
-"#;
-
-struct PythonCompileKernel {
-    env: Environment,
-    mark: EnvMark,
-    last_compiled: usize,
-}
-
-impl PythonCompileKernel {
-    fn new() -> Self {
-        let mut env = seed_eq_and_nat_env();
-        let mark = env.checkpoint();
-        Self {
-            env,
-            mark,
-            last_compiled: 0,
-        }
-    }
-}
-
-impl Kernel for PythonCompileKernel {
-    fn run_batch(&mut self, batch: usize) {
-        let mut masks = HashMap::new();
-        for _ in 0..batch {
-            masks.clear();
-            let rep =
-                compile_module_with_masks(&mut self.env, &mut masks, black_box(BENCH_PY_MOD_8))
-                    .expect("compile bench python");
-            self.last_compiled = black_box(rep.compiled_constants.len());
-            self.env.rollback(&self.mark);
-        }
-    }
-
-    fn verify(&mut self, batch: usize) -> VerifyResult {
-        self.run_batch(batch.max(1));
-        let ok = self.last_compiled == 8;
-        VerifyResult {
-            ok,
-            digest: self.last_compiled as u64,
-            aux: BTreeMap::new(),
-            peak_extra_bytes: None,
-            error: String::new(),
-        }
-    }
-}
-
-struct ResugarLiftKernel {
-    env: Environment,
-    decls: Vec<ExtractedDecl>,
-    last_digest: u64,
-}
-
-impl ResugarLiftKernel {
-    fn new(count: usize) -> Self {
-        let mut env = seed_eq_and_nat_env();
-        let nat_c = env.exprs.mk_const(&env.levels, env.wk.nat, &[]);
-        let b0 = env.exprs.mk_bvar(0);
-        let ty = env.exprs.mk_pi(0, BinderInfo::Default, nat_c, nat_c);
-        let mut decls = Vec::with_capacity(count);
-        for i in 0..count {
-            let nm = leanker::syntax::intern_dotted_name(&mut env.names, &format!("lift_fn_{i}"));
-            let mut body = b0;
-            for _ in 0..(i % 4 + 1) {
-                let succ = env.exprs.mk_const(&env.levels, env.wk.nat_succ, &[]);
-                body = env.exprs.mk_app(succ, body);
-            }
-            let val = env.exprs.mk_lam(0, BinderInfo::Default, nat_c, body);
-            let info = ConstantInfo {
-                name: nm,
-                level_params: Vec::new(),
-                ty,
-                safety: Safety::Safe,
-                order_id: 0,
-                kind: DeclKind::Def {
-                    value: Some(val),
-                    reducibility: Reducibility::Regular(1),
-                },
-            };
-            leanker::add_decl_checked(&mut env, info.clone()).unwrap();
-            decls.push(ExtractedDecl {
-                info,
-                value: Some(val),
-            });
-        }
-        Self {
-            env,
-            decls,
-            last_digest: 0,
-        }
-    }
-}
-
-impl Kernel for ResugarLiftKernel {
-    fn run_batch(&mut self, batch: usize) {
-        for _ in 0..batch {
-            let py = lift_decls_to_python(black_box(&self.env), black_box(&self.decls));
-            self.last_digest = black_box(fnv1a64(py.as_bytes()));
-        }
-    }
-
-    fn verify(&mut self, batch: usize) -> VerifyResult {
-        self.run_batch(batch.max(1));
-        VerifyResult {
-            ok: self.last_digest != 0,
-            digest: self.last_digest,
-            aux: BTreeMap::new(),
-            peak_extra_bytes: None,
-            error: String::new(),
-        }
-    }
-}
-
 fn main() {
     let cases = vec![
         CaseDef {
@@ -437,24 +189,6 @@ fn main() {
             unit: "ops".to_owned(),
             columns: vec!["leanker/serial".to_owned()],
             prepare: Box::new(|_impl_id, _seed| Ok(Box::new(DefEqWhnfKernel::new(32)))),
-        },
-        CaseDef {
-            id: "lk_python_compile/scale=mod_8@serial".to_owned(),
-            operation: "lk_python_compile".to_owned(),
-            axes: BTreeMap::from([("scale".to_owned(), "mod_8".to_owned())]),
-            work_units: 8,
-            unit: "items".to_owned(),
-            columns: vec!["leanker/serial".to_owned()],
-            prepare: Box::new(|_impl_id, _seed| Ok(Box::new(PythonCompileKernel::new()))),
-        },
-        CaseDef {
-            id: "lk_resugar_lift/scale=decls_16@serial".to_owned(),
-            operation: "lk_resugar_lift".to_owned(),
-            axes: BTreeMap::from([("scale".to_owned(), "decls_16".to_owned())]),
-            work_units: 16,
-            unit: "items".to_owned(),
-            columns: vec!["leanker/serial".to_owned()],
-            prepare: Box::new(|_impl_id, _seed| Ok(Box::new(ResugarLiftKernel::new(16)))),
         },
     ];
     std::process::exit(run_cli(&cases, "rustc", "-C opt-level=3"));

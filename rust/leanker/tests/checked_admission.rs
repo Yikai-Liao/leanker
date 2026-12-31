@@ -84,3 +84,60 @@ fn checked_admission_rejects_invalid_declarations_and_theorems() {
     let nonprop = named(&mut env, "notProp");
     assert!(add_theorem_checked(&mut env, nonprop, vec![], type0, value_proof).is_err());
 }
+
+#[test]
+fn checked_admission_rejects_recursion_negative_fields_and_self_typed_prop() {
+    use leanker::induct::{RawCtor, RawIndType, declare_inductive};
+    let mut env = leanker::io::prelude::build_core_prelude().unwrap();
+    let nat = named(&mut env, "Nat");
+    let nat = env.exprs.mk_const(&env.levels, nat, &[]);
+    let function = named(&mut env, "Loop");
+    let callee = env.exprs.mk_const(&env.levels, function, &[]);
+    let arg = env.exprs.mk_bvar(0);
+    let call = env.exprs.mk_app(callee, arg);
+    let value = env.exprs.mk_lam(0, BinderInfo::Default, nat, call);
+    let ty = env.exprs.mk_pi(0, BinderInfo::Default, nat, nat);
+    let def = |value| DeclKind::Def {
+        value: Some(value),
+        reducibility: Reducibility::Abbrev,
+    };
+    assert!(add_decl_checked(&mut env, info(function, ty, def(value))).is_err());
+    assert!(env.get(function).is_none());
+
+    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+    let name = named(&mut env, "PropInProp");
+    assert!(add_decl_checked(&mut env, info(name, prop, def(prop))).is_err());
+    assert!(env.get(name).is_none());
+
+    let bad = named(&mut env, "Bad");
+    let ctor = named(&mut env, "Bad.mk");
+    let false_name = named(&mut env, "False");
+    let bad_c = env.exprs.mk_const(&env.levels, bad, &[]);
+    let falsity = env.exprs.mk_const(&env.levels, false_name, &[]);
+    let field = env.exprs.mk_pi(0, BinderInfo::Default, bad_c, falsity);
+    let ctor_ty = env.exprs.mk_pi(0, BinderInfo::Default, field, bad_c);
+    let result = declare_inductive(
+        &mut env,
+        vec![RawIndType {
+            name: bad,
+            ty: prop,
+            all: vec![bad],
+            ctors: vec![ctor],
+            is_rec: true,
+            ..Default::default()
+        }],
+        vec![RawCtor {
+            name: ctor,
+            ty: ctor_ty,
+            induct: bad,
+            cidx: 0,
+            num_fields: 1,
+            num_params: 0,
+            level_params: vec![],
+            unsafe_decl: false,
+        }],
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("positive"), "{error}");
+    assert!(env.get(bad).is_none() && env.get(ctor).is_none());
+}

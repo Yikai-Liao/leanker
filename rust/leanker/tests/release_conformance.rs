@@ -58,9 +58,13 @@ fn standalone_audit_explicit_and_inferred() {
 fn reports_five_error_kinds() {
     let valid = proof_path("prop_id.leanker");
     let unknown = proof_path("manifest.json");
+    let bad_proof = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/support/ill_typed.ndjson"
+    );
     for (request, kind) in [
         (
-            r#"{"cmd":"verify","inline_sources":["not valid python"]}"#.to_owned(),
+            format!(r#"{{"cmd":"verify","sources":["{bad_proof}"]}}"#),
             "proof_rejected",
         ),
         (
@@ -72,7 +76,7 @@ fn reports_five_error_kinds() {
             "unsupported_format",
         ),
         (
-            r#"{"cmd":"verify","sources":["/no/such/missing.py"]}"#.to_owned(),
+            r#"{"cmd":"verify","sources":["/no/such/missing.ndjson"]}"#.to_owned(),
             "missing_import",
         ),
         (
@@ -116,4 +120,19 @@ fn cli_versions_help_and_standalone_commands() {
             .status
             .success()
     );
+    for args in [
+        vec!["lift"],
+        vec!["stubgen"],
+        vec!["check"],
+        vec!["verify", "removed.py"],
+        vec![
+            "audit",
+            "--against",
+            &claim_path,
+            &leanker_path,
+            "removed.py",
+        ],
+    ] {
+        assert!(!cli(lk, &args).status.success(), "{args:?}");
+    }
 }

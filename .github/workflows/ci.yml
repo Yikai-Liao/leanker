@@ -26,16 +26,17 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|Cargo\.|policy\.toml|\.github/workflows/)'; then
+          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|proofs/|Cargo\.|policy\.toml|\.github/workflows/)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
   governance:
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       language: rust
+      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
 
   test:
     needs: [changes]
@@ -51,56 +52,23 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
       - run: cargo test --workspace --all-targets
-
-  python:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-      - run: uv tool install ruff && uv tool install ty
-      - run: ruff check python
-      - run: ty check python/leanker python/tests
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: ci-python-ubuntu-24.04
-      - run: uv build --wheel --sdist --out-dir dist
-      - run: |
-          python -m venv "${{ runner.temp }}/leanker-venv"
-          "${{ runner.temp }}/leanker-venv/bin/pip" install "$GITHUB_WORKSPACE"/dist/*.whl
-          (
-            cd "${{ runner.temp }}"
-            PATH=$("${{ runner.temp }}/leanker-venv/bin/python" -c 'import os; print(os.pathsep.join(p for p in os.environ["PATH"].split(os.pathsep) if ".cargo" not in p))')
-            export PATH
-            "${{ runner.temp }}/leanker-venv/bin/lk" --version
-            "${{ runner.temp }}/leanker-venv/bin/python" -c "import leanker as lk; assert lk.__version__ == '0.1.0'"
-            test -f "$GITHUB_WORKSPACE/proofs/prop_id.leanker"
-            test -f "$GITHUB_WORKSPACE/proofs/prop_id.claim.ndjson"
-            "${{ runner.temp }}/leanker-venv/bin/python" -m unittest discover -s "$GITHUB_WORKSPACE/python/tests"
-          )
-          mkdir -p "${{ runner.temp }}/sdist-check"
-          cd "${{ runner.temp }}/sdist-check"
-          python -m venv .venv
-          .venv/bin/pip install "$GITHUB_WORKSPACE"/dist/leanker-*.tar.gz
-          .venv/bin/lk --version
-          .venv/bin/python -c "import leanker as lk; assert lk.__version__ == '0.1.0'"
+      - run: cargo test --workspace --doc
+      - run: cargo check -p leanker --no-default-features
+      - run: cargo test -p leanker --no-default-features --test rust_surface_contracts
+      - run: cargo test -p leanker --test rust_surface_contracts --features runtime-contracts
 
   pr-benchmarks:
     if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
     needs: [changes, governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       language: rust
+      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@main
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
     with:
       language: rust
+      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec

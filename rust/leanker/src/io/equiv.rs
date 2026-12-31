@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 use flexser::JsonCursor;
 
 use crate::expr::{ExprId, ExprKind};
-use crate::io::lift::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
+use crate::io::axioms::collect_expr_footprint;
+use crate::io::cone::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
 use crate::io::olean::decode_olean_path_decls;
-use crate::lang::CompiledDecl;
 use crate::syntax::theory::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::syntax::{
     LEVEL_ZERO, LevelId, LevelView, NameBank, NameId, NameView, format_name, intern_level_imax,
@@ -125,6 +125,13 @@ pub fn audit_against_challenge_ndjson(
     let mut roots = Vec::with_capacity(cfg.theorem_names.len() + cfg.definition_names.len());
     roots.extend(cfg.theorem_names.iter().cloned());
     roots.extend(cfg.definition_names.iter().cloned());
+    if roots.is_empty() {
+        return Err(KernelError::new(
+            None,
+            "audit requires a nonempty target set",
+        ));
+    }
+    roots.extend(cfg.permitted_axioms.iter().cloned());
     let challenge = load_ndjson_cone(challenge_ndjson, &[], Some(&roots), false)?;
     let permitted: HashSet<_> = cfg.permitted_axioms.iter().collect();
     let mut xfer = Xfer {
@@ -137,6 +144,11 @@ pub fn audit_against_challenge_ndjson(
     for target in &cfg.theorem_names {
         let passed = audit(target, &mut report.violations, || {
             let oracle = lookup(xfer.src, target)?;
+            check(
+                oracle.safety == Safety::Safe
+                    && matches!(oracle.kind, DeclKind::Axiom | DeclKind::Theorem),
+                "reference must be a safe proposition signature or theorem",
+            )?;
             let solution = lookup(xfer.dst, target)?;
             check(
                 matches!(solution.kind, DeclKind::Theorem) && solution.safety == Safety::Safe,
@@ -159,7 +171,12 @@ pub fn audit_against_challenge_ndjson(
         });
         let Some(name) = passed else { continue };
         let base = report.violations.len();
-        let mask = const_axiom_masks.get(&name).copied().unwrap_or(0);
+        let Some(&mask) = const_axiom_masks.get(&name) else {
+            report
+                .violations
+                .push(format!("{target}: checked proof footprint missing"));
+            continue;
+        };
         audit(target, &mut report.violations, || {
             check(
                 mask & UNSAFE_OR_PARTIAL_BIT == 0,
@@ -167,21 +184,13 @@ pub fn audit_against_challenge_ndjson(
             )
         });
         let mut reached = Vec::new();
-        if mask & AXIOM_OVERFLOW_BIT != 0 || axiom_names.len() > 29 {
-            let decl = xfer
-                .dst
-                .get(name)
-                .expect("solution declaration was looked up");
-            let mut memo = HashMap::new();
-            let extra = HashMap::new();
-            let mut roots = vec![decl.ty];
-            if let DeclKind::Def { value: Some(v), .. } = &decl.kind {
-                roots.push(*v);
-            }
-            reached.extend(
-                crate::io::axioms::collect_expr_footprint(xfer.dst, &roots, &extra, &mut memo)
-                    .axioms,
-            );
+        if mask & AXIOM_OVERFLOW_BIT != 0
+            || axiom_names.len() > 30
+            || ((mask & !UNSAFE_OR_PARTIAL_BIT) >> axiom_names.len()) != 0
+        {
+            report
+                .violations
+                .push(format!("{target}: exact proof footprint unavailable"));
         } else {
             for (bit, ax) in axiom_names.iter().enumerate() {
                 if (mask >> bit) & 1 != 0 {
@@ -192,9 +201,15 @@ pub fn audit_against_challenge_ndjson(
         for ax in &reached {
             audit(target, &mut report.violations, || {
                 check(
-                    ax != "sorryAx" && permitted.contains(ax),
+                    !matches!(ax.as_str(), "sorryAx" | "__lk.todoAx") && permitted.contains(ax),
                     &format!("transitively depends on unpermitted axiom `{ax}`"),
-                )
+                )?;
+                let reference = lookup(xfer.src, ax)?;
+                check(
+                    matches!(reference.kind, DeclKind::Axiom),
+                    "permitted axiom missing from reference",
+                )?;
+                xfer.definition(reference.name, &lookup(xfer.dst, ax)?)
             });
         }
         reached.sort();
@@ -203,103 +218,175 @@ pub fn audit_against_challenge_ndjson(
             report.verified_theorems.push(target.clone());
         }
     }
+    for target in &cfg.definition_names {
+        audit(target, &mut report.violations, || {
+            let expected = lookup(xfer.src, target)?;
+            xfer.definition(expected.name, &lookup(xfer.dst, target)?)
+        });
+    }
     report.ok =
         report.violations.is_empty() && report.verified_theorems.len() == cfg.theorem_names.len();
     Ok(report)
 }
 
-/// Verifies strict kernel equivalence of Python-compiled declarations against binary `.olean`s and withheld oracles.
+/// Compares candidate declarations against binary `.olean` and withheld declaration bodies.
+/// Candidate proof terms must be provided in the candidate environment's arenas; the
+/// kernel's admitted theorem headers alone cannot certify equivalence of proof bodies.
 pub fn audit_strict_olean_equivalence(
     solution_env: &mut Environment,
     oracle_oleans: &[PathBuf],
     withheld_oracles: &[ExtractedDecl],
-    compiled_decls: &[CompiledDecl],
+    candidate_decls: &[ExtractedDecl],
 ) -> Result<OleanEquivReport, KernelError> {
     let mut report = OleanEquivReport::default();
+    let candidates: HashMap<_, _> = candidate_decls.iter().map(|d| (d.info.name, d)).collect();
+    if candidates.len() != candidate_decls.len() {
+        return Err(KernelError::new(None, "duplicate candidate declaration"));
+    }
+    let candidate_bodies = retained_bodies(solution_env, candidate_decls, true);
+    let mut binary = Vec::new();
     for path in oracle_oleans {
-        for (oracle, value) in decode_olean_path_decls(path, solution_env)? {
-            let name = format_name(&solution_env.names, oracle.name);
-            if name.contains("._proof_") || name.contains("._@.") || name.starts_with("_private.") {
-                continue;
-            }
-            let result = audit(&name, &mut report.violations, || {
-                let solution = lookup(solution_env, &name)?;
-                check(
-                    solution.safety == Safety::Safe && oracle.safety == Safety::Safe,
-                    "non-safe declaration in .olean check",
-                )?;
-                check(
-                    solution.level_params == oracle.level_params,
-                    "universe level_params mismatch vs binary .olean",
-                )?;
-                compare(solution_env, solution.ty, oracle.ty)?;
-                match (oracle.kind, solution.kind) {
-                    (DeclKind::Theorem, DeclKind::Theorem) => Ok(()),
-                    (
-                        DeclKind::Def { .. },
-                        DeclKind::Def {
-                            value: Some(body), ..
-                        },
-                    ) => compare(solution_env, body, value.ok_or("missing .olean def body")?),
-                    _ => Err("declaration kind mismatch vs binary .olean".into()),
+        binary.extend(
+            decode_olean_path_decls(path, solution_env)?
+                .into_iter()
+                .map(|(info, value)| ExtractedDecl { info, value }),
+        );
+    }
+    let oracle_bodies = retained_bodies(solution_env, binary.iter().chain(withheld_oracles), false);
+    let mut seen = HashSet::new();
+    for (is_binary, oracle) in binary
+        .iter()
+        .map(|d| (true, d))
+        .chain(withheld_oracles.iter().map(|d| (false, d)))
+    {
+        let name = format_name(&solution_env.names, oracle.info.name);
+        let result = audit(&name, &mut report.violations, || {
+            check(
+                seen.insert(oracle.info.name),
+                "duplicate oracle declaration",
+            )?;
+            let admitted = lookup(solution_env, &name)?;
+            let solution = candidates
+                .get(&oracle.info.name)
+                .ok_or("missing retained candidate declaration")?;
+            check(
+                solution.info.ty == admitted.ty
+                    && solution.info.level_params == admitted.level_params,
+                "candidate header differs from checked admission",
+            )?;
+            check(
+                admitted.safety == Safety::Safe
+                    && solution.info.safety == Safety::Safe
+                    && oracle.info.safety == Safety::Safe,
+                "non-safe declaration in strict comparison",
+            )?;
+            let theorem = match (&admitted.kind, &solution.info.kind, &oracle.info.kind) {
+                (DeclKind::Theorem, DeclKind::Theorem, DeclKind::Theorem) => true,
+                (DeclKind::Def { value, .. }, DeclKind::Def { .. }, DeclKind::Def { .. }) => {
+                    check(
+                        *value == solution.value,
+                        "candidate body differs from checked admission",
+                    )?;
+                    false
                 }
-            });
-            if result.is_some() {
+                _ => return Err("declaration kind mismatch in strict comparison".into()),
+            };
+            check(
+                solution.info.level_params == oracle.info.level_params,
+                "universe level_params mismatch",
+            )?;
+            let a = solution.value.ok_or("missing candidate body")?;
+            let b = oracle.value.ok_or("missing oracle body")?;
+            for (decl, body, bodies) in [
+                (solution.info.ty, a, &candidate_bodies),
+                (oracle.info.ty, b, &oracle_bodies),
+            ] {
+                check_body(solution_env, &admitted, decl, body, theorem)
+                    .map_err(|e| e.to_string())?;
+                let footprint = collect_expr_footprint(
+                    solution_env,
+                    &[decl, body],
+                    bodies,
+                    &mut HashMap::new(),
+                );
+                check(
+                    !footprint.has_unsafe
+                        && !footprint.has_todo
+                        && !footprint.incomplete
+                        && footprint.axioms.is_empty(),
+                    "strict comparison encountered a prohibited proof footprint",
+                )?;
+            }
+            Ok(DeclEquivCert {
+                name: name.clone(),
+                kind: if theorem { "theorem" } else { "def" }.into(),
+                type_def_eq: def_eq_typed(solution_env, solution.info.ty, oracle.info.ty),
+                value_def_eq: def_eq_typed(solution_env, a, b),
+                type_alpha_eq: is_alpha_eq(solution_env, solution.info.ty, oracle.info.ty),
+                value_alpha_eq: is_alpha_eq(solution_env, a, b),
+                exact_expr_id_eq: a == b,
+            })
+        });
+        if let Some(cert) = result {
+            for (ok, msg) in [
+                (cert.type_def_eq, "type differs from oracle"),
+                (cert.value_def_eq, "body differs from oracle"),
+            ] {
+                audit(&name, &mut report.violations, || check(ok, msg));
+            }
+            if is_binary && cert.type_def_eq && cert.value_def_eq {
                 report.verified_binary_olean_decls.push(name);
             }
+            report.decl_certs.push(cert);
         }
     }
-    let compiled: HashMap<_, _> = compiled_decls.iter().map(|d| (d.name, d)).collect();
-    for oracle in withheld_oracles {
-        let name = format_name(&solution_env.names, oracle.info.name);
-        let Some(solution) = audit(&name, &mut report.violations, || {
-            compiled
-                .get(&oracle.info.name)
-                .copied()
-                .ok_or("withheld Lean declaration was not compiled from Python".into())
-        }) else {
-            continue;
-        };
-        let type_def_eq = def_eq_typed(solution_env, solution.ty, oracle.info.ty);
-        let value_def_eq = oracle
-            .value
-            .is_some_and(|v| def_eq_typed(solution_env, solution.value, v));
-        for (ok, message) in [
-            (
-                matches!(oracle.info.kind, DeclKind::Theorem) == solution.is_theorem,
-                "kind mismatch vs original Lean",
-            ),
-            (
-                oracle.info.level_params == solution.level_params,
-                "level_params mismatch vs original Lean",
-            ),
-            (type_def_eq, "Python type differs from original Lean type"),
-            (
-                value_def_eq,
-                "Python body/proof term differs from original Lean term",
-            ),
-        ] {
-            audit(&name, &mut report.violations, || check(ok, message));
-        }
-        report.decl_certs.push(DeclEquivCert {
-            name,
-            kind: if solution.is_theorem {
-                "theorem"
-            } else {
-                "def"
-            }
-            .into(),
-            type_def_eq,
-            value_def_eq,
-            type_alpha_eq: is_alpha_eq(solution_env, solution.ty, oracle.info.ty),
-            value_alpha_eq: oracle
-                .value
-                .is_some_and(|v| is_alpha_eq(solution_env, solution.value, v)),
-            exact_expr_id_eq: oracle.value == Some(solution.value),
-        });
-    }
-    report.ok = report.violations.is_empty();
+    report.ok = !report.decl_certs.is_empty() && report.violations.is_empty();
     Ok(report)
+}
+
+// An omitted or invalid dependency proof is not evidence of an empty footprint.
+fn retained_bodies<'a>(
+    env: &mut Environment,
+    decls: impl IntoIterator<Item = &'a ExtractedDecl>,
+    candidate: bool,
+) -> HashMap<NameId, ExprId> {
+    decls
+        .into_iter()
+        .filter_map(|d| {
+            let theorem = matches!(d.info.kind, DeclKind::Theorem);
+            if !theorem && !matches!(d.info.kind, DeclKind::Opaque) {
+                return None;
+            }
+            let admitted = env.get(d.info.name)?.clone();
+            let body = d.value?;
+            if admitted.safety != Safety::Safe
+                || d.info.safety != Safety::Safe
+                || admitted.level_params != d.info.level_params
+                || (theorem && !matches!(admitted.kind, DeclKind::Theorem))
+                || (!theorem && !matches!(admitted.kind, DeclKind::Opaque))
+                || (candidate && d.info.ty != admitted.ty)
+                || check_body(env, &admitted, d.info.ty, body, theorem).is_err()
+            {
+                return None;
+            }
+            Some((d.info.name, body))
+        })
+        .collect()
+}
+
+fn check_body(
+    env: &mut Environment,
+    admitted: &ConstantInfo,
+    ty: ExprId,
+    body: ExprId,
+    theorem: bool,
+) -> Result<(), KernelError> {
+    env.check_expr_wf(ty, &admitted.level_params, Safety::Safe)?;
+    env.check_expr_wf(body, &admitted.level_params, Safety::Safe)?;
+    env.with_tc(|tc| {
+        tc.prepare_for_decl(admitted.order_id);
+        tc.check_decl_body(ty, body, theorem)
+    })
 }
 
 fn check(ok: bool, message: &str) -> Result<(), String> {

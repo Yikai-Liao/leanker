@@ -50,22 +50,6 @@ pub(super) fn restore(id: u64, session: VerifierSession) {
     }
 }
 
-pub(super) fn validate_allowed_axioms(
-    session_allowed: Option<&Vec<String>>,
-    req_allowed: Option<&Vec<String>>,
-    env_axioms: &[String],
-    run_axioms: &[String],
-) -> Result<(), String> {
-    for policy in [session_allowed, req_allowed].into_iter().flatten() {
-        for axiom in env_axioms.iter().chain(run_axioms) {
-            if !policy.contains(axiom) {
-                return Err(format!("policy_violation: unpermitted axiom {axiom}"));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');

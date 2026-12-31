@@ -16,7 +16,7 @@ use flexser::{
 use stria::FlatMap;
 
 use crate::check::checker::WorkerTcSession;
-use crate::induct::{
+use crate::check::induct::{
     DeferredInductive, RawCtor, RawIndType, RawRec, check_and_add_quot, has_dup_names,
     try_admit_inductive_deferred, verify_inductive_deferred,
 };

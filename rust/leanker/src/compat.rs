@@ -13,6 +13,14 @@ pub mod env {
 
     pub use crate::syntax::theory::*;
 }
+/// Compatibility exports for inductive and quotient declaration admission.
+pub mod induct {
+    pub use crate::check::induct::{
+        DeferredInductive, RawCtor, RawIndType, RawRec, check_and_add_inductive,
+        check_and_add_quot, declare_inductive, has_dup_names, try_admit_inductive_deferred,
+        verify_inductive_deferred,
+    };
+}
 /// Compatibility exports for NDJSON and framed environment import.
 pub mod import {
     pub use crate::io::import::*;

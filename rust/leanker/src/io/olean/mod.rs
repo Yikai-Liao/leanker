@@ -21,7 +21,7 @@ use rayon::prelude::*;
 use stria::FlatMap;
 
 use crate::check::checker::TypeChecker;
-use crate::induct::{
+use crate::check::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
 use crate::io::import::{CheckOptions, CheckReport, VerifiedExport};

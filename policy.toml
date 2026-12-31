@@ -28,7 +28,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/induct.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
 
@@ -51,7 +50,10 @@ globs = [
   "rust/leanker/src/check/context.rs",
   "rust/leanker/src/check/conv.rs",
   "rust/leanker/src/check/delta.rs",
+  "rust/leanker/src/check/induct.rs",
+  "rust/leanker/src/check/induct_nested.rs",
   "rust/leanker/src/check/infer.rs",
+  "rust/leanker/src/check/recursor.rs",
   "rust/leanker/src/check/relevance.rs",
   "rust/leanker/src/check/runtime.rs",
   "rust/leanker/src/check/session.rs",
@@ -66,7 +68,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/induct.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
 
@@ -79,7 +80,6 @@ nbe = [
 ]
 check = [
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/induct.rs",
 ]
 io = [
   "rust/leanker/src/io/**/*.rs",
@@ -120,7 +120,7 @@ reason = "Refactor-phase nbe contains the enumerated operational reduction VM mo
 name = "s2-check-allowlist"
 dir = "rust/leanker/src/check"
 extensions = [".rs"]
-allow_files = ["admission.rs", "api.rs", "checker.rs", "conv.rs", "delta.rs", "infer.rs", "mod.rs", "neutral.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs", "context.rs"]
+allow_files = ["admission.rs", "api.rs", "checker.rs", "context.rs", "conv.rs", "delta.rs", "induct.rs", "induct_nested.rs", "infer.rs", "mod.rs", "neutral.rs", "recursor.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs"]
 reason = "Refactor-phase check contains the enumerated CIC judgment modules plus mod.rs."
 
 
@@ -244,15 +244,15 @@ reason = "Refactor-phase checking retains expression, inductive, and telemetry d
 [[boundaries]]
 name = "b3a-s2-conv-internal-dag"
 files = ["rust/leanker/src/check/conv.rs"]
-forbid_imports = ['^crate::check::(?:infer|induct|recursor|checker)\b']
-forbid_patterns = ['crate::check::(?:infer|induct|recursor|checker)\b']
+forbid_imports = ['^crate::check::(?:infer|induct|induct_nested|recursor|checker)\b']
+forbid_patterns = ['crate::check::(?:infer|induct|induct_nested|recursor|checker)\b']
 reason = "check/conv.rs sits at the bottom of S2 and must remain acyclic (conv <- infer <- {induct, recursor} <- checker)."
 
 [[boundaries]]
 name = "b3b-s2-infer-internal-dag"
 files = ["rust/leanker/src/check/infer.rs"]
-forbid_imports = ['^crate::check::(?:induct|recursor|checker)\b']
-forbid_patterns = ['crate::check::(?:induct|recursor|checker)\b']
+forbid_imports = ['^crate::check::(?:induct|induct_nested|recursor|checker)\b']
+forbid_patterns = ['crate::check::(?:induct|induct_nested|recursor|checker)\b']
 reason = "check/infer.rs sits below induct/recursor/checker in the S2 internal DAG."
 
 [[boundaries]]
@@ -270,6 +270,7 @@ files = [
   "rust/leanker/src/check/conv.rs",
   "rust/leanker/src/check/infer.rs",
   "rust/leanker/src/check/induct.rs",
+  "rust/leanker/src/check/induct_nested.rs",
   "rust/leanker/src/check/recursor.rs",
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
@@ -341,14 +342,15 @@ files = [
   "rust/leanker/src/check/mod.rs",
   "rust/leanker/src/check/conv.rs",
   "rust/leanker/src/check/infer.rs",
+  "rust/leanker/src/check/induct_nested.rs",
   "rust/leanker/src/check/recursor.rs",
 ]
 forbid_patterns = [
   '\b(?:begin_stage|rollback_stage|commit_stage)\b',
-  '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
+  '&mut\s+(?:crate::syntax::(?:theory::)?)?(?:Theory|Environment)\b',
   '\bsyntax::commit\b',
 ]
-reason = "check/{mod,conv,infer,recursor}.rs operate over strictly read-only &Theory without staging mutation."
+reason = "check/{mod,conv,infer,induct_nested,recursor}.rs operate over strictly read-only &Environment/&Theory without staging mutation."
 
 [[boundaries]]
 name = "b8-paradigm-p3-and-no-inline-tests"
@@ -377,28 +379,6 @@ forbid_patterns = [
   '&(?:mut\s+)?dyn\b',
 ]
 reason = "TCB strata (S0..S2) must remain 100% deterministic, allocation-bounded, single-threaded, and free of interior mutability or lint suppressions."
-
-[[boundaries]]
-name = "legacy-tcb-isolation"
-files = [
-  "rust/leanker/src/induct.rs",
-]
-forbid_imports = [
-  "crate::surface",
-  "crate::compat",
-  "leanker_macros",
-  "crate::solve",
-  "crate::io",
-  "crate::open",
-  "crate::olean",
-  "crate::import",
-  "crate::driver",
-  "crate::audit",
-]
-forbid_patterns = [
-  'crate::(?:solve|io|open|olean|import|driver|audit)\b',
-]
-reason = "Surviving flat TCB modules under migration must never depend on S3 frontend, tactics, I/O readers, or driver."
 
 [[boundaries]]
 name = "no-domain-intrinsics-in-compiler"
@@ -489,20 +469,11 @@ files = ["rust/leanker/tests/**/*.rs"]
 max_lines = 600
 reason = "Integration and adversarial test targets stay modular (<= 600 SLOC/file)."
 
-# Monotone Stage-A Legacy Quarantine Ratchets (strictly decrease to 0 and delete upon split):
-
-[[max_loc]]
-name = "legacy-quarantine-induct"
-files = ["rust/leanker/src/induct.rs"]
-max_lines = 1559
-reason = "Quarantine ratchet for flat src/induct.rs (migrating to S2 check/{induct,recursor}.rs <= 550 SLOC)."
-
-
 [[max_loc]]
 name = "universal-src-backstop"
 files = ["rust/leanker/src/**/*.rs"]
-max_lines = 1559
-reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src/; ratchets down to 750 as quarantine entries delete."
+max_lines = 750
+reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src/ (all root legacy quarantine ratchets retired)."
 
 # Milestone 3a preserves the existing Environment and TypeChecker representations.
 # The theory cache points to check state, and reduction methods share checker state.

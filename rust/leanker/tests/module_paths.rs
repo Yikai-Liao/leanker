@@ -8,6 +8,11 @@ use leanker::{CheckOptions, Environment, KernelError, ScopedTcSession, TypeCheck
 fn environment_and_checker_paths_share_types() {
     let _: Option<leanker::expr::ExprArena> = None::<leanker::syntax::expr::ExprBank>;
     let _: Option<leanker::ExprArena> = None::<leanker::syntax::ExprBank>;
+    let _: Option<leanker::induct::RawIndType> = None::<leanker::check::induct::RawIndType>;
+    let _: Option<leanker::induct::DeferredInductive> =
+        None::<leanker::check::induct::DeferredInductive>;
+    let _ = leanker::induct::declare_inductive;
+    let _ = leanker::induct::check_and_add_quot;
     let env = Environment::new();
     let canonical: &leanker::syntax::theory::Environment = &env;
     let compatibility: &leanker::env::Environment = canonical;

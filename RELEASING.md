@@ -2,6 +2,8 @@
 
 The Rust package and proc-macro versions live in `rust/leanker/Cargo.toml` and `rust/leanker-macros/Cargo.toml`. Keep them in sync. Native releases use annotated `vX.Y.Z` tags matching these versions.
 
+The initial native-only `0.1.0` cut ships native binaries and the Rust crate surface only, with no Python wheels, source distribution, or C ABI.
+
 ## Preflight
 
 1. Run `bun run --silent tools check` and the Rust checks in [CI](.github/workflows/ci.yml).

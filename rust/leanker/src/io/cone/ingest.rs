@@ -3,15 +3,14 @@
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 
 use super::parse::{parse_raw_ind_group, parse_raw_scalar_decl};
-use super::records::{
-    AXIOM_OVERFLOW_BIT, RawDeclRec, UNSAFE_OR_PARTIAL_BIT, cone_err, get_ie_mask, read_u32_pair,
-    res_level, res_name, set_ax_mask,
+use super::records::{RawDeclRec, cone_err, read_u32_pair, res_level, res_name};
+use crate::io::cone_scan::{
+    CONST_REF_TAG, EMPTY_EDGES, LET_EXTRA_TAG, MISSING_IE, MISSING_NAME, NONE_IE, TAG_HI_MASK,
 };
-use crate::io::cone_scan::{CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE};
-use crate::syntax::theory::{KernelError, Safety};
+use crate::syntax::theory::KernelError;
 use crate::syntax::{
-    LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, format_name, intern_level_imax,
-    intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
+    LEVEL_ZERO, LevelBank, LevelId, NameBank, NameId, intern_level_imax, intern_level_max,
+    intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
 };
 
 pub(super) struct Pass1State<'a> {
@@ -21,10 +20,15 @@ pub(super) struct Pass1State<'a> {
     pub(super) level_map: &'a mut Vec<LevelId>,
     pub(super) ie_edges: &'a mut Vec<[u32; 2]>,
     pub(super) let_extra: &'a mut Vec<[u32; 2]>,
-    pub(super) ie_ax_mask: &'a mut Vec<u32>,
-    pub(super) axiom_names: &'a mut Vec<String>,
-    pub(super) ax_masks: &'a mut Vec<u32>,
     pub(super) raw_decls: &'a mut Vec<RawDeclRec>,
+}
+
+fn read_ie_index(c: &mut JsonCursor<'_, '_>) -> flexser::Result<u32> {
+    let id = c.read_u32()?;
+    if id & TAG_HI_MASK != 0 {
+        return Err(SerError::new(ErrorCode::InvalidSyntax, c.position()));
+    }
+    Ok(id)
 }
 
 pub(super) fn pass1_record(
@@ -38,9 +42,6 @@ pub(super) fn pass1_record(
         level_map,
         ie_edges,
         let_extra,
-        ie_ax_mask,
-        axiom_names,
-        ax_masks,
         raw_decls,
     } = st;
     let mut rec_in: Option<usize> = None;
@@ -53,7 +54,6 @@ pub(super) fn pass1_record(
     let mut lvl_imax: Option<(u32, u32)> = None;
     let mut rec_ie: Option<usize> = None;
     let mut edge = [NONE_IE, NONE_IE];
-    let mut mask = 0u32;
     let mut inner_err: Option<KernelError> = None;
 
     let sres = cur.read_object(|key, c| match key {
@@ -115,47 +115,36 @@ pub(super) fn pass1_record(
             Ok(())
         }
         "ie" => {
-            rec_ie = Some(c.read_u64()? as usize);
+            rec_ie = Some(read_ie_index(c)? as usize);
             Ok(())
         }
         "bvar" | "sort" | "natVal" | "strVal" => c.skip_value(),
         "const" => c.read_object(|k2, c2| match k2 {
             "name" => {
                 let raw_n = c2.read_u64()?;
-                if let Ok(nid) = res_name(name_map, raw_n) {
-                    edge[0] = CONST_REF_TAG | nid;
-                    mask |= ax_masks.get(nid as usize).copied().unwrap_or(0);
-                }
+                edge[0] = res_name(name_map, raw_n).map_or(MISSING_IE, |nid| CONST_REF_TAG | nid);
                 Ok(())
             }
             _ => c2.skip_value(),
         }),
         "app" => c.read_object(|k2, c2| match k2 {
             "fn" => {
-                let f = c2.read_u32()?;
-                edge[0] = f;
-                mask |= get_ie_mask(ie_ax_mask, f);
+                edge[0] = read_ie_index(c2)?;
                 Ok(())
             }
             "arg" => {
-                let a = c2.read_u32()?;
-                edge[1] = a;
-                mask |= get_ie_mask(ie_ax_mask, a);
+                edge[1] = read_ie_index(c2)?;
                 Ok(())
             }
             _ => c2.skip_value(),
         }),
         "lam" | "forallE" => c.read_object(|k2, c2| match k2 {
             "type" => {
-                let t = c2.read_u32()?;
-                edge[0] = t;
-                mask |= get_ie_mask(ie_ax_mask, t);
+                edge[0] = read_ie_index(c2)?;
                 Ok(())
             }
             "body" => {
-                let b = c2.read_u32()?;
-                edge[1] = b;
-                mask |= get_ie_mask(ie_ax_mask, b);
+                edge[1] = read_ie_index(c2)?;
                 Ok(())
             }
             _ => c2.skip_value(),
@@ -164,22 +153,19 @@ pub(super) fn pass1_record(
             let (mut t, mut v, mut b) = (NONE_IE, NONE_IE, NONE_IE);
             c.read_object(|k2, c2| match k2 {
                 "type" => {
-                    t = c2.read_u32()?;
+                    t = read_ie_index(c2)?;
                     Ok(())
                 }
                 "value" => {
-                    v = c2.read_u32()?;
+                    v = read_ie_index(c2)?;
                     Ok(())
                 }
                 "body" => {
-                    b = c2.read_u32()?;
+                    b = read_ie_index(c2)?;
                     Ok(())
                 }
                 _ => c2.skip_value(),
             })?;
-            mask |= get_ie_mask(ie_ax_mask, t)
-                | get_ie_mask(ie_ax_mask, v)
-                | get_ie_mask(ie_ax_mask, b);
             let idx = let_extra.len() as u32;
             let_extra.push([v, b]);
             edge = [t, LET_EXTRA_TAG | idx];
@@ -188,25 +174,18 @@ pub(super) fn pass1_record(
         "proj" => c.read_object(|k2, c2| match k2 {
             "typeName" => {
                 let raw_n = c2.read_u64()?;
-                if let Ok(nid) = res_name(name_map, raw_n) {
-                    edge[1] = CONST_REF_TAG | nid;
-                    mask |= ax_masks.get(nid as usize).copied().unwrap_or(0);
-                }
+                edge[1] = res_name(name_map, raw_n).map_or(MISSING_IE, |nid| CONST_REF_TAG | nid);
                 Ok(())
             }
             "struct" => {
-                let s = c2.read_u32()?;
-                edge[0] = s;
-                mask |= get_ie_mask(ie_ax_mask, s);
+                edge[0] = read_ie_index(c2)?;
                 Ok(())
             }
             _ => c2.skip_value(),
         }),
         "mdata" => c.read_object(|k2, c2| match k2 {
             "expr" => {
-                let e = c2.read_u32()?;
-                edge[0] = e;
-                mask |= get_ie_mask(ie_ax_mask, e);
+                edge[0] = read_ie_index(c2)?;
                 Ok(())
             }
             _ => c2.skip_value(),
@@ -214,83 +193,6 @@ pub(super) fn pass1_record(
         "axiom" | "def" | "thm" | "opaque" | "quot" => {
             match parse_raw_scalar_decl(key, c, name_map) {
                 Ok(rec) => {
-                    let m = match &rec {
-                        RawDeclRec::Axiom {
-                            name,
-                            ty_ie,
-                            unsafe_decl,
-                            ..
-                        } => {
-                            let ax_bit = if axiom_names.len() < 30 {
-                                let b = 1u32 << axiom_names.len();
-                                axiom_names.push(format_name(names, *name));
-                                b
-                            } else {
-                                AXIOM_OVERFLOW_BIT
-                            };
-                            let m = ax_bit
-                                | get_ie_mask(ie_ax_mask, *ty_ie)
-                                | if *unsafe_decl {
-                                    UNSAFE_OR_PARTIAL_BIT
-                                } else {
-                                    0
-                                };
-                            set_ax_mask(ax_masks, *name, m);
-                            m
-                        }
-                        RawDeclRec::Def {
-                            name,
-                            ty_ie,
-                            val_ie,
-                            safety,
-                            ..
-                        } => {
-                            let m = get_ie_mask(ie_ax_mask, *ty_ie)
-                                | get_ie_mask(ie_ax_mask, *val_ie)
-                                | if *safety != Safety::Safe {
-                                    UNSAFE_OR_PARTIAL_BIT
-                                } else {
-                                    0
-                                };
-                            set_ax_mask(ax_masks, *name, m);
-                            m
-                        }
-                        RawDeclRec::Thm {
-                            name,
-                            ty_ie,
-                            val_ie,
-                            ..
-                        } => {
-                            let m =
-                                get_ie_mask(ie_ax_mask, *ty_ie) | get_ie_mask(ie_ax_mask, *val_ie);
-                            set_ax_mask(ax_masks, *name, m);
-                            m
-                        }
-                        RawDeclRec::Opaque {
-                            name,
-                            ty_ie,
-                            val_ie,
-                            unsafe_decl,
-                            ..
-                        } => {
-                            let m = get_ie_mask(ie_ax_mask, *ty_ie)
-                                | get_ie_mask(ie_ax_mask, *val_ie)
-                                | if *unsafe_decl {
-                                    UNSAFE_OR_PARTIAL_BIT
-                                } else {
-                                    0
-                                };
-                            set_ax_mask(ax_masks, *name, m);
-                            m
-                        }
-                        RawDeclRec::Quot { name, ty_ie, .. } => {
-                            let m = get_ie_mask(ie_ax_mask, *ty_ie);
-                            set_ax_mask(ax_masks, *name, m);
-                            m
-                        }
-                        RawDeclRec::Inductive { .. } => 0,
-                    };
-                    let _ = m;
                     raw_decls.push(rec);
                     Ok(())
                 }
@@ -302,37 +204,6 @@ pub(super) fn pass1_record(
         }
         "inductive" => match parse_raw_ind_group(c, name_map) {
             Ok((types, ctors, recs)) => {
-                let mut gmask = 0u32;
-                for t in &types {
-                    gmask |= get_ie_mask(ie_ax_mask, t.ty_ie);
-                    if t.unsafe_decl {
-                        gmask |= UNSAFE_OR_PARTIAL_BIT;
-                    }
-                }
-                for ct in &ctors {
-                    gmask |= get_ie_mask(ie_ax_mask, ct.ty_ie);
-                    if ct.unsafe_decl {
-                        gmask |= UNSAFE_OR_PARTIAL_BIT;
-                    }
-                }
-                for rc in &recs {
-                    gmask |= get_ie_mask(ie_ax_mask, rc.ty_ie);
-                    if rc.unsafe_decl {
-                        gmask |= UNSAFE_OR_PARTIAL_BIT;
-                    }
-                    for rl in &rc.rules {
-                        gmask |= get_ie_mask(ie_ax_mask, rl.rhs_ie);
-                    }
-                }
-                for t in &types {
-                    set_ax_mask(ax_masks, t.name, gmask);
-                }
-                for ct in &ctors {
-                    set_ax_mask(ax_masks, ct.name, gmask);
-                }
-                for rc in &recs {
-                    set_ax_mask(ax_masks, rc.name, gmask);
-                }
                 raw_decls.push(RawDeclRec::Inductive { types, ctors, recs });
                 Ok(())
             }
@@ -360,7 +231,10 @@ pub(super) fn pass1_record(
             return Err(cone_err("malformed name record"));
         };
         if idx >= name_map.len() {
-            name_map.resize(idx + 1, 0);
+            name_map.resize(idx + 1, MISSING_NAME);
+        }
+        if name_map[idx] != MISSING_NAME {
+            return Err(cone_err(format!("duplicate raw name {idx}")));
         }
         name_map[idx] = nid;
     } else if let Some(idx) = rec_il {
@@ -387,11 +261,12 @@ pub(super) fn pass1_record(
         level_map[idx] = lid;
     } else if let Some(idx) = rec_ie {
         if idx >= ie_edges.len() {
-            ie_edges.resize(idx + 1, [NONE_IE, NONE_IE]);
-            ie_ax_mask.resize(idx + 1, 0);
+            ie_edges.resize(idx + 1, EMPTY_EDGES);
+        }
+        if ie_edges[idx] != EMPTY_EDGES {
+            return Err(cone_err(format!("duplicate raw expression {idx}")));
         }
         ie_edges[idx] = edge;
-        ie_ax_mask[idx] = mask;
     }
     Ok(())
 }

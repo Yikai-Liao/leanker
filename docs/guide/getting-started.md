@@ -37,6 +37,8 @@ fn advance(x: u8) -> u8 {
 }
 ```
 
-Contracts run in the defining crate's test builds. To instrument normal builds, enable `leanker/runtime-contracts`; for detached predicates in those builds, forward the feature in your crate and use `lk::specs!(runtime)`. `lk::specs!()` mounts `src/specs/mod.rs` for tests only, and `lk::proofs!()` mounts `src/proofs/mod.rs` for test helpers. Use `#[lk::refines(reference_function)]` to compare a return value against a reference implementation at runtime.
+Choose contract activation with `lk::specs!` at crate root. `lk::specs!()` mounts `src/specs/mod.rs` and runs detached contracts only in that crate's test builds; `lk::specs!(pub)` makes that module public. To run detached contracts in normal builds too, use `lk::specs!(runtime)` (or `lk::specs!(pub, runtime)`) and declare a `runtime-contracts` feature in your crate that forwards to `leanker/runtime-contracts`. Enabling the dependency feature elsewhere in the workspace does not activate test-only detached contracts.
+
+For inline predicates, `lk::specs!(inline)` needs no `src/specs/mod.rs` and activates in tests or when `leanker/runtime-contracts` is enabled. Use `lk::specs!(inline, test)` to make inline contracts test-only even if Cargo unifies features. `lk::proofs!()` mounts `src/proofs/mod.rs` for test helpers. Use `#[lk::refines(reference_function)]` to compare a return value against a reference implementation at runtime.
 
 These assertions check executed calls only. They do not verify Rust source, authorize removing safety guards, or tie an arbitrary claim artifact to a Rust program.

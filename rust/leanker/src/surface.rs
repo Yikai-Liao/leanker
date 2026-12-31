@@ -3,32 +3,76 @@
 
 pub use leanker_macros::{ensures, partial, refines, requires};
 
-/// Mount detached predicates from `specs/mod.rs` beside the invoking module.
-/// Call at crate root. The default uses the real module only under `cfg(test)`.
-/// Use `runtime` if your crate has a `runtime-contracts` feature forwarding to
-/// `leanker/runtime-contracts`, `pub` for an always-mounted public module, or
-/// `inline` to provide the empty module in a crate using only inline predicates.
+/// Mount contract predicates and select instrumentation for this crate.
+/// Call at crate root. By default detached predicates in `src/specs/mod.rs`
+/// are mounted only under `cfg(test)` (`pub` makes the module public).
+/// `runtime` also activates in normal builds with the invoking crate's
+/// `runtime-contracts` feature. `inline` needs no detached file and follows
+/// `leanker/runtime-contracts`; `inline, test` always keeps checks test-only.
 #[macro_export]
 macro_rules! specs {
     () => {
-        #[cfg(test)]
-        pub(crate) mod specs;
-        #[cfg(not(test))]
-        $crate::specs!(inline);
-    };
-    (inline) => {
-        #[doc(hidden)]
-        pub(crate) mod specs {}
+        $crate::specs!(@mount pub(crate), test);
     };
     (pub) => {
-        pub mod specs;
+        $crate::specs!(@mount pub, test);
     };
     (runtime) => {
-        #[cfg(any(test, feature = "runtime-contracts"))]
-        pub mod specs;
-        #[cfg(not(any(test, feature = "runtime-contracts")))]
+        $crate::specs!(pub, runtime);
+    };
+    (pub, runtime) => {
+        $crate::specs!(@mount pub, any(test, feature = "runtime-contracts"));
+    };
+    (inline) => {
+        $crate::__lk_inline_activation!();
+    };
+    (inline, test) => {
+        $crate::specs!(@inline test);
+    };
+    (@inline $($cfg:tt)+) => {
         #[doc(hidden)]
-        pub mod specs {}
+        pub(crate) mod specs {}
+        $crate::specs!(@activation $($cfg)+);
+    };
+    (@mount $vis:vis, $($cfg:tt)+) => {
+        #[cfg($($cfg)+)]
+        $vis mod specs;
+        #[cfg(not($($cfg)+))]
+        #[doc(hidden)]
+        $vis mod specs {}
+        $crate::specs!(@activation $($cfg)+);
+    };
+    (@activation $($cfg:tt)+) => {
+        #[cfg($($cfg)+)]
+        #[doc(hidden)]
+        macro_rules! __lk_if_active {
+            ($active:block, $original:block) => { $active };
+        }
+        #[cfg(not($($cfg)+))]
+        #[doc(hidden)]
+        macro_rules! __lk_if_active {
+            ($active:block, $original:block) => { $original };
+        }
+        #[doc(hidden)]
+        pub(crate) use __lk_if_active;
+    };
+}
+
+#[cfg(feature = "runtime-contracts")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __lk_inline_activation {
+    () => {
+        $crate::specs!(@inline all());
+    };
+}
+
+#[cfg(not(feature = "runtime-contracts"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __lk_inline_activation {
+    () => {
+        $crate::specs!(inline, test);
     };
 }
 

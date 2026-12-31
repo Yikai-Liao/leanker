@@ -2,6 +2,8 @@
 //! The supported contract vocabulary through the public `leanker` facade.
 
 use leanker as lk;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 lk::specs!(inline);
 
@@ -165,4 +167,134 @@ fn preserves_template_named_locals(seed: u32) -> u32 {
 #[test]
 fn decorated_function_preserves_template_named_locals() {
     assert_eq!(preserves_template_named_locals(10), 17);
+}
+
+struct CargoFixture(PathBuf);
+
+impl CargoFixture {
+    fn write(&self, name: &str, contents: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn cargo(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO"))
+            .args(args)
+            .arg("--offline")
+            .current_dir(&self.0)
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for CargoFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn detached_contract_activation_is_local_under_cargo_feature_unification() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("surface-workspace-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let fixture = CargoFixture(dir);
+    fixture.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"lib_a\", \"app_b\"]\n",
+    );
+    let leanker = env!("CARGO_MANIFEST_DIR");
+    fixture.write(
+        "lib_a/Cargo.toml",
+        &format!(
+            r#"[package]
+name = "lib_a"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+leanker = {{ path = {leanker:?}, default-features = false }}
+"#
+        ),
+    );
+    fixture.write(
+        "app_b/Cargo.toml",
+        &format!(
+            r#"[package]
+name = "app_b"
+version = "0.0.0"
+edition = "2024"
+[features]
+default = ["runtime-contracts"]
+runtime-contracts = ["leanker/runtime-contracts"]
+[dependencies]
+leanker = {{ path = {leanker:?}, default-features = false }}
+lib_a = {{ path = "../lib_a" }}
+"#
+        ),
+    );
+    for member in ["lib_a", "app_b"] {
+        fixture.write(
+            &format!("{member}/src/specs/mod.rs"),
+            "// SPDX-License-Identifier: BSD-2-Clause\npub fn positive(n: i32) -> bool { n > 0 }\n",
+        );
+    }
+    fixture.write(
+        "lib_a/src/lib.rs",
+        r#"// SPDX-License-Identifier: BSD-2-Clause
+#![deny(warnings)]
+use leanker as lk;
+lk::specs!();
+
+#[lk::requires(crate::specs::positive(n))]
+pub fn value(n: i32) -> i32 { n }
+
+#[test]
+fn detached_checks_run_in_library_tests() {
+    assert_eq!(value(1), 1);
+    assert!(std::panic::catch_unwind(|| value(0)).is_err());
+}
+"#,
+    );
+    fixture.write(
+        "app_b/src/main.rs",
+        r#"// SPDX-License-Identifier: BSD-2-Clause
+#![deny(warnings)]
+use leanker as lk;
+lk::specs!(runtime);
+
+#[lk::requires(crate::specs::positive(n))]
+fn value(n: i32) -> i32 { n }
+
+fn main() {
+    assert_eq!(lib_a::value(0), 0);
+    assert_eq!(value(1), 1);
+    println!("test-only dependency accepted inactive call");
+    value(0);
+}
+"#,
+    );
+    let result = fixture.cargo(&["build", "-p", "app_b"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result = fixture.cargo(&["run", "-p", "app_b"]);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "runtime violation did not panic");
+    assert!(
+        stdout.contains("test-only dependency accepted inactive call"),
+        "{stdout}\n{stderr}"
+    );
+    assert!(stderr.contains("lk::requires failed"), "{stderr}");
+    let result = fixture.cargo(&["test", "-p", "lib_a"]);
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

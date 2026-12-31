@@ -9,7 +9,7 @@ use flexser::JsonCursor;
 
 use crate::expr::{ExprId, ExprKind};
 use crate::io::axioms::collect_expr_footprint;
-use crate::io::cone::{AXIOM_OVERFLOW_BIT, ExtractedDecl, UNSAFE_OR_PARTIAL_BIT, load_ndjson_cone};
+use crate::io::cone::{ExtractedDecl, FoundationBundle, load_ndjson_cone};
 use crate::io::olean::decode_olean_path_decls;
 use crate::syntax::theory::{ConstantInfo, DeclKind, Environment, KernelError, Safety};
 use crate::syntax::{
@@ -40,7 +40,7 @@ pub struct AuditReport {
     pub ok: bool,
     /// Names of verified target theorems.
     pub verified_theorems: Vec<String>,
-    /// Exact transitive axiom list reached by each target theorem.
+    /// Exact transitive axiom list reached by each target theorem or definition.
     pub axiom_footprints: BTreeMap<String, Vec<String>>,
     /// Human-readable violation messages.
     pub violations: Vec<String>,
@@ -114,12 +114,11 @@ impl ComparatorConfig {
     }
 }
 
-/// Audits `solution_env` against an independent `challenge.ndjson` oracle according to `cfg`.
+/// Audits a checked solution bundle against an independent `challenge.ndjson` oracle.
+/// Load the solution with footprint tracking enabled (e.g. with no target cone).
 pub fn audit_against_challenge_ndjson(
     challenge_ndjson: &Path,
-    solution_env: &mut Environment,
-    axiom_names: &[String],
-    const_axiom_masks: &HashMap<NameId, u32>,
+    solution: &mut FoundationBundle,
     cfg: &ComparatorConfig,
 ) -> Result<AuditReport, KernelError> {
     let mut roots = Vec::with_capacity(cfg.theorem_names.len() + cfg.definition_names.len());
@@ -133,75 +132,82 @@ pub fn audit_against_challenge_ndjson(
     }
     roots.extend(cfg.permitted_axioms.iter().cloned());
     let challenge = load_ndjson_cone(challenge_ndjson, &[], Some(&roots), false)?;
-    let permitted: HashSet<_> = cfg.permitted_axioms.iter().collect();
+    let permitted: HashSet<_> = cfg.permitted_axioms.iter().map(String::as_str).collect();
     let mut xfer = Xfer {
         src: &challenge.env,
-        dst: solution_env,
+        dst: &mut solution.env,
         verified: HashSet::new(),
         active: HashSet::new(),
     };
     let mut report = AuditReport::default();
-    for target in &cfg.theorem_names {
+    for (target, theorem) in cfg
+        .theorem_names
+        .iter()
+        .map(|name| (name, true))
+        .chain(cfg.definition_names.iter().map(|name| (name, false)))
+    {
         let passed = audit(target, &mut report.violations, || {
-            let oracle = lookup(xfer.src, target)?;
-            check(
-                oracle.safety == Safety::Safe
-                    && matches!(oracle.kind, DeclKind::Axiom | DeclKind::Theorem),
-                "reference must be a safe proposition signature or theorem",
-            )?;
-            let solution = lookup(xfer.dst, target)?;
-            check(
-                matches!(solution.kind, DeclKind::Theorem) && solution.safety == Safety::Safe,
-                "must be a safe proven Theorem (not Axiom/Opaque)",
-            )?;
-            check(
-                oracle.level_params.len() == solution.level_params.len(),
-                "universe parameter arity mismatch",
-            )?;
-            let ty = xfer.expr(
-                oracle.ty,
-                (&oracle.level_params, &solution.level_params),
-                &mut HashMap::new(),
-            )?;
-            check(
-                def_eq_typed(xfer.dst, ty, solution.ty),
-                "type differs from Challenge statement",
-            )?;
-            Ok(solution.name)
+            let expected = lookup(xfer.src, target)?;
+            let actual = lookup(xfer.dst, target)?;
+            if theorem {
+                check(
+                    expected.safety == Safety::Safe
+                        && matches!(expected.kind, DeclKind::Axiom | DeclKind::Theorem),
+                    "reference must be a safe proposition signature or theorem",
+                )?;
+                check(
+                    actual.safety == Safety::Safe && matches!(actual.kind, DeclKind::Theorem),
+                    "must be a safe proven Theorem (not Axiom/Opaque)",
+                )?;
+                check(
+                    expected.level_params.len() == actual.level_params.len(),
+                    "universe parameter arity mismatch",
+                )?;
+                let ty = xfer.expr(
+                    expected.ty,
+                    (&expected.level_params, &actual.level_params),
+                    &mut HashMap::new(),
+                )?;
+                check(
+                    def_eq_typed(xfer.dst, ty, actual.ty),
+                    "type differs from Challenge statement",
+                )?;
+            } else {
+                check(
+                    [&expected, &actual].into_iter().all(|decl| {
+                        decl.safety == Safety::Safe
+                            && matches!(decl.kind, DeclKind::Def { value: Some(_), .. })
+                    }),
+                    "both reference and candidate must be safe definitions with bodies",
+                )?;
+                xfer.definition(expected.name, &actual)?;
+            }
+            Ok(actual.name)
         });
         let Some(name) = passed else { continue };
         let base = report.violations.len();
-        let Some(&mask) = const_axiom_masks.get(&name) else {
-            report
-                .violations
-                .push(format!("{target}: checked proof footprint missing"));
+        let Some((footprint, axioms)) = solution
+            .footprints
+            .get(&name)
+            .and_then(|fp| Some((fp, fp.axiom_names(&solution.axiom_names)?)))
+        else {
+            report.violations.push(format!(
+                "{target}: complete checked proof footprint missing"
+            ));
             continue;
         };
         audit(target, &mut report.violations, || {
             check(
-                mask & UNSAFE_OR_PARTIAL_BIT == 0,
+                !footprint.non_safe,
                 "transitively depends on a non-safe or partial declaration",
             )
         });
         let mut reached = Vec::new();
-        if mask & AXIOM_OVERFLOW_BIT != 0
-            || axiom_names.len() > 30
-            || ((mask & !UNSAFE_OR_PARTIAL_BIT) >> axiom_names.len()) != 0
-        {
-            report
-                .violations
-                .push(format!("{target}: exact proof footprint unavailable"));
-        } else {
-            for (bit, ax) in axiom_names.iter().enumerate() {
-                if (mask >> bit) & 1 != 0 {
-                    reached.push(ax.clone());
-                }
-            }
-        }
-        for ax in &reached {
+        for ax in axioms {
+            reached.push(ax.to_owned());
             audit(target, &mut report.violations, || {
                 check(
-                    !matches!(ax.as_str(), "sorryAx" | "__lk.todoAx") && permitted.contains(ax),
+                    !matches!(ax, "sorryAx" | "__lk.todoAx") && permitted.contains(ax),
                     &format!("transitively depends on unpermitted axiom `{ax}`"),
                 )?;
                 let reference = lookup(xfer.src, ax)?;
@@ -214,18 +220,11 @@ pub fn audit_against_challenge_ndjson(
         }
         reached.sort();
         report.axiom_footprints.insert(target.clone(), reached);
-        if report.violations.len() == base {
+        if theorem && report.violations.len() == base {
             report.verified_theorems.push(target.clone());
         }
     }
-    for target in &cfg.definition_names {
-        audit(target, &mut report.violations, || {
-            let expected = lookup(xfer.src, target)?;
-            xfer.definition(expected.name, &lookup(xfer.dst, target)?)
-        });
-    }
-    report.ok =
-        report.violations.is_empty() && report.verified_theorems.len() == cfg.theorem_names.len();
+    report.ok = report.violations.is_empty();
     Ok(report)
 }
 
@@ -301,14 +300,7 @@ pub fn audit_strict_olean_equivalence(
                 (solution.info.ty, a, &candidate_bodies),
                 (oracle.info.ty, b, &oracle_bodies),
             ] {
-                check_body(solution_env, &admitted, decl, body, theorem)
-                    .map_err(|e| e.to_string())?;
-                let footprint = collect_expr_footprint(
-                    solution_env,
-                    &[decl, body],
-                    bodies,
-                    &mut HashMap::new(),
-                );
+                let footprint = collect_expr_footprint(solution_env, &[decl, body], bodies);
                 check(
                     !footprint.has_unsafe
                         && !footprint.has_todo
@@ -316,6 +308,8 @@ pub fn audit_strict_olean_equivalence(
                         && footprint.axioms.is_empty(),
                     "strict comparison encountered a prohibited proof footprint",
                 )?;
+                check_body(solution_env, &admitted, decl, body, theorem)
+                    .map_err(|e| e.to_string())?;
             }
             Ok(DeclEquivCert {
                 name: name.clone(),

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::audit::ClaimSet;
 use crate::io::import::{CheckOptions, LEANKER_MAGIC, VerifiedExport};
-use crate::io::olean::{decode_olean_path_decls, load_path};
+use crate::io::olean::{decode_olean_path_decls, load_path, validate_olean_path};
 use crate::syntax::theory::{DeclKind, Environment, Safety};
 use crate::syntax::{format_name, lookup_policy_name};
 
@@ -104,21 +104,24 @@ fn validate_format(path: &str) -> Result<(), String> {
             "unsupported_format: unsupported artifact path {path:?}"
         ));
     }
-    // `.olean` companion paths are normalized and opened by the bundle loader.
-    if !olean {
-        let file = std::fs::File::open(path).map_err(|e| format!("missing_import: {path}: {e}"))?;
-        let mut magic = Vec::with_capacity(5);
-        file.take(5)
-            .read_to_end(&mut magic)
-            .map_err(|e| format!("unsupported_format: {path}: {e}"))?;
-        if magic.is_empty()
-            || magic.starts_with(b"olean")
-            || magic.starts_with(&LEANKER_MAGIC) != path.ends_with(".leanker")
-        {
-            return Err(format!(
-                "unsupported_format: format does not match {path:?}"
-            ));
-        }
+    if !Path::new(path).is_file() {
+        return Err(format!("missing_import: expected file {path:?}"));
+    }
+    if olean {
+        return validate_olean_path(Path::new(path)).map_err(|e| e.to_string());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("missing_import: {path}: {e}"))?;
+    let mut magic = Vec::with_capacity(5);
+    file.take(5)
+        .read_to_end(&mut magic)
+        .map_err(|e| format!("unsupported_format: {path}: {e}"))?;
+    if magic.is_empty()
+        || magic.starts_with(b"olean")
+        || magic.starts_with(&LEANKER_MAGIC) != path.ends_with(".leanker")
+    {
+        return Err(format!(
+            "unsupported_format: format does not match {path:?}"
+        ));
     }
     Ok(())
 }

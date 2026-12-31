@@ -9,6 +9,9 @@ pub(super) const LET_EXTRA_TAG: u32 = 0x8000_0000;
 pub(super) const CONST_REF_TAG: u32 = 0x4000_0000;
 pub(super) const TAG_HI_MASK: u32 = 0xC000_0000;
 pub(super) const NONE_IE: u32 = u32::MAX;
+pub(super) const MISSING_IE: u32 = TAG_HI_MASK;
+pub(super) const EMPTY_EDGES: [u32; 2] = [NONE_IE, MISSING_IE];
+pub(super) const MISSING_NAME: NameId = NameId::MAX;
 
 #[inline]
 pub(super) fn get_bit(bits: &[u64], idx: u32) -> bool {
@@ -54,9 +57,6 @@ pub(super) fn unmarked_ie_line(line: &[u8], keep_ie: &[u64]) -> bool {
 pub(super) struct Pass1IeTables<'a> {
     pub(super) name_map: &'a [NameId],
     pub(super) ie_edges: &'a mut Vec<[u32; 2]>,
-    pub(super) ie_ax_mask: &'a mut Vec<u32>,
-    pub(super) ax_masks: &'a [u32],
-    pub(super) track_ax: bool,
 }
 
 #[inline(always)]
@@ -95,6 +95,12 @@ fn read_dec_u32(s: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 #[inline(always)]
+fn read_ie_index(s: &[u8], pos: &mut usize) -> Option<u32> {
+    let id = read_dec_u32(s, pos)?;
+    (id & TAG_HI_MASK == 0).then_some(id)
+}
+
+#[inline(always)]
 fn read_dec_u64(s: &[u8], pos: &mut usize) -> Option<u64> {
     let i0 = *pos;
     if i0 >= s.len() || !s[i0].is_ascii_digit() {
@@ -121,11 +127,6 @@ fn eat_binder_kind(s: &[u8], pos: &mut usize) -> bool {
         || eat_pat(s, pos, b"instImplicit'")
 }
 
-#[inline(always)]
-fn mask_at(ie_ax_mask: &[u32], raw: u32) -> u32 {
-    ie_ax_mask.get(raw as usize).copied().unwrap_or(0)
-}
-
 /// Scans canonical single-line `lean4export` `"ie"` records directly without `JsonCursor`.
 /// Returns `false` for non-canonical or non-`"ie"` lines so the general cursor handles them.
 #[inline]
@@ -138,31 +139,26 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
         return false;
     }
     let mut p = 0usize;
-    let (id, edge, mask) = if eat_pat(s, &mut p, b"{'app':{'arg':") {
-        let Some(a) = read_dec_u32(s, &mut p) else {
+    let (id, edge) = if eat_pat(s, &mut p, b"{'app':{'arg':") {
+        let Some(a) = read_ie_index(s, &mut p) else {
             return false;
         };
         if !eat_pat(s, &mut p, b",'fn':") {
             return false;
         }
-        let Some(f) = read_dec_u32(s, &mut p) else {
+        let Some(f) = read_ie_index(s, &mut p) else {
             return false;
         };
         if !eat_pat(s, &mut p, b"},'ie':") {
             return false;
         }
-        let Some(id) = read_dec_u32(s, &mut p) else {
+        let Some(id) = read_ie_index(s, &mut p) else {
             return false;
         };
         if p + 1 != s.len() || s[p] != b'}' {
             return false;
         }
-        let m = if t.track_ax {
-            mask_at(t.ie_ax_mask, f) | mask_at(t.ie_ax_mask, a)
-        } else {
-            0
-        };
-        (id, [f, a], m)
+        (id, [f, a])
     } else if eat_pat(s, &mut p, b"{'const':{'name':") {
         let Some(rn) = read_dec_u64(s, &mut p) else {
             return false;
@@ -170,7 +166,7 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
         let Some(&nid) = t.name_map.get(rn as usize) else {
             return false;
         };
-        if rn == 0 || !eat_pat(s, &mut p, b",'us':[") {
+        if nid == MISSING_NAME || rn == 0 || !eat_pat(s, &mut p, b",'us':[") {
             return false;
         }
         if p < s.len() && s[p] == b']' {
@@ -193,23 +189,18 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
         if !eat_pat(s, &mut p, b"},'ie':") {
             return false;
         }
-        let Some(id) = read_dec_u32(s, &mut p) else {
+        let Some(id) = read_ie_index(s, &mut p) else {
             return false;
         };
         if p + 1 != s.len() || s[p] != b'}' {
             return false;
         }
-        let m = if t.track_ax {
-            t.ax_masks.get(nid as usize).copied().unwrap_or(0)
-        } else {
-            0
-        };
-        (id, [CONST_REF_TAG | nid, NONE_IE], m)
+        (id, [CONST_REF_TAG | nid, NONE_IE])
     } else if eat_pat(s, &mut p, b"{'forallE':{'binderInfo':'") {
         if !eat_binder_kind(s, &mut p) || !eat_pat(s, &mut p, b",'body':") {
             return false;
         }
-        let Some(b) = read_dec_u32(s, &mut p) else {
+        let Some(b) = read_ie_index(s, &mut p) else {
             return false;
         };
         if !eat_pat(s, &mut p, b",'name':") || read_dec_u64(s, &mut p).is_none() {
@@ -218,49 +209,44 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
         if !eat_pat(s, &mut p, b",'type':") {
             return false;
         }
-        let Some(ty) = read_dec_u32(s, &mut p) else {
+        let Some(ty) = read_ie_index(s, &mut p) else {
             return false;
         };
         if !eat_pat(s, &mut p, b"},'ie':") {
             return false;
         }
-        let Some(id) = read_dec_u32(s, &mut p) else {
+        let Some(id) = read_ie_index(s, &mut p) else {
             return false;
         };
         if p + 1 != s.len() || s[p] != b'}' {
             return false;
         }
-        let m = if t.track_ax {
-            mask_at(t.ie_ax_mask, ty) | mask_at(t.ie_ax_mask, b)
-        } else {
-            0
-        };
-        (id, [ty, b], m)
+        (id, [ty, b])
     } else if eat_pat(s, &mut p, b"{'bvar':") {
         if read_dec_u32(s, &mut p).is_none() || !eat_pat(s, &mut p, b",'ie':") {
             return false;
         }
-        let Some(id) = read_dec_u32(s, &mut p) else {
+        let Some(id) = read_ie_index(s, &mut p) else {
             return false;
         };
         if p + 1 != s.len() || s[p] != b'}' {
             return false;
         }
-        (id, [NONE_IE, NONE_IE], 0)
+        (id, [NONE_IE, NONE_IE])
     } else if eat_pat(s, &mut p, b"{'ie':") {
-        let Some(id) = read_dec_u32(s, &mut p) else {
+        let Some(id) = read_ie_index(s, &mut p) else {
             return false;
         };
         if eat_pat(s, &mut p, b",'sort':") {
             if read_dec_u64(s, &mut p).is_none() || p + 1 != s.len() || s[p] != b'}' {
                 return false;
             }
-            (id, [NONE_IE, NONE_IE], 0)
+            (id, [NONE_IE, NONE_IE])
         } else if eat_pat(s, &mut p, b",'lam':{'binderInfo':'") {
             if !eat_binder_kind(s, &mut p) || !eat_pat(s, &mut p, b",'body':") {
                 return false;
             }
-            let Some(b) = read_dec_u32(s, &mut p) else {
+            let Some(b) = read_ie_index(s, &mut p) else {
                 return false;
             };
             if !eat_pat(s, &mut p, b",'name':") || read_dec_u64(s, &mut p).is_none() {
@@ -269,18 +255,13 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
             if !eat_pat(s, &mut p, b",'type':") {
                 return false;
             }
-            let Some(ty) = read_dec_u32(s, &mut p) else {
+            let Some(ty) = read_ie_index(s, &mut p) else {
                 return false;
             };
             if p + 2 != s.len() || s[p] != b'}' || s[p + 1] != b'}' {
                 return false;
             }
-            let m = if t.track_ax {
-                mask_at(t.ie_ax_mask, ty) | mask_at(t.ie_ax_mask, b)
-            } else {
-                0
-            };
-            (id, [ty, b], m)
+            (id, [ty, b])
         } else {
             return false;
         }
@@ -289,15 +270,16 @@ pub(super) fn scan_pass1_canonical_ie(line: &[u8], t: &mut Pass1IeTables<'_>) ->
     };
 
     let idx = id as usize;
+    if t.ie_edges
+        .get(idx)
+        .is_some_and(|edges| *edges != EMPTY_EDGES)
+    {
+        // Let the general parser report the duplicate expression ID.
+        return false;
+    }
     if idx >= t.ie_edges.len() {
-        t.ie_edges.resize(idx + 1, [NONE_IE, NONE_IE]);
-        if t.track_ax {
-            t.ie_ax_mask.resize(idx + 1, 0);
-        }
+        t.ie_edges.resize(idx + 1, EMPTY_EDGES);
     }
     t.ie_edges[idx] = edge;
-    if t.track_ax {
-        t.ie_ax_mask[idx] = mask;
-    }
     true
 }

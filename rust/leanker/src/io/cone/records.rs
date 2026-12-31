@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use flexser::{Error as SerError, ErrorCode, JsonCursor};
 
 use crate::expr::ExprId;
-use crate::io::cone_scan::{CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE, TAG_HI_MASK, get_bit};
+use crate::io::cone_scan::{LET_EXTRA_TAG, MISSING_NAME, NONE_IE, TAG_HI_MASK, get_bit};
 use crate::syntax::theory::{ConstantInfo, Environment, KernelError, Reducibility, Safety};
 use crate::syntax::{LevelId, NameId};
 
@@ -15,7 +15,7 @@ pub(super) fn cone_err(msg: impl Into<String>) -> KernelError {
     KernelError::new(None, msg)
 }
 
-/// Bit 30 marks >= 30th distinct axiom (always unpermitted under standard 3-axiom gates).
+/// Bit 30 marks reachability of at least one axiom with index 30 or higher.
 pub const AXIOM_OVERFLOW_BIT: u32 = 1u32 << 30;
 
 /// Bit 31 marks transitive reachability of any `unsafe` or `partial` declaration.
@@ -36,10 +36,81 @@ pub struct FoundationBundle {
     pub env: Environment,
     /// Extracted target declarations in topological order with full proof/body `ExprId`s.
     pub extracted: Vec<ExtractedDecl>,
-    /// Ordered table of distinct `Axiom` names assigned bits `0..axiom_names.len()` (`<= 30`).
+    /// Axiom names in declaration order, indexed by the exact footprint bitsets.
     pub axiom_names: Vec<String>,
-    /// Exact transitive axiom + unsafe bitmask for every admitted foundation constant.
+    /// Compact summary of complete footprints for admitted constants, when tracked.
+    /// Bits 0 through 29 are individual axioms; see [`AXIOM_OVERFLOW_BIT`] and
+    /// [`UNSAFE_OR_PARTIAL_BIT`] for the remaining bits. Use the exact footprint for policy.
     pub const_axiom_masks: HashMap<NameId, u32>,
+    pub(in crate::io) footprints: HashMap<NameId, ExactFootprint>,
+}
+
+impl FoundationBundle {
+    /// Returns exact axiom names for an admitted constant, or `None` if its
+    /// footprint is incomplete or this bundle was loaded without tracking.
+    pub fn exact_axioms(&self, name: NameId) -> Option<impl Iterator<Item = &str>> {
+        self.footprints.get(&name)?.axiom_names(&self.axiom_names)
+    }
+}
+
+#[derive(Clone, Default)]
+pub(in crate::io) struct ExactFootprint {
+    axioms: Vec<u64>,
+    pub(in crate::io) non_safe: bool,
+    pub(super) incomplete: bool,
+}
+
+impl ExactFootprint {
+    pub(super) fn add_axiom(&mut self, index: usize) {
+        self.axioms.resize(self.axioms.len().max(index / 64 + 1), 0);
+        self.axioms[index / 64] |= 1 << (index % 64);
+    }
+
+    pub(in crate::io) fn axiom_names<'a>(
+        &'a self,
+        names: &'a [String],
+    ) -> Option<impl Iterator<Item = &'a str>> {
+        if self.incomplete {
+            return None;
+        }
+        Some(self.axiom_indices().map(|i| names[i].as_str()))
+    }
+
+    fn axiom_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.axioms.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(word * 64 + bit)
+            })
+        })
+    }
+
+    pub(super) fn compact_mask(&self) -> u32 {
+        let first = self.axioms.first().copied().unwrap_or(0);
+        let overflow = first >> 30 != 0 || self.axioms.len() > 1;
+        (first as u32 & (AXIOM_OVERFLOW_BIT - 1))
+            | if overflow { AXIOM_OVERFLOW_BIT } else { 0 }
+            | if self.non_safe {
+                UNSAFE_OR_PARTIAL_BIT
+            } else {
+                0
+            }
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.axioms
+            .resize(self.axioms.len().max(other.axioms.len()), 0);
+        for (word, &bits) in self.axioms.iter_mut().zip(&other.axioms) {
+            *word |= bits;
+        }
+        self.non_safe |= other.non_safe;
+        self.incomplete |= other.incomplete;
+    }
 }
 
 #[derive(Clone)]
@@ -131,6 +202,48 @@ pub(in crate::io) enum RawDeclRec {
     },
 }
 
+impl RawDeclRec {
+    pub(super) fn visit_members(&self, mut visit: impl FnMut(NameId, bool)) {
+        match self {
+            Self::Axiom {
+                name, unsafe_decl, ..
+            }
+            | Self::Opaque {
+                name, unsafe_decl, ..
+            } => {
+                visit(*name, *unsafe_decl);
+            }
+            Self::Def { name, safety, .. } => visit(*name, *safety != Safety::Safe),
+            Self::Thm { name, .. } | Self::Quot { name, .. } => visit(*name, false),
+            Self::Inductive { types, ctors, recs } => {
+                types.iter().for_each(|t| visit(t.name, t.unsafe_decl));
+                ctors.iter().for_each(|c| visit(c.name, c.unsafe_decl));
+                recs.iter().for_each(|r| visit(r.name, r.unsafe_decl));
+            }
+        }
+    }
+
+    pub(super) fn visit_roots(&self, mut visit: impl FnMut(u32)) {
+        match self {
+            Self::Axiom { ty_ie, .. } | Self::Quot { ty_ie, .. } => visit(*ty_ie),
+            Self::Def { ty_ie, val_ie, .. }
+            | Self::Opaque { ty_ie, val_ie, .. }
+            | Self::Thm { ty_ie, val_ie, .. } => {
+                visit(*ty_ie);
+                visit(*val_ie);
+            }
+            Self::Inductive { types, ctors, recs } => {
+                types.iter().for_each(|t| visit(t.ty_ie));
+                ctors.iter().for_each(|c| visit(c.ty_ie));
+                for r in recs {
+                    visit(r.ty_ie);
+                    r.rules.iter().for_each(|rule| visit(rule.rhs_ie));
+                }
+            }
+        }
+    }
+}
+
 #[inline]
 pub(super) fn set_bit(bits: &mut Vec<u64>, idx: u32) {
     if idx == NONE_IE {
@@ -141,15 +254,6 @@ pub(super) fn set_bit(bits: &mut Vec<u64>, idx: u32) {
         bits.resize(word + 1, 0);
     }
     bits[word] |= 1u64 << (idx & 63);
-}
-
-#[inline]
-pub(super) fn set_ax_mask(ax_masks: &mut Vec<u32>, nid: NameId, mask: u32) {
-    let idx = nid as usize;
-    if idx >= ax_masks.len() {
-        ax_masks.resize(idx + 1, 0);
-    }
-    ax_masks[idx] = mask;
 }
 
 pub(super) fn read_u32_pair(c: &mut JsonCursor<'_, '_>) -> flexser::Result<(u32, u32)> {
@@ -179,6 +283,16 @@ pub(in crate::io) fn map_ie(expr_map: &[ExprId], raw: u32) -> Result<ExprId, Ker
 }
 
 #[inline]
+pub(super) fn expression_edges([first, second]: [u32; 2], lets: &[[u32; 2]]) -> [u32; 3] {
+    if second != NONE_IE && second & TAG_HI_MASK == LET_EXTRA_TAG {
+        let [value, body] = lets[(second & !TAG_HI_MASK) as usize];
+        [first, value, body]
+    } else {
+        [first, second, NONE_IE]
+    }
+}
+
+#[inline]
 pub(super) fn mark_children(
     parent: u32,
     ie_edges: &[[u32; 2]],
@@ -186,28 +300,14 @@ pub(super) fn mark_children(
     keep_ie: &mut Vec<u64>,
     worklist: &mut Vec<u32>,
 ) {
-    let [c0, c1] = ie_edges[parent as usize];
-    if c0 != NONE_IE && (c0 & TAG_HI_MASK) == 0 && !get_bit(keep_ie, c0) {
-        set_bit(keep_ie, c0);
-        if c0 >= parent {
-            worklist.push(c0);
-        }
-    }
-    if c1 != NONE_IE && (c1 & TAG_HI_MASK) != CONST_REF_TAG {
-        if (c1 & TAG_HI_MASK) == LET_EXTRA_TAG {
-            let [v, b] = let_extra[(c1 & !TAG_HI_MASK) as usize];
-            for ch in [v, b] {
-                if ch != NONE_IE && (ch & TAG_HI_MASK) == 0 && !get_bit(keep_ie, ch) {
-                    set_bit(keep_ie, ch);
-                    if ch >= parent {
-                        worklist.push(ch);
-                    }
-                }
-            }
-        } else if !get_bit(keep_ie, c1) {
-            set_bit(keep_ie, c1);
-            if c1 >= parent {
-                worklist.push(c1);
+    let Some(&edges) = ie_edges.get(parent as usize) else {
+        return;
+    };
+    for child in expression_edges(edges, let_extra) {
+        if child & TAG_HI_MASK == 0 && !get_bit(keep_ie, child) {
+            set_bit(keep_ie, child);
+            if child >= parent {
+                worklist.push(child);
             }
         }
     }
@@ -218,6 +318,7 @@ pub(in crate::io) fn res_name(name_map: &[NameId], raw: u64) -> Result<NameId, K
     name_map
         .get(raw as usize)
         .copied()
+        .filter(|&name| name != MISSING_NAME)
         .ok_or_else(|| cone_err(format!("unknown raw name {raw}")))
 }
 
@@ -227,9 +328,4 @@ pub(in crate::io) fn res_level(level_map: &[LevelId], raw: u64) -> Result<LevelI
         .get(raw as usize)
         .copied()
         .ok_or_else(|| cone_err(format!("unknown raw level {raw}")))
-}
-
-#[inline]
-pub(super) fn get_ie_mask(ie_ax_mask: &[u32], raw: u32) -> u32 {
-    ie_ax_mask.get(raw as usize).copied().unwrap_or(0)
 }

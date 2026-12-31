@@ -9,6 +9,7 @@ use std::path::Path;
 
 use flexser::{Error as SerError, ErrorCode, for_each_ndjson_line};
 
+mod footprints;
 mod ingest;
 mod parse;
 mod records;
@@ -16,8 +17,7 @@ mod records;
 use crate::expr::{BinderInfo, ExprId};
 use crate::induct::{RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot};
 use crate::io::cone_scan::{
-    CONST_REF_TAG, LET_EXTRA_TAG, NONE_IE, Pass1IeTables, TAG_HI_MASK, get_bit,
-    scan_pass1_canonical_ie, unmarked_ie_line,
+    CONST_REF_TAG, Pass1IeTables, TAG_HI_MASK, get_bit, scan_pass1_canonical_ie, unmarked_ie_line,
 };
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety,
@@ -26,7 +26,7 @@ use crate::syntax::{LEVEL_ZERO, LevelId, NameId, lookup_dotted_name};
 use ingest::{Pass1State, pass1_record};
 use parse::{build_decl_sig_meta, pass2_ie_record};
 pub use records::{AXIOM_OVERFLOW_BIT, ExtractedDecl, FoundationBundle, UNSAFE_OR_PARTIAL_BIT};
-use records::{RawDeclRec, cone_err, map_ie, mark_children, set_bit};
+use records::{RawDeclRec, cone_err, expression_edges, map_ie, mark_children, set_bit};
 
 /// Streams a `lean4export` NDJSON file, optionally slicing declarations and expressions
 /// down to the exact computational/type causal cone of `target_roots` + `withhold_names`.
@@ -49,17 +49,9 @@ pub fn load_ndjson_cone(
     let track_ax = !(target_roots.is_some() && withhold_names.is_empty());
     let mut ie_edges: Vec<[u32; 2]> = Vec::with_capacity(1_048_576);
     let mut let_extra: Vec<[u32; 2]> = Vec::new();
-    let mut ie_ax_mask: Vec<u32> = if track_ax {
-        Vec::with_capacity(1_048_576)
-    } else {
-        Vec::new()
-    };
-
-    let mut axiom_names: Vec<String> = Vec::new();
-    let mut ax_masks: Vec<u32> = Vec::new();
     let mut raw_decls: Vec<RawDeclRec> = Vec::with_capacity(65_536);
 
-    // Pass 1: stream names, levels, expression dependency edges, and axiom bitmasks.
+    // Pass 1: stream names, levels, expression dependency edges, and declarations.
     {
         let file = File::open(path)
             .map_err(|e| cone_err(format!("failed opening `{}`: {e}", path.display())))?;
@@ -78,9 +70,6 @@ pub fn load_ndjson_cone(
             let mut ie_tbl = Pass1IeTables {
                 name_map: &name_map,
                 ie_edges: &mut ie_edges,
-                ie_ax_mask: &mut ie_ax_mask,
-                ax_masks: &ax_masks,
-                track_ax,
             };
             if scan_pass1_canonical_ie(&line, &mut ie_tbl) {
                 continue;
@@ -93,9 +82,6 @@ pub fn load_ndjson_cone(
                 level_map: &mut level_map,
                 ie_edges: &mut ie_edges,
                 let_extra: &mut let_extra,
-                ie_ax_mask: &mut ie_ax_mask,
-                axiom_names: &mut axiom_names,
-                ax_masks: &mut ax_masks,
                 raw_decls: &mut raw_decls,
             };
             let pres = for_each_ndjson_line(&line, &mut scratch, |_ln, cur| {
@@ -113,22 +99,14 @@ pub fn load_ndjson_cone(
             }
         }
     }
-    drop(ie_ax_mask);
-    let mut const_axiom_masks: HashMap<NameId, u32> = HashMap::new();
-    if track_ax {
-        // Omit nothing: an explicit zero distinguishes an axiom-free theorem from
-        // an environment loaded without footprint tracking.
-        const_axiom_masks.extend(
-            ax_masks
-                .iter()
-                .enumerate()
-                .map(|(nid, &m)| (nid as NameId, m)),
-        );
-    }
-    drop(ax_masks);
+    let (axiom_names, mut footprints) = if track_ax {
+        footprints::resolve(&env.names, &raw_decls, &ie_edges, &let_extra)?
+    } else {
+        Default::default()
+    };
 
-    // Seed reachable `ie` bitset: all foundation types + def/opaque bodies + inductives,
-    // PLUS `.ty` and `.value` of withheld targets (skipping opaque upstream `thm.value`s!).
+    // Seed reachable expressions from declaration types and bodies, including
+    // withheld targets. In a target cone, follow constant dependencies as well.
     let mut keep_ie: Vec<u64> = vec![0u64; (ie_edges.len() + 63) >> 6];
     let mut withhold_ids: HashSet<NameId> = HashSet::new();
     for s in &withhold_set {
@@ -144,29 +122,7 @@ pub fn load_ndjson_cone(
         let mut decl_of_name = vec![u32::MAX; n_names];
         for (di, decl) in raw_decls.iter().enumerate() {
             let idx = di as u32;
-            match decl {
-                RawDeclRec::Axiom { name, .. }
-                | RawDeclRec::Def { name, .. }
-                | RawDeclRec::Thm { name, .. }
-                | RawDeclRec::Opaque { name, .. }
-                | RawDeclRec::Quot { name, .. } => {
-                    if (*name as usize) < n_names {
-                        decl_of_name[*name as usize] = idx;
-                    }
-                }
-                RawDeclRec::Inductive { types, ctors, recs } => {
-                    for nm in types
-                        .iter()
-                        .map(|t| t.name)
-                        .chain(ctors.iter().map(|c| c.name))
-                        .chain(recs.iter().map(|r| r.name))
-                    {
-                        if (nm as usize) < n_names {
-                            decl_of_name[nm as usize] = idx;
-                        }
-                    }
-                }
-            }
+            decl.visit_members(|name, _| decl_of_name[name as usize] = idx);
         }
         active_decl.resize(raw_decls.len(), false);
         let mut cstack: Vec<NameId> = withhold_ids.iter().copied().collect();
@@ -197,7 +153,7 @@ pub fn load_ndjson_cone(
         }
         let mut istack: Vec<u32> = Vec::new();
         let push_ie = |x: u32, kie: &mut Vec<u64>, st: &mut Vec<u32>| {
-            if x != NONE_IE && (x & TAG_HI_MASK) == 0 && !get_bit(kie, x) {
+            if (x & TAG_HI_MASK) == 0 && !get_bit(kie, x) {
                 set_bit(kie, x);
                 st.push(x);
             }
@@ -211,85 +167,26 @@ pub fn load_ndjson_cone(
                     continue;
                 }
                 active_decl[di as usize] = true;
-                match &raw_decls[di as usize] {
-                    RawDeclRec::Axiom { ty_ie, .. } | RawDeclRec::Quot { ty_ie, .. } => {
-                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
-                    }
-                    RawDeclRec::Def { ty_ie, val_ie, .. }
-                    | RawDeclRec::Opaque { ty_ie, val_ie, .. } => {
-                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
-                        push_ie(*val_ie, &mut keep_ie, &mut istack);
-                    }
-                    RawDeclRec::Thm { ty_ie, val_ie, .. } => {
-                        push_ie(*ty_ie, &mut keep_ie, &mut istack);
-                        push_ie(*val_ie, &mut keep_ie, &mut istack);
-                    }
-                    RawDeclRec::Inductive { types, ctors, recs } => {
-                        for t in types {
-                            push_ie(t.ty_ie, &mut keep_ie, &mut istack);
-                        }
-                        for c in ctors {
-                            push_ie(c.ty_ie, &mut keep_ie, &mut istack);
-                        }
-                        for r in recs {
-                            push_ie(r.ty_ie, &mut keep_ie, &mut istack);
-                            for rule in &r.rules {
-                                push_ie(rule.rhs_ie, &mut keep_ie, &mut istack);
-                            }
-                        }
-                    }
-                }
+                raw_decls[di as usize].visit_roots(|root| {
+                    push_ie(root, &mut keep_ie, &mut istack);
+                });
             }
             while let Some(ie) = istack.pop() {
-                let Some(&[c0, c1]) = ie_edges.get(ie as usize) else {
+                let Some(&edges) = ie_edges.get(ie as usize) else {
                     continue;
                 };
-                for c in [c0, c1] {
-                    if c == NONE_IE {
-                        continue;
-                    }
-                    match c & TAG_HI_MASK {
-                        CONST_REF_TAG => cstack.push(c & !TAG_HI_MASK),
-                        LET_EXTRA_TAG => {
-                            let [v, b] = let_extra[(c & !TAG_HI_MASK) as usize];
-                            push_ie(v, &mut keep_ie, &mut istack);
-                            push_ie(b, &mut keep_ie, &mut istack);
-                        }
-                        _ => push_ie(c, &mut keep_ie, &mut istack),
+                for edge in expression_edges(edges, &let_extra) {
+                    if edge & TAG_HI_MASK == CONST_REF_TAG {
+                        cstack.push(edge & !TAG_HI_MASK);
+                    } else {
+                        push_ie(edge, &mut keep_ie, &mut istack);
                     }
                 }
             }
         }
     } else {
         for decl in &raw_decls {
-            match decl {
-                RawDeclRec::Axiom { ty_ie, .. } | RawDeclRec::Quot { ty_ie, .. } => {
-                    set_bit(&mut keep_ie, *ty_ie);
-                }
-                RawDeclRec::Def { ty_ie, val_ie, .. }
-                | RawDeclRec::Opaque { ty_ie, val_ie, .. } => {
-                    set_bit(&mut keep_ie, *ty_ie);
-                    set_bit(&mut keep_ie, *val_ie);
-                }
-                RawDeclRec::Thm { ty_ie, val_ie, .. } => {
-                    set_bit(&mut keep_ie, *ty_ie);
-                    set_bit(&mut keep_ie, *val_ie);
-                }
-                RawDeclRec::Inductive { types, ctors, recs } => {
-                    for t in types {
-                        set_bit(&mut keep_ie, t.ty_ie);
-                    }
-                    for c in ctors {
-                        set_bit(&mut keep_ie, c.ty_ie);
-                    }
-                    for r in recs {
-                        set_bit(&mut keep_ie, r.ty_ie);
-                        for rule in &r.rules {
-                            set_bit(&mut keep_ie, rule.rhs_ie);
-                        }
-                    }
-                }
-            }
+            decl.visit_roots(|root| set_bit(&mut keep_ie, root));
         }
         let mut worklist: Vec<u32> = Vec::new();
         for raw_ie in (0..ie_edges.len() as u32).rev() {
@@ -382,7 +279,6 @@ pub fn load_ndjson_cone(
                     kind: DeclKind::Axiom,
                 };
                 if withhold_ids.contains(&name) {
-                    const_axiom_masks.remove(&name);
                     extracted.push(ExtractedDecl { info, value: None });
                 } else {
                     env.check_expr_wf(info.ty, &info.level_params, info.safety)?;
@@ -429,7 +325,6 @@ pub fn load_ndjson_cone(
                     },
                 };
                 if withhold_ids.contains(&name) {
-                    const_axiom_masks.remove(&name);
                     extracted.push(ExtractedDecl {
                         info,
                         value: Some(val),
@@ -471,7 +366,6 @@ pub fn load_ndjson_cone(
                     tc.check_decl_body(ty, val, true)
                 })?;
                 if withhold_ids.contains(&name) {
-                    const_axiom_masks.remove(&name);
                     extracted.push(ExtractedDecl {
                         info,
                         value: Some(val),
@@ -511,7 +405,6 @@ pub fn load_ndjson_cone(
                     tc.check_decl_body(info.ty, val, false)
                 })?;
                 if withhold_ids.contains(&name) {
-                    const_axiom_masks.remove(&name);
                     extracted.push(ExtractedDecl {
                         info,
                         value: Some(val),
@@ -606,10 +499,17 @@ pub fn load_ndjson_cone(
         }
     }
 
+    footprints.retain(|&name, _| env.get(name).is_some());
+    let const_axiom_masks = footprints
+        .iter()
+        .filter(|(_, fp)| !fp.incomplete)
+        .map(|(&name, fp)| (name, fp.compact_mask()))
+        .collect();
     Ok(FoundationBundle {
         env,
         extracted,
         axiom_names,
         const_axiom_masks,
+        footprints,
     })
 }

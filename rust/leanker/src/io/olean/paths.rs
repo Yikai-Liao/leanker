@@ -4,15 +4,17 @@
 
 use crate::io::olean::*;
 
-pub(crate) fn normalize_base_olean(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(st) = s.strip_suffix(".olean.private") {
-        PathBuf::from(format!("{st}.olean"))
-    } else if let Some(st) = s.strip_suffix(".olean.server") {
-        PathBuf::from(format!("{st}.olean"))
-    } else {
-        path.to_path_buf()
+fn requested_bundle(path: &Path) -> (PathBuf, usize) {
+    let Some(ext) = path.extension() else {
+        return (path.to_path_buf(), 1);
+    };
+    if ext == "server" || ext == "private" {
+        let base = path.with_extension("");
+        if base.extension().is_some_and(|ext| ext == "olean") {
+            return (base, if ext == "server" { 2 } else { 3 });
+        }
     }
+    (path.to_path_buf(), 1)
 }
 
 pub(crate) fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
@@ -21,26 +23,80 @@ pub(crate) fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub(crate) fn read_olean_bundle(base_olean: &Path) -> Result<Vec<Vec<u8>>, KernelError> {
-    let b0 = fs::read(base_olean)
-        .map_err(|e| kerr(format!("failed reading `{}`: {e}", base_olean.display())))?;
-    let (srv, prv) = (
-        sibling_part(base_olean, ".server"),
-        sibling_part(base_olean, ".private"),
-    );
-    if srv.is_file() && prv.is_file() {
-        let b1 =
-            fs::read(&srv).map_err(|e| kerr(format!("failed reading `{}`: {e}", srv.display())))?;
-        let b2 =
-            fs::read(&prv).map_err(|e| kerr(format!("failed reading `{}`: {e}", prv.display())))?;
-        Ok(vec![b0, b1, b2])
-    } else if srv.is_file() {
-        let b1 =
-            fs::read(&srv).map_err(|e| kerr(format!("failed reading `{}`: {e}", srv.display())))?;
-        Ok(vec![b0, b1])
-    } else {
-        Ok(vec![b0])
+fn bundle_parts(path: &Path) -> Vec<PathBuf> {
+    let (base, required) = requested_bundle(path);
+    let server = sibling_part(&base, ".server");
+    let private = sibling_part(&base, ".private");
+    let mut parts = vec![base];
+    if required >= 2 || server.is_file() {
+        parts.push(server);
+        if required >= 3 || private.is_file() {
+            parts.push(private);
+        }
     }
+    parts
+}
+
+fn require_parts(path: &Path, parts: &[PathBuf]) -> Result<(), KernelError> {
+    for part in std::iter::once(path).chain(parts.iter().map(PathBuf::as_path)) {
+        if !part.is_file() {
+            return Err(kerr(format!(
+                "missing_import: expected file `{}`",
+                part.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the caller's requested part and its required predecessors before normalization.
+pub(crate) fn validate_olean_path(path: &Path) -> Result<(), KernelError> {
+    let parts = bundle_parts(path);
+    require_parts(path, &parts)?;
+    let (base, required) = requested_bundle(path);
+    if required > 1 {
+        let canonical = fs::canonicalize(&base)
+            .map_err(|e| kerr(format!("missing_import: {}: {e}", base.display())))?;
+        // Import resolution follows the canonical public file. Do not accept an
+        // explicit sibling that normalization would replace with another file.
+        for (part, suffix) in parts[1..required].iter().zip([".server", ".private"]) {
+            let sibling = sibling_part(&canonical, suffix);
+            let requested = fs::canonicalize(part);
+            if !sibling.is_file()
+                || requested.is_err()
+                || requested.ok() != fs::canonicalize(&sibling).ok()
+            {
+                return Err(kerr(format!(
+                    "missing_import: `{}` is not a companion of `{}`",
+                    part.display(),
+                    canonical.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_base_olean(path: &Path) -> PathBuf {
+    requested_bundle(path).0
+}
+
+pub(crate) fn read_olean_bundle(path: &Path) -> Result<Vec<Vec<u8>>, KernelError> {
+    let parts = bundle_parts(path);
+    require_parts(path, &parts)?;
+    parts
+        .into_iter()
+        .map(|part| {
+            fs::read(&part).map_err(|e| {
+                let kind = if e.kind() == std::io::ErrorKind::NotFound {
+                    "missing_import: "
+                } else {
+                    ""
+                };
+                kerr(format!("{kind}failed reading `{}`: {e}", part.display()))
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn push_unique_dir(roots: &mut Vec<PathBuf>, dir: PathBuf) {

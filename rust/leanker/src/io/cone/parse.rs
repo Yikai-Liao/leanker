@@ -319,7 +319,7 @@ pub(super) fn pass2_ie_record(
             "natVal" => op = Some(Pass2ExprOp::Nat(c.read_str()?.as_str().to_owned())),
             "strVal" => op = Some(Pass2ExprOp::Str(c.read_str()?.as_str().to_owned())),
             "const" => {
-                let (mut n, mut us) = (0u64, Vec::new());
+                let (mut n, mut us) = (u64::MAX, Vec::new());
                 c.read_object(|k2, c2| {
                     match k2 {
                         "name" => n = c2.read_u64()?,
@@ -334,7 +334,7 @@ pub(super) fn pass2_ie_record(
                 op = Some(Pass2ExprOp::Const(n, us));
             }
             "app" => {
-                let (mut f, mut a) = (0u32, 0u32);
+                let (mut f, mut a) = (NONE_IE, NONE_IE);
                 c.read_object(|k2, c2| {
                     match k2 {
                         "fn" => f = c2.read_u32()?,
@@ -347,7 +347,7 @@ pub(super) fn pass2_ie_record(
             }
             "lam" | "forallE" => {
                 let is_pi = key == "forallE";
-                let (mut n, mut bi, mut t, mut b) = (0u64, BinderInfo::Default, 0u32, 0u32);
+                let (mut n, mut bi, mut t, mut b) = (0u64, BinderInfo::Default, NONE_IE, NONE_IE);
                 c.read_object(|k2, c2| match k2 {
                     "name" => {
                         n = c2.read_u64()?;
@@ -375,7 +375,7 @@ pub(super) fn pass2_ie_record(
                 op = Some(Pass2ExprOp::Binder(is_pi, n, bi, t, b));
             }
             "letE" => {
-                let (mut n, mut t, mut v, mut b) = (0u64, 0u32, 0u32, 0u32);
+                let (mut n, mut t, mut v, mut b) = (0u64, NONE_IE, NONE_IE, NONE_IE);
                 c.read_object(|k2, c2| {
                     match k2 {
                         "name" => n = c2.read_u64()?,
@@ -389,7 +389,7 @@ pub(super) fn pass2_ie_record(
                 op = Some(Pass2ExprOp::Let(n, t, v, b));
             }
             "proj" => {
-                let (mut tn, mut idx, mut s) = (0u64, 0u32, 0u32);
+                let (mut tn, mut idx, mut s) = (u64::MAX, 0u32, NONE_IE);
                 c.read_object(|k2, c2| {
                     match k2 {
                         "typeName" => tn = c2.read_u64()?,
@@ -402,7 +402,7 @@ pub(super) fn pass2_ie_record(
                 op = Some(Pass2ExprOp::Proj(tn, idx, s));
             }
             "mdata" => {
-                let mut e = 0u32;
+                let mut e = NONE_IE;
                 c.read_object(|k2, c2| {
                     if k2 == "expr" {
                         e = c2.read_u32()?;

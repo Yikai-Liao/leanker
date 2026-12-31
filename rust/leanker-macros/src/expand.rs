@@ -161,17 +161,13 @@ pub(super) fn expand(
             ("__lk_tpl_post", post),
         ],
     );
-    signature.extend(if cfg!(feature = "runtime-contracts") {
-        instrumented
-    } else {
-        template(
-            "{ #[cfg(test)] __lk_tpl_active #[cfg(not(test))] __lk_tpl_original }",
-            &[
-                ("__lk_tpl_active", instrumented),
-                ("__lk_tpl_original", original),
-            ],
-        )
-    });
+    signature.extend(template(
+        "{ crate::__lk_if_active!(__lk_tpl_active, __lk_tpl_original) }",
+        &[
+            ("__lk_tpl_active", instrumented),
+            ("__lk_tpl_original", original),
+        ],
+    ));
     Ok(signature)
 }
 

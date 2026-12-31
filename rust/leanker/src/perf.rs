@@ -51,7 +51,7 @@ impl Default for FlowStats {
     }
 }
 
-/// Compile-time (`--features tc-stats`) `ValueBank` neutral interning and cache-reset ledger.
+/// Compile-time (`--features tc-stats`) `ValBank` neutral interning and cache-reset ledger.
 #[cfg(feature = "tc-stats")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BankStats {
@@ -99,7 +99,7 @@ pub struct TcCounters {
     /// Compile-time Kirchhoff flow-conserved boundary counters.
     #[cfg(feature = "tc-stats")]
     pub flow: FlowStats,
-    /// Compile-time `ValueBank` neutral interning and reset counters.
+    /// Compile-time `ValBank` neutral interning and reset counters.
     #[cfg(feature = "tc-stats")]
     pub bank: BankStats,
 }

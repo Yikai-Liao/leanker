@@ -4,11 +4,11 @@
 
 use stria::{hash_u32x2, mix64};
 
-use crate::expr::{
-    CHECKED_BIT, Clo, DUMMY_VAL, EMPTY_VENV, Head, NONE, TAG_BVAR, TAG_PI, VT_PI, Val, ValId,
-    ValRaw, pack_u64,
+use crate::nbe::val::{
+    CHECKED_BIT, Clo, DUMMY_VAL, EMPTY_VENV, Head, NONE, VT_PI, Val, ValId, ValRaw, pack_u64,
 };
 use crate::nbe::{EMPTY_LEVELS, ID_LEVEL_SUB, LevelSliceId, level_slice};
+use crate::syntax::expr::{TAG_BVAR, TAG_PI};
 use crate::syntax::{
     LEVEL_ONE, NameId, format_name, intern_level_imax, intern_level_succ, level_eq,
     level_is_always_nonzero,

@@ -2,8 +2,8 @@
 
 //! State cache operations over shared session state.
 
-use crate::expr::ExprArena;
-use crate::expr::{SENTINEL_VALS, VT_LAM, ValId, pack_sym};
+use crate::nbe::val::{SENTINEL_VALS, VT_LAM, ValId, pack_sym};
+use crate::syntax::expr::ExprBank;
 use crate::syntax::sync_level_scratch_base;
 use stria::mix64;
 
@@ -95,7 +95,7 @@ impl SavedTcState {
     pub(crate) fn sync_session(
         &mut self,
         env: &Environment,
-        exprs: &mut ExprArena,
+        exprs: &mut ExprBank,
         order_ceiling: u32,
     ) -> bool {
         self.derivations = 0;

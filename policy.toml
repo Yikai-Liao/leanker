@@ -28,7 +28,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
@@ -37,6 +36,7 @@ exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "proo
 # Owned by the S0..S2 migration. Retain checked admission and existing tests.
 # Remove each entry once it passes b8/b9, then verify the full boundary suite.
 globs = [
+  "rust/leanker/src/syntax/expr.rs",
   "rust/leanker/src/syntax/theory.rs",
   "rust/leanker/src/syntax/theory_plans.rs",
   "rust/leanker/src/syntax/theory_storage.rs",
@@ -52,18 +52,13 @@ globs = [
   "rust/leanker/src/check/conv.rs",
   "rust/leanker/src/check/delta.rs",
   "rust/leanker/src/check/infer.rs",
-  "rust/leanker/src/check/neutral.rs",
   "rust/leanker/src/check/relevance.rs",
   "rust/leanker/src/check/runtime.rs",
   "rust/leanker/src/check/session.rs",
   "rust/leanker/src/check/spine.rs",
   "rust/leanker/src/check/state.rs",
-  "rust/leanker/src/check/state_cache.rs",
   "rust/leanker/src/check/state_eval.rs",
-  "rust/leanker/src/check/state_reset.rs",
-  "rust/leanker/src/check/value_env.rs",
   "rust/leanker/src/check/value_type.rs",
-  "rust/leanker/src/check/values.rs",
 ]
 
 [code.languages.rust]
@@ -71,7 +66,6 @@ core = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/**/*.rs",
-  "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
@@ -79,7 +73,6 @@ exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "rust/leanker/exa
 [code.languages.rust.subsystems]
 syntax = [
   "rust/leanker/src/syntax/**/*.rs",
-  "rust/leanker/src/expr.rs",
 ]
 nbe = [
   "rust/leanker/src/nbe/**/*.rs",
@@ -113,7 +106,7 @@ driver = [
 name = "s0-syntax-allowlist"
 dir = "rust/leanker/src/syntax"
 extensions = [".rs"]
-allow_files = ["level.rs", "mod.rs", "name.rs", "nat.rs", "theory.rs", "theory_plans.rs", "theory_storage.rs", "theory_wf.rs"]
+allow_files = ["expr.rs", "expr_build.rs", "expr_subst.rs", "level.rs", "mod.rs", "name.rs", "nat.rs", "theory.rs", "theory_plans.rs", "theory_storage.rs", "theory_wf.rs"]
 reason = "Refactor-phase syntax owns names, levels, literals, declaration metadata, and environment storage."
 
 [[directory_allowlists]]
@@ -189,28 +182,47 @@ reason = "src/lib.rs is a module manifest with zero inline tests, functions, or 
 name = "b1-s0-syntax-upward-blind"
 files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs"]
 forbid_imports = [
-  '^crate::(?:nbe|check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
   '\bTAG_FVAR\b',
-  'crate::(?:nbe|check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '\bleanker_macros\b',
 ]
 reason = "The passive syntax foundation remains upward-blind while theory storage is governed by the refactor firewall."
+
+[[boundaries]]
+name = "b1b-s0-expr-upward-blind"
+files = ["rust/leanker/src/syntax/expr.rs", "rust/leanker/src/syntax/expr_build.rs", "rust/leanker/src/syntax/expr_subst.rs"]
+forbid_imports = [
+  '^crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^leanker_macros\b',
+]
+forbid_patterns = [
+  '\bsuper::',
+  '::\*',
+  'crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '\bleanker_macros\b',
+]
+reason = "S0 expression syntax and DAG substitution remain strictly upward-blind with zero NbE, checker, I/O, or telemetry coupling."
 
 [[boundaries]]
 name = "b2-s1-nbe-policy-free-vm"
 files = ["rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_imports = [
-  '^crate::(?:check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
   '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
   '\b(?:type_of_val|val_type|is_prop|TAG_FVAR)\b',
-  'crate::(?:check|io|open|solve|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '\bleanker_macros\b',
 ]
 reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theory with zero CIC typing or upward perf coupling."
 
@@ -218,12 +230,14 @@ reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theor
 name = "b3-s2-check-tcb-firewall"
 files = ["rust/leanker/src/check/**/*.rs"]
 forbid_imports = [
-  '^crate::(?:io|open|solve|driver|olean|import|audit)\b',
+  '^crate::(?:io|open|solve|surface|compat|driver|olean|import|audit)\b',
+  '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
-  'crate::(?:io|open|solve|driver|olean|import|audit)\b',
+  'crate::(?:io|open|solve|surface|compat|driver|olean|import|audit)\b',
+  '\bleanker_macros\b',
 ]
 reason = "Refactor-phase checking retains expression, inductive, and telemetry dependencies while excluding all untrusted frontend and I/O subsystems."
 
@@ -249,6 +263,8 @@ files = [
   "rust/leanker/src/syntax/level.rs",
   "rust/leanker/src/syntax/name.rs",
   "rust/leanker/src/syntax/expr.rs",
+  "rust/leanker/src/syntax/expr_build.rs",
+  "rust/leanker/src/syntax/expr_subst.rs",
   "rust/leanker/src/nbe/**/*.rs",
   "rust/leanker/src/check/mod.rs",
   "rust/leanker/src/check/conv.rs",
@@ -283,6 +299,8 @@ reason = "Capability tokens (WfExpr, StagedExpr, VerifiedDecl) must keep private
 name = "b6b-wf-expr-sole-minter"
 files = [
   "rust/leanker/src/syntax/mod.rs",
+  "rust/leanker/src/syntax/expr_build.rs",
+  "rust/leanker/src/syntax/expr_subst.rs",
   "rust/leanker/src/syntax/nat.rs",
   "rust/leanker/src/syntax/level.rs",
   "rust/leanker/src/syntax/name.rs",
@@ -306,14 +324,16 @@ name = "b6c-open-bit-sole-owner"
 files = [
   "rust/leanker/src/syntax/**/*.rs",
   "rust/leanker/src/nbe/mod.rs",
-  "rust/leanker/src/nbe/stack.rs",
   "rust/leanker/src/nbe/memo.rs",
+  "rust/leanker/src/nbe/apply.rs",
+  "rust/leanker/src/nbe/derive.rs",
+  "rust/leanker/src/nbe/eval.rs",
+  "rust/leanker/src/nbe/recursor.rs",
   "rust/leanker/src/nbe/whnf.rs",
-  "rust/leanker/src/nbe/dtree.rs",
   "rust/leanker/src/check/**/*.rs",
 ]
-forbid_patterns = ['\bOPEN_BIT\b']
-reason = "nbe/val.rs is the sole authority over ValId MSB/OPEN_BIT bit-packing across the 4-stratum architecture."
+forbid_patterns = ['\b(?:OPEN_BIT|IDX_MASK)\b']
+reason = "nbe/val.rs is the sole authority over ValId/ValEnvId/spine tier-bit and index-mask decoding across the 4-stratum architecture."
 
 [[boundaries]]
 name = "b7-staged-decls-and-readonly-theory"
@@ -332,7 +352,7 @@ reason = "check/{mod,conv,infer,recursor}.rs operate over strictly read-only &Th
 
 [[boundaries]]
 name = "b8-paradigm-p3-and-no-inline-tests"
-files = ["rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs"]
+files = ["rust/leanker/src/syntax/expr_build.rs", "rust/leanker/src/syntax/expr_subst.rs", "rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs", "rust/leanker/src/check/neutral.rs", "rust/leanker/src/check/state_cache.rs", "rust/leanker/src/check/state_reset.rs", "rust/leanker/src/check/value_env.rs", "rust/leanker/src/check/values.rs"]
 forbid_patterns = [
   '\b(?:NbeVm|TypeChecker|TcSession|TcState|ScopedTc|ValueBank|ValueId|NameArena|NameData|LevelArena|LevelData|SubBank|LSliceId|SubId|EMPTY_LSLICE|SUB_ID|eq_u32|eq_u32_slices|is_def_eq_typed|ExprArena|ValArena|ConstantInfo|DeferredBody|VEnvId|VEnvNode|ClosureId|DecTree|empty_placeholder|with_transient_tc)\b',
   "struct\\s+(?:Checker|Theory|NbeState|EvalStack|MemoTables|ValBank|ExprBank|OpenCtx|OpenState|Conv|ConvCtx|Infer|InferCtx|CheckCtx|Whnf|WhnfCtx)\\s*<'",
@@ -343,7 +363,7 @@ reason = "Enforces Paradigm P3 (passive lifetime-free stores + pure module free 
 
 [[boundaries]]
 name = "b9-tcb-purity-and-determinism"
-files = ["rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs"]
+files = ["rust/leanker/src/syntax/expr_build.rs", "rust/leanker/src/syntax/expr_subst.rs", "rust/leanker/src/syntax/level.rs", "rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/theory_wf.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/val.rs", "rust/leanker/src/check/mod.rs", "rust/leanker/src/check/neutral.rs", "rust/leanker/src/check/state_cache.rs", "rust/leanker/src/check/state_reset.rs", "rust/leanker/src/check/value_env.rs", "rust/leanker/src/check/values.rs"]
 forbid_imports = [
   '^(?:std|core|alloc)::(?:collections::(?:HashMap|HashSet|hash_map|hash_set)|hash::(?:RandomState|DefaultHasher)|thread|sync|cell|rc|fs|io|net|env|path|process|time|ptr|ffi)\b',
   '^(?:rayon|tokio|parking_lot|crossbeam|dashmap|once_cell|lazy_static|rand|getrandom|libc|serde)\b',
@@ -361,7 +381,6 @@ reason = "TCB strata (S0..S2) must remain 100% deterministic, allocation-bounded
 [[boundaries]]
 name = "legacy-tcb-isolation"
 files = [
-  "rust/leanker/src/expr.rs",
   "rust/leanker/src/induct.rs",
 ]
 forbid_imports = [
@@ -478,17 +497,11 @@ files = ["rust/leanker/src/induct.rs"]
 max_lines = 1559
 reason = "Quarantine ratchet for flat src/induct.rs (migrating to S2 check/{induct,recursor}.rs <= 550 SLOC)."
 
-[[max_loc]]
-name = "legacy-quarantine-expr"
-files = ["rust/leanker/src/expr.rs"]
-max_lines = 1728
-reason = "Quarantine ratchet for flat src/expr.rs (migrating to S0 syntax/expr.rs & S1 nbe/val.rs <= 550 SLOC)."
-
 
 [[max_loc]]
 name = "universal-src-backstop"
 files = ["rust/leanker/src/**/*.rs"]
-max_lines = 1728
+max_lines = 1559
 reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src/; ratchets down to 750 as quarantine entries delete."
 
 # Milestone 3a preserves the existing Environment and TypeChecker representations.
@@ -498,8 +511,8 @@ reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src
 [[boundaries]]
 name = "refactor-theory-and-reduction-firewall"
 files = ["rust/leanker/src/syntax/theory*.rs", "rust/leanker/src/nbe/eval.rs", "rust/leanker/src/nbe/apply.rs", "rust/leanker/src/nbe/whnf.rs", "rust/leanker/src/nbe/recursor.rs", "rust/leanker/src/nbe/derive.rs"]
-forbid_imports = ['^crate::(?:io|open|solve|driver|audit|import|olean)\b']
-forbid_patterns = ['crate::(?:io|open|solve|driver|audit|import|olean)\b']
+forbid_imports = ['^crate::(?:io|open|solve|surface|compat|driver|audit|import|olean)\b', '^leanker_macros\b']
+forbid_patterns = ['crate::(?:io|open|solve|surface|compat|driver|audit|import|olean)\b', '\bleanker_macros\b']
 reason = "Migrated storage and reduction retain existing checker coupling and cannot depend on untrusted producers."
 
 [[boundaries]]

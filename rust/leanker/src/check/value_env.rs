@@ -4,13 +4,13 @@
 
 use stria::hash_u64_pair;
 
-use crate::expr::{DUMMY_VAL, EMPTY_VENV, VENV_FRAME, VEnvId, VEnvNode, ValId};
+use crate::nbe::val::{DUMMY_VAL, EMPTY_VENV, VENV_FRAME, ValEnvId, ValEnvNode, ValId};
 use stria::{hash_u32_pair_slices, hash_u32x2};
 
 use crate::check::state::SavedTcState;
 impl SavedTcState {
     #[inline(always)]
-    pub(crate) fn push_env(&mut self, env: VEnvId, v: ValId) -> VEnvId {
+    pub(crate) fn push_env(&mut self, env: ValEnvId, v: ValId) -> ValEnvId {
         let open = is_open(env | v);
         let slot = if open { 2 } else { 0 };
         let (key, h) = ([env, v], hash_u32x2(env, v));
@@ -23,13 +23,13 @@ impl SavedTcState {
     #[inline(never)]
     pub(crate) fn push_env_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         v: ValId,
         open: bool,
         slot: usize,
         h: u64,
-    ) -> VEnvId {
-        let VEnvNode(_, _, nbase, meta) = self.bank.venv_node(env);
+    ) -> ValEnvId {
+        let ValEnvNode(_, _, nbase, meta) = self.bank.venv_node(env);
         let (base, depth) = if (meta & VENV_FRAME) == 0 && (meta & 0xFFFF) != 0 {
             (nbase, (meta & 0xFFFF) as u16)
         } else {
@@ -40,7 +40,7 @@ impl SavedTcState {
             vals.push(v);
             let mut cur = env;
             while cur != EMPTY_VENV {
-                let VEnvNode(a, b, _, cm) = self.bank.venv_node(cur);
+                let ValEnvNode(a, b, _, cm) = self.bank.venv_node(cur);
                 if (cm & VENV_FRAME) != 0 {
                     vals.extend_from_slice(self.bank.frame_slice(cur, a, b));
                     break;
@@ -54,14 +54,14 @@ impl SavedTcState {
             let raw = self.bank.tiers[t].venvs.len() as u32;
             self.bank.tiers[t]
                 .venvs
-                .push(VEnvNode(v, env, base, (depth + 1) as u32));
+                .push(ValEnvNode(v, env, base, (depth + 1) as u32));
             raw | open_tag(open)
         };
         self.ec2[slot].insert_with_hash(h, [env, v], id);
         id
     }
 
-    pub(crate) fn mk_frame_in(&mut self, vals: &[ValId], open: bool) -> VEnvId {
+    pub(crate) fn mk_frame_in(&mut self, vals: &[ValId], open: bool) -> ValEnvId {
         if vals.is_empty() {
             return EMPTY_VENV;
         }
@@ -70,7 +70,7 @@ impl SavedTcState {
             &mut self.bank.tiers[t],
             hash_u32_pair_slices(30, vals, &[]),
             |tier, id| {
-                let VEnvNode(a, len, _, m) = tier.venvs[id as usize];
+                let ValEnvNode(a, len, _, m) = tier.venvs[id as usize];
                 (m & VENV_FRAME) != 0 && &tier.frames_buf[a as usize..(a + len) as usize] == vals
             },
             |tier| {
@@ -78,14 +78,14 @@ impl SavedTcState {
                 tier.frames_buf.extend_from_slice(vals);
                 let id = tier.venvs.len() as u32;
                 tier.venvs
-                    .push(VEnvNode(st, vals.len() as u32, 0, VENV_FRAME));
+                    .push(ValEnvNode(st, vals.len() as u32, 0, VENV_FRAME));
                 id
             },
         );
         raw | open_tag(open)
     }
 
-    pub(crate) fn trim_env(&mut self, env: VEnvId, w0: u32, mask: u64) -> Option<VEnvId> {
+    pub(crate) fn trim_env(&mut self, env: ValEnvId, w0: u32, mask: u64) -> Option<ValEnvId> {
         if (w0 >> 8) == 0 || mask == 0 {
             return Some(EMPTY_VENV);
         }
@@ -120,7 +120,7 @@ impl SavedTcState {
         Some(framed)
     }
 
-    pub(crate) fn env_projects(&self, a: VEnvId, b: VEnvId, mask: u64) -> Option<bool> {
+    pub(crate) fn env_projects(&self, a: ValEnvId, b: ValEnvId, mask: u64) -> Option<bool> {
         if a == b || mask == 0 {
             return Some(true);
         }

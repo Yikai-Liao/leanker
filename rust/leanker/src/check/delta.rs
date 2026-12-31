@@ -4,8 +4,8 @@
 
 use core::cmp::Ordering;
 
-use crate::expr::{DUMMY_VAL, Head, VT_LAM, Val, ValId};
 use crate::nbe::EMPTY_LEVELS;
+use crate::nbe::val::{DUMMY_VAL, Head, VT_LAM, Val, ValId};
 use crate::syntax::theory::{DeclKind, Reducibility};
 
 use crate::check::context::{R, TypeChecker};

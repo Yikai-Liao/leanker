@@ -4,26 +4,29 @@
 
 use stria::mix64;
 
-use crate::expr::{
-    DUMMY_VAL, EMPTY_VENV, ExprArena, ExprEntry, ExprId, FLAG_HAS_FVAR, Head, NONE, SORT1_VAL,
-    TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT,
-    TAG_STR, VEnvId, VT_LAM, VT_PI, VT_STR, Val, ValId, ValRaw, pack_open, pack_u64,
+use crate::nbe::val::{
+    Clo, DUMMY_VAL, EMPTY_VENV, Head, NONE, SORT1_VAL, VT_LAM, VT_PI, VT_STR, Val, ValEnvId, ValId,
+    ValRaw, pack_open, pack_u64,
 };
 use crate::nbe::{EMPTY_LEVELS, ID_LEVEL_SUB, LevelSubId, level_slice};
 use crate::syntax::NameId;
+use crate::syntax::expr::{
+    ExprEntry, ExprId, FLAG_HAS_FVAR, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET,
+    TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
 use crate::syntax::theory::DeclKind;
 
 use crate::check::context::{R, TypeChecker, flow_inc, step_val, vtry};
 
 impl<'env> TypeChecker<'env> {
     #[inline(always)]
-    pub(crate) fn eval(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId) -> R<ValId> {
+    pub(crate) fn eval(&mut self, env: ValEnvId, sub: LevelSubId, e: ExprId) -> R<ValId> {
         let v = self.eval_raw(env, sub, e);
         self.ok_val(v)
     }
 
     #[inline(always)]
-    pub(crate) fn eval_raw(&mut self, env: VEnvId, sub: LevelSubId, e: ExprId) -> ValId {
+    pub(crate) fn eval_raw(&mut self, env: ValEnvId, sub: LevelSubId, e: ExprId) -> ValId {
         flow_inc!(self, EVAL_CALLS);
         let ent = self.entry(e);
         if (ent.w0 & 0xF) as u8 == TAG_BVAR {
@@ -46,7 +49,7 @@ impl<'env> TypeChecker<'env> {
     }
 
     #[inline(always)]
-    pub(crate) fn app_env_matches(&mut self, saved: VEnvId, env: VEnvId, e: ExprId) -> bool {
+    pub(crate) fn app_env_matches(&mut self, saved: ValEnvId, env: ValEnvId, e: ExprId) -> bool {
         if saved == env {
             return true;
         }
@@ -67,7 +70,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn eval_cached(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         mut sub: LevelSubId,
         e: ExprId,
         en: ExprEntry,
@@ -139,7 +142,7 @@ impl<'env> TypeChecker<'env> {
         idx: usize,
         e: ExprId,
         sub: LevelSubId,
-        env: VEnvId,
+        env: ValEnvId,
         v: ValId,
     ) {
         let slot = &mut self.s.app_memo[idx];
@@ -160,7 +163,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn eval_app_core(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -201,7 +204,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn eval_binder_core(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -210,7 +213,7 @@ impl<'env> TypeChecker<'env> {
         let Some(env1) = self.s.trim_env(env, ent.w0, self.mask(e)) else {
             return self.fail_val("loose bvar in closure");
         };
-        let clo = ExprArena::mk_clo(env1, sub, ent.w2, ent.w0, false);
+        let clo = Clo::from_binder(env1, sub, ent.w2, ent.w0, false);
         if (ent.w0 & 0xF) as u8 == TAG_LAM {
             self.s
                 .hc_intern(ValRaw::binder(VT_LAM, ent.w1, clo), is_open(env1) || has_fv)
@@ -226,7 +229,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn eval_open_app_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -241,7 +244,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn eval_open_binder_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -257,7 +260,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn eval_app_head_raw(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         cur: ExprId,
         ce: ExprEntry,
@@ -281,7 +284,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn eval_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         h_key: u64,
@@ -331,7 +334,7 @@ impl<'env> TypeChecker<'env> {
         v
     }
 
-    pub(crate) fn build_spine_venv(&mut self, st: u32, len: u32) -> VEnvId {
+    pub(crate) fn build_spine_venv(&mut self, st: u32, len: u32) -> ValEnvId {
         match len {
             0 => EMPTY_VENV,
             1 => {

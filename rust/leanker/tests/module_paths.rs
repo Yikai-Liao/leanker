@@ -6,6 +6,8 @@ use leanker::{CheckOptions, Environment, KernelError, ScopedTcSession, TypeCheck
 
 #[test]
 fn environment_and_checker_paths_share_types() {
+    let _: Option<leanker::expr::ExprArena> = None::<leanker::syntax::expr::ExprBank>;
+    let _: Option<leanker::ExprArena> = None::<leanker::syntax::ExprBank>;
     let env = Environment::new();
     let canonical: &leanker::syntax::theory::Environment = &env;
     let compatibility: &leanker::env::Environment = canonical;

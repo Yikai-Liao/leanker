@@ -2,9 +2,9 @@
 
 use super::engine::RingEngine;
 use super::poly::PolyId;
-use crate::expr::{ExprId, ExprKind};
 use crate::solve::proof::apply_const_lemma;
 use crate::solve::{SolveError, as_eq_open, lookup_const, project_ring_class};
+use crate::syntax::expr::{ExprId, ExprKind};
 
 impl RingEngine<'_, '_> {
     pub(super) fn const_add(

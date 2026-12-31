@@ -2,12 +2,12 @@
 
 //! Linear arithmetic proof-term synthesis and certification methods.
 
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::proof::apply_const_lemma;
 use crate::solve::{
     CongrSpec, HypEntry, SolveError, lookup_const, mk_congr, mk_congr_arg, mk_const_open, mk_eq_mp,
     mk_eq_refl, prove_ring,
 };
+use crate::syntax::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO};
 
 use super::engine::LinEngine;

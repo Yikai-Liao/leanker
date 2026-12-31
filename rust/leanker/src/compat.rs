@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! Retained engine APIs from the 0.1 facade.
 
+/// Compatibility exports for hash-consed expression syntax.
+pub mod expr {
+    pub use crate::syntax::expr::{BankSlice, BinderInfo, ExprBank, ExprId, ExprKind, FVarId};
+    /// Compatibility alias for [`crate::syntax::expr::ExprBank`].
+    pub type ExprArena = crate::syntax::expr::ExprBank;
+}
 /// Compatibility exports for environment metadata and checker sessions.
 pub mod env {
     pub use crate::check::session::*;
@@ -22,7 +28,6 @@ pub mod tc {
 }
 
 pub use crate::audit::{ClaimSet, add_decl_checked, add_theorem_checked};
-pub use crate::expr::{BankSlice, BinderInfo, ExprArena, ExprId, ExprKind, FVarId};
 pub use crate::perf::{
     ArenaStats, DeclHotspot, NamespaceHotspot, PerfReport, StageTimings, TcCounters,
 };
@@ -31,6 +36,7 @@ pub use env::{
     ConstantInfo, DeclKind, EnvMark, Environment, KernelError, QuotKind, RecRule, Reducibility,
     Safety,
 };
+pub use expr::{BankSlice, BinderInfo, ExprArena, ExprBank, ExprId, ExprKind, FVarId};
 pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,

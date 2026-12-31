@@ -48,7 +48,7 @@ impl OleanDecodeBackend for ModBackend<'_, '_> {
     fn arch(&self) -> &OleanArchive<'_> {
         self.arch
     }
-    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena) {
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprBank) {
         (&mut self.env.levels, &mut self.env.exprs)
     }
     fn level_cached(&self, key: u64) -> Option<LevelId> {
@@ -108,7 +108,7 @@ impl OleanDecodeBackend for WorkerWfBackend<'_, '_, '_> {
     fn arch(&self) -> &OleanArchive<'_> {
         self.arch
     }
-    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprArena) {
+    fn arenas_mut(&mut self) -> (Self::Levels<'_>, &mut ExprBank) {
         let (exprs, levels) = self.tc.arenas_mut();
         (levels, exprs)
     }

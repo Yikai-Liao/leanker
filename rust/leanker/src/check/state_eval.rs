@@ -5,11 +5,13 @@
 use std::sync::atomic::Ordering;
 use stria::FlatMap;
 
-use crate::expr::{CHECKED_BIT, FVAR_UID_BIT, Head, NONE, VEnvId, Val, ValId, pack_open, pack_u64};
-use crate::expr::{ExprArena, ExprId};
+use crate::nbe::val::{
+    CHECKED_BIT, FVAR_UID_BIT, Head, NONE, Val, ValEnvId, ValId, pack_open, pack_u64,
+};
 use crate::nbe::{
     EMPTY_LEVELS, LevelSliceId, LevelSubId, intern_level_1, level_slice, strip_motive_level,
 };
+use crate::syntax::expr::{ExprBank, ExprId};
 use crate::syntax::{LEVEL_ZERO, LevelBank, NameId};
 use crate::syntax::{NatLit, NatOp, nat_pred};
 use stria::mix64;
@@ -23,7 +25,7 @@ impl SavedTcState {
         env: &Environment,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         (cname, count, typed): (NameId, usize, bool),
     ) -> u64 {
         let capped = count.min(64);
@@ -122,7 +124,7 @@ impl SavedTcState {
         env: &Environment,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         sid: u32,
     ) -> Option<ValId> {
         let wk = &env.wk;
@@ -205,7 +207,7 @@ impl SavedTcState {
 
     pub(crate) fn probe_open_infer(
         &mut self,
-        (e, sub, raw_env, env): (ExprId, LevelSubId, VEnvId, VEnvId),
+        (e, sub, raw_env, env): (ExprId, LevelSubId, ValEnvId, ValEnvId),
         h_raw: u64,
         only_ok: bool,
     ) -> Option<ValId> {
@@ -227,7 +229,7 @@ impl SavedTcState {
     #[inline(always)]
     pub(crate) fn store_infer(
         &mut self,
-        (e, sub, raw_env, env): (ExprId, LevelSubId, VEnvId, VEnvId),
+        (e, sub, raw_env, env): (ExprId, LevelSubId, ValEnvId, ValEnvId),
         h_raw: u64,
         (closed, no_local): (bool, bool),
         enc: u32,
@@ -325,7 +327,7 @@ impl SavedTcState {
 
     pub(crate) fn quote_atom(
         &self,
-        exprs: &mut ExprArena,
+        exprs: &mut ExprBank,
         base_levels: &LevelBank,
         v: ValId,
         depth: u32,

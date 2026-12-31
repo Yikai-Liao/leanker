@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering as AtomicOrd;
 use stria::mix64;
 
 use crate::check::state::HOT_RULE;
-use crate::expr::{DUMMY_VAL, EMPTY_VENV, Head, NONE, Val, ValId, pack_u64};
+use crate::nbe::val::{DUMMY_VAL, EMPTY_VENV, Head, NONE, Val, ValId, pack_u64};
 use crate::nbe::{EMPTY_LEVELS, level_slice};
 use crate::syntax::NameId;
 use crate::syntax::theory::{DeclKind, Reducibility};

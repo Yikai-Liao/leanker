@@ -38,7 +38,7 @@ pub struct HypEntry {
 
 use super::decide::{as_eq_open, lookup_const, mk_const_open};
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{BinderInfo, ExprId, ExprKind};
+use crate::syntax::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId, NameId};
 use std::fmt;
 
@@ -267,7 +267,7 @@ pub(crate) fn mk_eq_mpr(
     mk_eq_mp(tc, q, p, sym, h_q)
 }
 
-/// Elaborates a constant lemma over `ExprArena`'s `BinderInfo`-erased `Pi` telescope:
+/// Elaborates a constant lemma over `ExprBank`'s `BinderInfo`-erased `Pi` telescope:
 /// `Sort` domains bind `carrier_ty`, resolvable dictionary domains distinct from
 /// `carrier_ty` synthesize an instance, and remaining parameters consume `explicit_args`.
 /// Every candidate term is validated through `ScopedTcSession::infer_open`.

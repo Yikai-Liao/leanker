@@ -4,12 +4,15 @@
 
 use stria::{hash_u32x2, mix64};
 
-use crate::expr::{
-    CHECKED_BIT, DUMMY_VAL, EMPTY_VENV, ExprArena, ExprEntry, ExprId, FLAG_HAS_FVAR, Head, NONE,
-    SORT1_VAL, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ,
-    TAG_SORT, TAG_STR, VEnvId, VT_PI, ValId, ValRaw, pack_open, pack_u64,
+use crate::nbe::val::{
+    CHECKED_BIT, Clo, DUMMY_VAL, EMPTY_VENV, Head, NONE, SORT1_VAL, VT_PI, ValEnvId, ValId, ValRaw,
+    pack_open, pack_u64,
 };
 use crate::nbe::{ID_LEVEL_SUB, LevelSubId};
+use crate::syntax::expr::{
+    ExprEntry, ExprId, FLAG_HAS_FVAR, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET,
+    TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
 use crate::syntax::{intern_level_imax, intern_level_succ};
 
 use crate::check::context::{Mode, R, Subst, TypeChecker, flow_inc, step_val, vtry};
@@ -18,7 +21,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn infer(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -30,7 +33,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn infer_raw(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -74,7 +77,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn infer_cached(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         mut sub: LevelSubId,
         e: ExprId,
         ent: ExprEntry,
@@ -142,7 +145,7 @@ impl<'env> TypeChecker<'env> {
         idx: usize,
         e: ExprId,
         sub: LevelSubId,
-        env: VEnvId,
+        env: ValEnvId,
         mode: Mode,
         ty: ValId,
     ) {
@@ -170,7 +173,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn infer_app_core(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -190,7 +193,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn infer_open_binder_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -204,7 +207,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn infer_open_app_miss(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -219,7 +222,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn infer_slow(
         &mut self,
-        raw_env: VEnvId,
+        raw_env: ValEnvId,
         sub: LevelSubId,
         e: ExprId,
         mode: Mode,
@@ -291,7 +294,7 @@ impl<'env> TypeChecker<'env> {
                     }
                     bt_pair = Some((x, bt));
                 }
-                let mut clo = ExprArena::mk_clo(env, sub, ent.w2, ent.w0, true);
+                let mut clo = Clo::from_binder(env, sub, ent.w2, ent.w0, true);
                 if let Some((_, bt)) = bt_pair
                     && !self.deriving
                     && !is_open(bt)

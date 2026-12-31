@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64};
 use stria::FlatSet;
 
-use crate::expr::{ExprArena, ExprId};
+use crate::syntax::expr::{ExprBank, ExprId};
 use crate::syntax::{LevelBank, LevelMark, NameBank, NameId, intern_dotted_name};
 
 pub(crate) fn kerr(msg: impl Into<String>) -> KernelError {
@@ -284,7 +284,7 @@ pub struct Environment {
     /// Interned universe levels.
     pub levels: LevelBank,
     /// Interned expressions.
-    pub exprs: ExprArena,
+    pub exprs: ExprBank,
     /// Well-known primitive identifiers.
     pub wk: WellKnownNames,
     pub(crate) const_vec: Vec<ConstantInfo>,

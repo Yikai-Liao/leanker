@@ -7,9 +7,10 @@ pub(crate) use crate::check::state::SavedTcState;
 pub(crate) use stria::FlatMap;
 
 pub(crate) use crate::check::session::MemQuotaGuard;
-pub(crate) use crate::expr::{ExprArena, ExprEntry, ValId};
 pub(crate) use crate::nbe::LevelSliceId;
+pub(crate) use crate::nbe::val::ValId;
 pub(crate) use crate::perf::TcCounters;
+pub(crate) use crate::syntax::expr::{ExprBank, ExprEntry};
 pub(crate) use crate::syntax::theory::{ConstantInfo, Environment, KernelError};
 pub(crate) use crate::syntax::{LevelBank, LevelScratch, NameId};
 
@@ -90,7 +91,7 @@ pub struct TypeChecker<'env> {
     pub(crate) base_masks: &'env [u64],
     pub(crate) local_consts: Option<&'env FlatMap<NameId, ConstantInfo>>,
     /// Worker-local expression arena.
-    pub exprs: ExprArena,
+    pub exprs: ExprBank,
     pub(crate) s: SavedTcState,
     pub(crate) durable_lim: u32,
     pub(crate) order_ceiling: u32,

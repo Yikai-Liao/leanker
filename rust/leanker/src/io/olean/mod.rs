@@ -21,12 +21,12 @@ use rayon::prelude::*;
 use stria::FlatMap;
 
 use crate::check::checker::TypeChecker;
-use crate::expr::{BinderInfo, ExprArena, ExprId};
 use crate::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot, has_dup_names,
 };
 use crate::io::import::{CheckOptions, CheckReport, VerifiedExport};
 use crate::perf::{ArenaStats, PerfReport, StageTimings, TcCounters};
+use crate::syntax::expr::{BinderInfo, ExprBank, ExprId};
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Reducibility, Safety, WfCache,
 };

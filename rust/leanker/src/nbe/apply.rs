@@ -4,10 +4,11 @@
 
 use stria::WordMap;
 
-use crate::expr::{
-    Clo, DERIVE_UID_BIT, Head, NONE, TAG_LAM, VENV_FRAME, VEnvId, VEnvNode, VT_LAM, VT_PI, Val,
-    ValId, ValRaw,
+use crate::nbe::val::{
+    Clo, DERIVE_UID_BIT, Head, NONE, VENV_FRAME, VT_LAM, VT_PI, Val, ValEnvId, ValEnvNode, ValId,
+    ValRaw,
 };
+use crate::syntax::expr::TAG_LAM;
 
 use crate::check::context::{Mode, R, Subst, TypeChecker, guard_stack, vtry};
 
@@ -189,16 +190,16 @@ impl<'env> TypeChecker<'env> {
     pub(crate) fn zeta_env(
         &mut self,
         sub: Subst<'_>,
-        env: VEnvId,
+        env: ValEnvId,
         memo: &mut [WordMap<u32>; 2],
-    ) -> R<VEnvId> {
+    ) -> R<ValEnvId> {
         if !is_open(env) {
             return Ok(env);
         }
         if let Some(&r) = memo[1].get(env as u64) {
             return Ok(r);
         }
-        let VEnvNode(a, b, _, meta) = self.s.bank.venv_node(env);
+        let ValEnvNode(a, b, _, meta) = self.s.bank.venv_node(env);
         let r = if (meta & VENV_FRAME) != 0 {
             let (mut vals, mut changed, mut open) = (Vec::with_capacity(b as usize), false, false);
             for i in 0..b as usize {

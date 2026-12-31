@@ -4,11 +4,9 @@
 
 use stria::{hash_u32x2, hash_u64_pair};
 
-use crate::expr::{
-    DUMMY_VAL, EMPTY_VENV, ExprArena, ExprId, NONE, TAG_CONST, TAG_LAM, TAG_PI, VEnvId, VT_PI, Val,
-    ValId, pack_u64,
-};
+use crate::nbe::val::{Clo, DUMMY_VAL, EMPTY_VENV, NONE, VT_PI, Val, ValEnvId, ValId, pack_u64};
 use crate::nbe::{ID_LEVEL_SUB, LevelSubId};
+use crate::syntax::expr::{ExprId, TAG_CONST, TAG_LAM, TAG_PI};
 
 use crate::check::context::{Mode, R, Subst, TypeChecker, flow_inc, guard_stack, vtry};
 
@@ -16,7 +14,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(always)]
     pub(crate) fn check_arg(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         a: ExprId,
         dom: ValId,
@@ -34,7 +32,7 @@ impl<'env> TypeChecker<'env> {
 
     pub(crate) fn check_term(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         a: ExprId,
         want: ValId,
@@ -70,7 +68,7 @@ impl<'env> TypeChecker<'env> {
     }
     pub(crate) fn infer_spine(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         sub: LevelSubId,
         head_e: ExprId,
         rev_args: &[ExprId],
@@ -95,7 +93,7 @@ impl<'env> TypeChecker<'env> {
             ) {
                 return NONE;
             }
-            let uses0 = ExprArena::mk_clo(env, sub, he.w2, he.w0, true).uses_b0;
+            let uses0 = Clo::from_binder(env, sub, he.w2, he.w0, true).uses_b0;
             let av = if uses0 {
                 Some(vtry!(self.eval_raw(env, sub, first_arg)))
             } else {
@@ -187,7 +185,8 @@ impl<'env> TypeChecker<'env> {
                     {
                         return NONE;
                     }
-                    let uses0 = (pi_ent.w0 & ((crate::expr::FLAG_BODY_B0 as u32) << 4)) != 0;
+                    let uses0 =
+                        (pi_ent.w0 & ((crate::syntax::expr::FLAG_BODY_B0 as u32) << 4)) != 0;
                     cur_x = if uses0 {
                         vtry!(self.eval_raw(env, sub, next_a))
                     } else {
@@ -216,7 +215,7 @@ impl<'env> TypeChecker<'env> {
     #[inline(never)]
     pub(crate) fn check_lam(
         &mut self,
-        env: VEnvId,
+        env: ValEnvId,
         mut sub: LevelSubId,
         le: ExprId,
         want: ValId,

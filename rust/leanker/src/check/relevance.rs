@@ -4,9 +4,9 @@
 
 use stria::FlatMap;
 
-use crate::expr::{CHECKED_BIT, Head, NONE, ValId, ValueBank};
-use crate::expr::{
-    ExprArena, ExprId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_PI, TAG_SORT,
+use crate::nbe::val::{CHECKED_BIT, Head, NONE, ValBank, ValId};
+use crate::syntax::expr::{
+    ExprBank, ExprId, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_PI, TAG_SORT,
 };
 use crate::syntax::{
     LEVEL_ZERO, LevelScratch, NameId, NameView, level_is_always_nonzero, name_view,
@@ -136,7 +136,7 @@ impl Environment {
         }
     }
 
-    pub(crate) fn strip_pis(exprs: &ExprArena, mut ty: ExprId, n: usize) -> Option<ExprId> {
+    pub(crate) fn strip_pis(exprs: &ExprBank, mut ty: ExprId, n: usize) -> Option<ExprId> {
         for _ in 0..n {
             let ce = exprs.entry(ty);
             ((ce.w0 & 0xF) as u8 == TAG_PI).then_some(())?;
@@ -149,7 +149,7 @@ impl Environment {
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         scratch: &LevelScratch,
         cname: NameId,
         len: usize,
@@ -167,7 +167,7 @@ impl Environment {
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         scratch: &LevelScratch,
         cname: NameId,
         len: u32,
@@ -191,7 +191,7 @@ impl Environment {
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         mut cur: ExprId,
         mut rem: usize,
         mut depth: u8,
@@ -241,7 +241,7 @@ impl Environment {
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         mut e: ExprId,
         doms: &mut Vec<ExprId>,
     ) -> bool {
@@ -289,39 +289,39 @@ impl Environment {
 
     pub(crate) fn val_not_proof(
         &self,
-        bank: &ValueBank,
+        bank: &ValBank,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         scratch: &LevelScratch,
         v: ValId,
     ) -> bool {
         let m_ty = bank.memo(v).ty;
         if m_ty != NONE {
             let ty_v = m_ty & !CHECKED_BIT;
-            if matches!(bank.decode(ty_v), crate::expr::Val::Sort(_)) {
+            if matches!(bank.decode(ty_v), crate::nbe::val::Val::Sort(_)) {
                 return true;
             }
             let s_ty = bank.memo(ty_v).ty;
             if s_ty != NONE
-                && let crate::expr::Val::Sort(l) = bank.decode(s_ty & !CHECKED_BIT)
+                && let crate::nbe::val::Val::Sort(l) = bank.decode(s_ty & !CHECKED_BIT)
             {
                 return level_is_always_nonzero(&(&self.levels, scratch), l);
             }
         }
         match bank.decode(v) {
-            crate::expr::Val::Sort(_)
-            | crate::expr::Val::Pi(..)
-            | crate::expr::Val::NatSmall(_)
-            | crate::expr::Val::NatBig(_)
-            | crate::expr::Val::Str(_) => true,
-            crate::expr::Val::Neu(Head::Const(cname, _), _, len) => {
+            crate::nbe::val::Val::Sort(_)
+            | crate::nbe::val::Val::Pi(..)
+            | crate::nbe::val::Val::NatSmall(_)
+            | crate::nbe::val::Val::NatBig(_)
+            | crate::nbe::val::Val::Str(_) => true,
+            crate::nbe::val::Val::Neu(Head::Const(cname, _), _, len) => {
                 self.const_not_proof(local, ceil, exprs, scratch, cname, len)
             }
-            crate::expr::Val::Neu(Head::Local(lidx), _, 0) => {
+            crate::nbe::val::Val::Neu(Head::Local(lidx), _, 0) => {
                 match bank.decode(bank.locals[lidx as usize].1) {
-                    crate::expr::Val::Sort(_) => true,
-                    crate::expr::Val::Neu(Head::Const(tc_name, _), _, len) => {
+                    crate::nbe::val::Val::Sort(_) => true,
+                    crate::nbe::val::Val::Neu(Head::Const(tc_name, _), _, len) => {
                         self.const_pos_sort(local, ceil, exprs, scratch, tc_name, len as usize)
                     }
                     _ => false,
@@ -335,7 +335,7 @@ impl Environment {
         &self,
         local: Option<&FlatMap<NameId, ConstantInfo>>,
         ceil: u32,
-        exprs: &ExprArena,
+        exprs: &ExprBank,
         cname: NameId,
         count: usize,
         typed: bool,

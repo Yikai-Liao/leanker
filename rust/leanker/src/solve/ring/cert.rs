@@ -2,8 +2,8 @@
 
 use super::engine::RingEngine;
 use super::poly::{HPoly, PolyId};
-use crate::expr::ExprId;
 use crate::solve::SolveError;
+use crate::syntax::expr::ExprId;
 
 impl RingEngine<'_, '_> {
     pub(super) fn prove_lit_eq_binary_const(

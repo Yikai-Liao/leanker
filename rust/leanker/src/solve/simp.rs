@@ -9,11 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::check::checker::ScopedTcSession;
-use crate::expr::{BinderInfo, ExprId, ExprKind};
 use crate::solve::{
     CongrSpec, HypEntry, SolveError, as_eq_open, lookup_const, mk_congr, mk_const_open, mk_eq_mp,
     mk_eq_mpr, mk_eq_refl, mk_eq_symm, mk_eq_trans, open_hyps,
 };
+use crate::syntax::expr::{BinderInfo, ExprId, ExprKind};
 use crate::syntax::{LEVEL_ONE, LEVEL_ZERO, LevelId, format_name};
 
 const MAX_ENODES: usize = 2048;

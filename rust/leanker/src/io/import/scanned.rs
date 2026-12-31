@@ -175,9 +175,9 @@ impl ImporterSession {
                 let wf = self.wf_cache.node_pair(ty, body);
                 let e = if pure_bulk {
                     let tag = if matches!(kind, Lam) {
-                        crate::expr::TAG_LAM
+                        crate::syntax::expr::TAG_LAM
                     } else {
-                        crate::expr::TAG_PI
+                        crate::syntax::expr::TAG_PI
                     };
                     self.env.exprs.bulk_binder(tag, ty, body)
                 } else {

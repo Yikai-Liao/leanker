@@ -105,7 +105,7 @@ jobs:
           path: ${{ runner.temp }}/shards
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ${{ steps.lane.outputs.slug }}-pr-benchmark-report-${{ github.run_id }}-*
+          pattern: "*pr-benchmark-report-${{ github.run_id }}-*"
           path: ${{ runner.temp }}/reports
       - name: Publish Check Run, SVGs & PR report
         env:
@@ -129,10 +129,10 @@ jobs:
           bench_res = os.environ["BENCH_RES"]
           out_dir = str(tmp / "published-report")
 
-          def latest_by_attempt(root: Path, prefix: str):
+          def latest_by_attempt(root: Path, regex: str):
               if not root.is_dir():
                   return None
-              pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+              pat = re.compile(regex)
               best = None
               for child in root.iterdir():
                   m = pat.match(child.name)
@@ -142,7 +142,10 @@ jobs:
                           best = (att, child)
               return best
 
-          rep = latest_by_attempt(tmp / "reports", f"{slug}-pr-benchmark-report-{run_id}-")
+          rep = latest_by_attempt(
+              tmp / "reports",
+              rf"^(?:{re.escape(slug)}-)?pr-benchmark-report-{re.escape(run_id)}-(\d+)$",
+          )
           verdict = None
           if rep is not None and (rep[1] / "verdict.json").is_file():
               verdict = json.loads((rep[1] / "verdict.json").read_text()).get("verdict")
@@ -165,9 +168,18 @@ jobs:
               (bench_res == "success" and verdict == "pass")
               or (bench_res != "success" and verdict == "regression")
           )
-          prep = latest_by_attempt(tmp / "prepared-all", f"{slug}-prepared-revisions-{run_id}-")
+          prep = latest_by_attempt(
+              tmp / "prepared-all",
+              rf"^{re.escape(slug)}-prepared-revisions-{re.escape(run_id)}-(\d+)$",
+          )
           shards_root = tmp / "shards"
-          if can_publish_measured and prep is not None and (prep[1] / "prepared.json").is_file():
+          if (
+              can_publish_measured
+              and rep is not None
+              and prep is not None
+              and rep[0] >= prep[0]
+              and (prep[1] / "prepared.json").is_file()
+          ):
               prep_att, prep_dir = prep
               shard_prefix = f"{slug}-prep-{run_id}-{prep_att}-"
               expected = int(json.loads((prep_dir / "prepared.json").read_text())["shardCount"])

@@ -81,11 +81,28 @@ impl ImporterSession {
         let n = name.unwrap_or(0);
         let t = ty.ok_or_else(|| kerr("missing binder.type"))?;
         let b = body.ok_or_else(|| kerr("missing binder.body"))?;
-        Ok(if is_pi {
-            self.env.exprs.mk_pi(n, bi, t, b)
-        } else {
-            self.env.exprs.mk_lam(n, bi, t, b)
-        })
+        Ok(self.make_binder(is_pi, n, bi, t, b))
+    }
+
+    pub(super) fn make_binder(
+        &mut self,
+        is_pi: bool,
+        n: NameId,
+        bi: BinderInfo,
+        ty: ExprId,
+        body: ExprId,
+    ) -> ExprId {
+        let build = |exprs: &mut crate::ExprBank| {
+            if is_pi {
+                exprs.mk_pi(n, bi, ty, body)
+            } else {
+                exprs.mk_lam(n, bi, ty, body)
+            }
+        };
+        match &mut self.binders {
+            Some(binders) => binders.build(&mut self.env.exprs, n, bi, build),
+            None => build(&mut self.env.exprs),
+        }
     }
 
     pub(crate) fn parse_expr_let(
@@ -446,6 +463,11 @@ impl ImporterSession {
         }
         let first_name = types.first().map_or(0, |t| t.name);
         let prev_c = self.env.len();
+        // An eager checker can recycle the entire overlay. Seal live syntax
+        // on owned imports, but never move a rollback checkpoint's base.
+        if self.env.exprs.has_base() && self.env.sealed_watermark.is_none() {
+            self.env.exprs.seal_shared();
+        }
         let maybe_def =
             try_admit_inductive_deferred(&mut self.env, types, ctors, recs, &mut self.wf_cache)?;
         if let Some(st) = t0 {

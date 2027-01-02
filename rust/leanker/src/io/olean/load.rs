@@ -420,6 +420,7 @@ pub fn decode_olean_path_decls(
     let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
     let n_consts = arch.constants_len().map_err(|e| ser_err(&label, e))?;
     let mut caches = ModuleDecodeCaches {
+        binders: None,
         names: FlatMap::with_capacity(n_consts.max(1) * 2),
         levels: FlatMap::with_capacity(128),
         exprs: FlatMap::with_capacity(n_consts.max(1) * 4),

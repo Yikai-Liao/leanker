@@ -159,6 +159,14 @@ pub(crate) trait OleanDecodeBackend {
     fn cache_level(&mut self, key: u64, id: LevelId);
     fn expr_cached(&self, key: u64) -> Option<ExprId>;
     fn cache_expr(&mut self, key: u64, id: ExprId);
+    fn binder(
+        &mut self,
+        _name_ptr: u64,
+        _bi: BinderInfo,
+        build: impl FnOnce(&mut ExprBank) -> ExprId,
+    ) -> Result<ExprId, KernelError> {
+        Ok(build(self.arenas_mut().1))
+    }
     fn resolve_level_param(&mut self, name_ptr: u64) -> Result<NameId, KernelError>;
     fn check_nat_lit(&self) -> Result<(), KernelError>;
     fn check_str_lit(&self) -> Result<(), KernelError>;
@@ -368,25 +376,21 @@ pub(crate) fn decode_expr_dag(
                     );
                     b.arenas_mut().1.mk_app(fe, ae)
                 }
-                OleanExprStep::Lam(_, d, body, bi_raw) => {
+                OleanExprStep::Lam(n, d, body, bi_raw)
+                | OleanExprStep::ForallE(n, d, body, bi_raw) => {
                     let bi = decode_binder_info(bi_raw)?;
                     let dk = b.arch().node_key(d).map_err(|e| ser_err(b.label(), e))?;
                     let bk = b.arch().node_key(body).map_err(|e| ser_err(b.label(), e))?;
-                    let (de, be) = (
-                        b.expr_cached(dk).expect("dom"),
-                        b.expr_cached(bk).expect("body"),
-                    );
-                    b.arenas_mut().1.mk_lam(ANON_NAME, bi, de, be)
-                }
-                OleanExprStep::ForallE(_, d, body, bi_raw) => {
-                    let bi = decode_binder_info(bi_raw)?;
-                    let dk = b.arch().node_key(d).map_err(|e| ser_err(b.label(), e))?;
-                    let bk = b.arch().node_key(body).map_err(|e| ser_err(b.label(), e))?;
-                    let (de, be) = (
-                        b.expr_cached(dk).expect("dom"),
-                        b.expr_cached(bk).expect("body"),
-                    );
-                    b.arenas_mut().1.mk_pi(ANON_NAME, bi, de, be)
+                    let de = b.expr_cached(dk).expect("dom");
+                    let be = b.expr_cached(bk).expect("body");
+                    let lam = matches!(step, OleanExprStep::Lam(..));
+                    b.binder(n, bi, |exprs| {
+                        if lam {
+                            exprs.mk_lam(ANON_NAME, bi, de, be)
+                        } else {
+                            exprs.mk_pi(ANON_NAME, bi, de, be)
+                        }
+                    })?
                 }
                 OleanExprStep::LetE(_, t, v, body, _) => {
                     let tk = b.arch().node_key(t).map_err(|e| ser_err(b.label(), e))?;

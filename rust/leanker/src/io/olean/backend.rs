@@ -63,6 +63,24 @@ impl OleanDecodeBackend for ModBackend<'_, '_> {
     fn cache_expr(&mut self, key: u64, id: ExprId) {
         self.caches.exprs.insert(key, id);
     }
+    fn binder(
+        &mut self,
+        name_ptr: u64,
+        bi: BinderInfo,
+        build: impl FnOnce(&mut ExprBank) -> ExprId,
+    ) -> Result<ExprId, KernelError> {
+        let Some(binders) = &mut self.caches.binders else {
+            return Ok(build(&mut self.env.exprs));
+        };
+        let name = intern_name_mut(
+            self.label,
+            self.arch,
+            &mut self.env.names,
+            &mut self.caches.names,
+            name_ptr,
+        )?;
+        Ok(binders.build(&mut self.env.exprs, name, bi, build))
+    }
     fn resolve_level_param(&mut self, name_ptr: u64) -> Result<NameId, KernelError> {
         let pid = self.name(name_ptr)?;
         if pid == ANON_NAME {

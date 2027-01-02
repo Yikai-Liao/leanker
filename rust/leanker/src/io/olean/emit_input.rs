@@ -3,19 +3,61 @@
 //! Retain the exact bodies admitted by the existing importers, only on the export path.
 
 use super::{
-    CheckedModule, DeferredValue, ModBackend, ModuleDecodeCaches, bundle_parts, dfs_load_module,
-    discover_olean_roots, import_relative_path, kerr, module_rel_path, normalize_base_olean,
-    ser_err, validate_olean_path, verify_loaded_modules, verify_modules,
+    CheckedModule, DeferredValue, LoadedModule, ModBackend, ModuleDecodeCaches, bundle_parts,
+    dfs_load_module, discover_olean_roots, import_relative_path, kerr, normalize_base_olean,
+    public_summary, ser_err, validate_olean_path, verify_modules,
 };
 use crate::io::import::{CheckOptions, DeferredTask, ImporterSession, export_records};
 use crate::syntax::theory::{DeclKind, WfCache};
-use crate::{Environment, KernelError};
+use crate::syntax::{format_name, intern_dotted_name, lookup_policy_name};
+use crate::{Environment, KernelError, NameId};
 use flexser::{CompactedRegionSet, OleanArchive};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Default)]
+pub(super) struct Imports {
+    pub(super) direct: Vec<NameId>,
+    pub(super) dependencies: HashSet<String>,
+    pub(super) inputs: HashSet<PathBuf>,
+    pub(super) public: HashSet<NameId>,
+}
+
+impl Imports {
+    // Full bundles supply checked bodies and policy facts. Default import edges
+    // expose only the declarations reachable through public ModuleData records.
+    fn new(
+        env: &mut Environment,
+        direct: Vec<NameId>,
+        modules: &[LoadedModule],
+        paths: HashSet<PathBuf>,
+    ) -> Result<Self, KernelError> {
+        let mut pending: Vec<_> = direct.iter().map(|&n| format_name(&env.names, n)).collect();
+        let by_name: HashMap<_, _> = modules.iter().map(|m| (m.label.as_str(), m)).collect();
+        let mut seen = HashSet::new();
+        let mut public = HashSet::new();
+        while let Some(label) = pending.pop() {
+            if !seen.insert(label.clone()) {
+                continue;
+            }
+            let m = by_name
+                .get(label.as_str())
+                .ok_or_else(|| kerr(format!("missing_import: {label}")))?;
+            let summary = public_summary(&label, &m.parts[0])?;
+            public.extend(summary.providers(&mut env.names));
+            pending.extend(summary.imports.into_iter().map(|(name, _)| name));
+        }
+        Ok(Self {
+            direct,
+            dependencies: modules.iter().map(|m| m.label.clone()).collect(),
+            inputs: input_paths(paths)?,
+            public,
+        })
+    }
+}
 
 // Bind the emitted import list to the environment it actually supplied.
 pub(super) fn verified_base(
@@ -51,13 +93,20 @@ pub(super) fn verified_base(
             &mut modules,
         )?;
     }
-    let verified = verify_loaded_modules(&modules, opts, None)?;
+    let mut caches = ModuleDecodeCaches::for_export();
+    let (mut verified, _, _) =
+        verify_modules(Environment::new(), &modules, opts, Some(&mut caches))?;
+    let direct = imports
+        .iter()
+        .map(|s| intern_dotted_name(&mut verified.env.names, s))
+        .collect();
+    let imports = Imports::new(&mut verified.env, direct, &modules, visited)?;
     CheckedModule::from_checked(
         verified.env,
         None,
-        imports.to_vec(),
+        imports,
         HashMap::new(),
-        input_paths(visited)?,
+        caches.binders.unwrap(),
     )
 }
 
@@ -82,16 +131,18 @@ pub(super) fn ndjson(
     check_mutual_lists(records)?;
     let est = (records.len() / 56).clamp(64, 64_000_000);
     let mut reader = ImporterSession::start(syntax.filter(|_| base.is_none()), est, est * 2);
-    let (imports, inputs) = if let Some(base) = base {
-        let (env, imports, inputs) = base.into_base();
+    let imports = if let Some(base) = base {
+        let (env, imports, binders) = base.into_base();
+        reader.binders = Some(binders);
         reader.env = env;
         // WF summaries are indexed by expression ID and belong to one environment.
         reader.wf_cache = WfCache::new();
         reader.env.sync_wf_cache(&mut reader.wf_cache);
         reader.dep_rec.expr_start = reader.env.exprs.len() as u32;
-        (imports, inputs)
+        imports
     } else {
-        (Vec::new(), HashSet::new())
+        reader.binders = Some(Default::default());
+        Imports::default()
     };
     let start_order = reader.env.len() as u32;
     let t_total = Instant::now();
@@ -123,7 +174,13 @@ pub(super) fn ndjson(
             _ => None,
         })
         .collect();
-    CheckedModule::from_checked(reader.env, Some(start_order), imports, bodies, inputs)
+    CheckedModule::from_checked(
+        reader.env,
+        Some(start_order),
+        imports,
+        bodies,
+        reader.binders.unwrap(),
+    )
 }
 
 // The streaming importer discards declaration groups once WF checks finish.
@@ -225,7 +282,9 @@ fn binary(
             "unsupported_format: non-default import flags cannot be exported",
         ));
     }
-    let mut declared_imports = Vec::new();
+    let mut env = Environment::new();
+    let mut direct = Vec::new();
+    let mut names = stria::FlatMap::new();
     for i in 0..root.imports_len().map_err(|e| ser_err(label, e))? {
         let import = root.import_at(i).map_err(|e| ser_err(label, e))?;
         if import.runtime_only || import.import_all {
@@ -233,18 +292,29 @@ fn binary(
                 "unsupported_format: non-default import flags cannot be exported",
             ));
         }
-        declared_imports.push(module_rel_path(label, &root, import.module_name_ptr)?.0);
+        direct.push(super::intern_name_mut(
+            label,
+            &root,
+            &mut env.names,
+            &mut names,
+            import.module_name_ptr,
+        )?);
     }
-    if imports.is_some_and(|names| names != declared_imports) {
+    // A dotted string denotes only Name.str components, including decimal text.
+    if imports.is_some_and(|names| {
+        !names
+            .iter()
+            .map(|s| lookup_policy_name(&env.names, s))
+            .eq(direct.iter().copied().map(Some))
+    }) {
         return Err(kerr(
             "unsupported_format: cannot change the imports of a binary input",
         ));
     }
-
-    let (verified, start_order, deferred) = verify_modules(Environment::new(), &modules, opts)?;
+    let mut caches = ModuleDecodeCaches::for_export();
+    let (verified, start_order, deferred) = verify_modules(env, &modules, opts, Some(&mut caches))?;
     let mut env = verified.env;
     let mut bodies = HashMap::new();
-    let mut caches = ModuleDecodeCaches::default();
     let mut decoder = ModBackend {
         label,
         arch: &root,
@@ -271,12 +341,13 @@ fn binary(
             bodies.insert(d.name, decoder.expr(value_ptr)?);
         }
     }
+    let imports = Imports::new(&mut env, direct, &modules[..root_idx], visited)?;
     CheckedModule::from_checked(
         env,
         Some(start_order),
-        declared_imports,
+        imports,
         bodies,
-        input_paths(visited)?,
+        caches.binders.unwrap(),
     )
 }
 

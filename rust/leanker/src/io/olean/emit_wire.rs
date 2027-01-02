@@ -8,8 +8,6 @@ use crate::syntax::theory::{DeclKind, QuotKind, Reducibility, Safety};
 use crate::{ConstantInfo, ExprId, KernelError, LevelId, NameId};
 use stria::FlatMap;
 
-use super::emit_syntax;
-
 const HEADER_LEN: usize = 96;
 pub(super) const NIL: u64 = 1;
 pub(super) type Result<T> = std::result::Result<T, KernelError>;
@@ -205,11 +203,8 @@ impl<'a> Region<'a> {
 
     fn module_data(&mut self, is_module: bool) -> Result<u64> {
         let mut imports = Vec::new();
-        for name in self.module.imports() {
-            let mut pre = emit_syntax::ANON;
-            for part in name.split('.') {
-                pre = self.name_str(pre, part)?;
-            }
+        for &name in self.module.imports() {
+            let pre = self.name(name)?;
             // Lean 4.35 Import: importAll=false, isExported=true, isMeta=false.
             imports.push(self.ctor(0, &[pre.ptr], &[0, 1, 0])?);
         }
@@ -322,6 +317,11 @@ impl<'a> Region<'a> {
                 }
             }
             DeclKind::Quot(kind) => {
+                // Quot depends on equality even when its signature omits it.
+                let env = self.module.environment();
+                if let Some(eq) = crate::syntax::lookup_policy_name(&env.names, "Eq") {
+                    self.module.check_reference(eq)?;
+                }
                 let k = match kind {
                     QuotKind::Type => 0,
                     QuotKind::Mk => 1,

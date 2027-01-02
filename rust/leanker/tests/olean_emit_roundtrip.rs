@@ -521,6 +521,186 @@ fn inductive_headers_reject_anonymous_names_before_staging() {
 }
 
 #[test]
+fn binary_inductive_headers_validate_unused_parameters() {
+    let scratch = Scratch::new();
+    let mut module = CheckedModule::new();
+    let mut syntax = module.syntax_mut();
+    let name = syntax.intern_dotted_name("Empty");
+    let param = syntax.intern_dotted_name("v");
+    let ind = RawIndType {
+        name,
+        level_params: vec![param],
+        ty: syntax.mk_sort(LEVEL_ONE),
+        all: vec![name],
+        ..Default::default()
+    };
+    module.admit_inductive(vec![ind], vec![], vec![]).unwrap();
+    let mut bytes = emit_olean_module(&module, &OleanEmitOptions::default()).unwrap();
+    // Omit the generated recursor so only the inductive header supplies the parameter.
+    let base = OleanEmitOptions::default().base_addr;
+    let offset = |i| (u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()) - base) as usize;
+    let root = offset(88);
+    let arrays = [offset(root + 16), offset(root + 24)];
+    for array in arrays {
+        bytes[array + 8..array + 16].copy_from_slice(&1u64.to_le_bytes());
+    }
+    let source = scratch.write("Named.olean", &bytes);
+    let dest = scratch.path("Copy.olean");
+    success(&export(&source, &dest, ""));
+    let valid = std::fs::read(&dest).unwrap();
+    check_olean_bytes(&valid, &policy(&["Empty"], &[])).unwrap();
+
+    let arch = OleanArchive::open_single(&bytes).unwrap();
+    let params = arch.constant_at(0).unwrap().level_params_list_ptr;
+    let head = (params - arch.header().base_addr) as usize + 8;
+    bytes[head..head + 8].copy_from_slice(&1u64.to_le_bytes());
+    let source = scratch.write("Anonymous.olean", bytes);
+    let result = run_json_cmd(&export(&source, &dest, ""));
+    assert!(result.contains("universe parameter names"), "{result}");
+    assert_eq!(std::fs::read(dest).unwrap(), valid);
+}
+
+#[test]
+fn import_components_keep_their_lean_name_kind() {
+    use flexser::OleanNameStep;
+    let scratch = Scratch::new();
+    std::fs::create_dir(scratch.path("Foo")).unwrap();
+    let base = scratch.write(
+        "Base.ndjson",
+        format!(r#"{TERMS}{{"thm":{{"name":1,"type":4,"value":6}}}}"#),
+    );
+    success(&export(&base, &scratch.path("Foo/42.olean"), ""));
+    let fragment = scratch.write(
+        "Other.ndjson",
+        std::fs::read_to_string(base)
+            .unwrap()
+            .replace("PropId", "Other"),
+    );
+    let source = scratch.path("Other.olean");
+    let imports = r#","imports":["Foo.42"]"#;
+    success(&export(&fragment, &source, imports));
+    let dest = scratch.path("Copy.olean");
+    success(&export(&source, &dest, imports));
+    let mut bytes = std::fs::read(&dest).unwrap();
+    let arch = OleanArchive::open_single(&bytes).unwrap();
+    let ptr = arch.import_at(0).unwrap().module_name_ptr;
+    assert!(matches!(
+        arch.read_name_step(ptr).unwrap(),
+        OleanNameStep::Str(_, "42")
+    ));
+    // Change just the last component to Name.num and a boxed small Nat.
+    let off = (ptr - arch.header().base_addr) as usize;
+    bytes[off + 7] = 2;
+    bytes[off + 16..off + 24].copy_from_slice(&85u64.to_le_bytes());
+    let numeric = scratch.write("Numeric.olean", bytes);
+    let result = run_json_cmd(&export(&numeric, &dest, imports));
+    assert!(result.contains("cannot change the imports"), "{result}");
+    success(&export(&numeric, &dest, ""));
+    let bytes = std::fs::read(&dest).unwrap();
+    let arch = OleanArchive::open_single(&bytes).unwrap();
+    let ptr = arch.import_at(0).unwrap().module_name_ptr;
+    assert!(
+        matches!(arch.read_name_step(ptr).unwrap(), OleanNameStep::Num(_, n) if n.to_u64() == Some(42))
+    );
+    check_olean_paths(&[dest], &[], &policy(&["Other"], &[])).unwrap();
+}
+
+#[test]
+fn distinct_binders_survive_construction_and_conversion() {
+    use BinderInfo::{Default as D, Implicit, InstImplicit, StrictImplicit};
+    let scratch = Scratch::new();
+    let mut module = CheckedModule::new();
+    let mut syntax = module.syntax_mut();
+    let prop = syntax.mk_sort(LEVEL_ZERO);
+    let x = syntax.mk_bvar(0);
+    let y = syntax.mk_bvar(1);
+    let inner = syntax.mk_pi(0, D, x, y);
+    let body = syntax.mk_lam(0, D, x, x);
+    let cases = [
+        ("P", D),
+        ("Q", Implicit),
+        ("R", StrictImplicit),
+        ("inst", InstImplicit),
+    ];
+    // Construct all pairs before admitting any: no declaration boundary separates them.
+    let declarations = cases.map(|(s, bi)| {
+        let n = syntax.intern_dotted_name(s);
+        let ty = syntax.mk_pi(n, bi, prop, inner);
+        let proof = syntax.mk_lam(n, bi, prop, body);
+        (n, ty, proof)
+    });
+    for (name, ty, proof) in declarations {
+        module.admit_theorem(name, vec![], ty, proof).unwrap();
+    }
+    let opts = OleanEmitOptions::default();
+    let original = emit_olean_module(&module, &opts).unwrap();
+    let path = scratch.write("Binders.olean", &original);
+    let copy = CheckedModule::from_artifact_path(&path, &[], &policy(&[], &[])).unwrap();
+    let check = |bytes: &[u8], cases: &[(&str, BinderInfo)]| {
+        let arch = OleanArchive::open_single(bytes).unwrap();
+        assert_eq!(arch.constants_len().unwrap(), cases.len());
+        for i in 0..cases.len() {
+            let c = arch.constant_at(i).unwrap();
+            let name = arch.format_name(c.name_ptr).unwrap();
+            let bi = cases.iter().find(|(n, _)| *n == name).unwrap().1;
+            let OleanConstKind::Theorem { value_ptr, .. } = c.kind else {
+                panic!()
+            };
+            let OleanExprStep::ForallE(n, _, _, a) = arch.read_expr_step(c.type_ptr).unwrap()
+            else {
+                panic!()
+            };
+            let OleanExprStep::Lam(m, _, _, b) = arch.read_expr_step(value_ptr).unwrap() else {
+                panic!()
+            };
+            for (ptr, tag) in [(n, a), (m, b)] {
+                assert_eq!(arch.format_name(ptr).unwrap(), name);
+                assert_eq!(tag, bi as u8);
+            }
+        }
+    };
+    check(&original, &cases);
+    check(&emit_olean_module(&copy, &opts).unwrap(), &cases);
+
+    let mut alias = CheckedModule::from_verified_imports(
+        &["Binders".into()],
+        std::slice::from_ref(&scratch.0),
+        &policy(&[], &[]),
+    )
+    .unwrap();
+    let inst = alias.syntax_mut().lookup_dotted_name("inst").unwrap();
+    let ty = alias.environment().get(inst).unwrap().ty;
+    let name = alias.syntax_mut().intern_dotted_name("Alias");
+    let proof = alias.syntax_mut().mk_const(inst, &[]);
+    alias.admit_theorem(name, vec![], ty, proof).unwrap();
+    let bytes = emit_olean_module(&alias, &opts).unwrap();
+    let arch = OleanArchive::open_single(&bytes).unwrap();
+    let ty = arch.constant_at(0).unwrap().type_ptr;
+    assert!(
+        matches!(arch.read_expr_step(ty).unwrap(), OleanExprStep::ForallE(n, _, _, 3) if arch.format_name(n).unwrap() == "inst")
+    );
+
+    let text = format!(
+        r#"{TERMS}{{"in":2,"str":{{"pre":0,"str":"inst"}}}}
+{{"ie":7,"forallE":{{"binderInfo":"instImplicit","body":3,"name":2,"type":0}}}}
+{{"ie":8,"lam":{{"name":2,"type":0,"body":5,"binderInfo":"instImplicit"}}}}
+{{"thm":{{"name":2,"type":7,"value":8}}}}
+{{"in":3,"str":{{"pre":0,"str":"Q"}}}}
+{{"ie":9,"forallE":{{"name":3,"type":0,"body":3,"binderInfo":"implicit"}}}}
+{{"ie":10,"lam":{{"binderInfo":"implicit","body":5,"name":3,"type":0}}}}
+{{"thm":{{"name":3,"type":9,"value":10}}}}"#
+    );
+    // Exercise both the normal scanner and the sequential bulk fast path.
+    for input in [text.clone(), format!("{}{}", "\n".repeat(65536), text)] {
+        let module = CheckedModule::from_ndjson_cone(input.as_bytes(), &policy(&[], &[])).unwrap();
+        check(
+            &emit_olean_module(&module, &opts).unwrap(),
+            &[("inst", InstImplicit), ("Q", Implicit)],
+        );
+    }
+}
+
+#[test]
 fn checked_admission_rejects_open_and_missing_bodies() {
     let mut env = Environment::new();
     let type0 = env.exprs.mk_sort(&env.levels, LEVEL_ONE);

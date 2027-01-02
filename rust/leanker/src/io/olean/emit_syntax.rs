@@ -9,7 +9,7 @@ use crate::syntax::expr::ExprKind;
 use crate::syntax::{ANON_NAME, LEVEL_ZERO, LevelView, NameView, level_view, name_view};
 use crate::{ExprId, LevelId, NameId};
 
-pub(super) const ANON: Node = Node {
+const ANON: Node = Node {
     ptr: NIL,
     data: 1723,
 };
@@ -81,13 +81,16 @@ impl<'a> Region<'a> {
         Ok(node)
     }
 
-    pub(super) fn name_str(&mut self, pre: Node, s: &'a str) -> Result<Node> {
+    fn name_str(&mut self, pre: Node, s: &'a str) -> Result<Node> {
         let part = self.string(s)?;
         self.name_part(1, pre, part, string_hash(s))
     }
 
     pub(super) fn name(&mut self, id: NameId) -> Result<Node> {
         let names = &self.module.environment().names;
+        if id as usize >= names.len() {
+            return Err(kerr("unsupported_format: invalid .olean name handle"));
+        }
         let mut todo = Vec::new();
         let mut cur = id;
         let mut node = loop {
@@ -247,7 +250,7 @@ impl<'a> Region<'a> {
             }
             let kind = arena.kind(id);
             if ready {
-                let node = self.encode_expr(kind)?;
+                let node = self.encode_expr(id, kind)?;
                 self.exprs.insert(id, node);
             } else {
                 todo.push((id, true));
@@ -264,7 +267,7 @@ impl<'a> Region<'a> {
         Ok(self.expr_node(root).ptr)
     }
 
-    fn encode_expr(&mut self, kind: ExprKind) -> Result<Node> {
+    fn encode_expr(&mut self, id: ExprId, kind: ExprKind) -> Result<Node> {
         let arena = &self.module.environment().exprs;
         let mut fields = [0; 4];
         let mut annotation = None;
@@ -295,6 +298,7 @@ impl<'a> Region<'a> {
                 )
             }
             ExprKind::Const(n, ls) => {
+                self.module.check_reference(n)?;
                 let n = self.name(n)?;
                 let ls = arena.level_slice(ls);
                 let mut ptrs = Vec::with_capacity(ls.len());
@@ -323,6 +327,7 @@ impl<'a> Region<'a> {
                 )
             }
             ExprKind::Lam(n, bi, t, b) | ExprKind::Pi(n, bi, t, b) => {
+                let (n, bi) = self.module.binders.get(id).unwrap_or((n, bi));
                 let (t, b) = (self.expr_node(t), self.expr_node(b));
                 fields[..3].copy_from_slice(&[self.name(n)?.ptr, t.ptr, b.ptr]);
                 annotation = Some(bi as u8);
@@ -363,6 +368,8 @@ impl<'a> Region<'a> {
                 )
             }
             ExprKind::NatVal(id) => {
+                self.module
+                    .check_reference(self.module.environment().wk.nat)?;
                 let n = arena.nat(id);
                 let val = self.nat(n)?;
                 let h = match n {
@@ -373,12 +380,16 @@ impl<'a> Region<'a> {
                 (9, 1, expr_data(mix(3, h), 0, 0, 0))
             }
             ExprKind::StrVal(id) => {
+                let wk = &self.module.environment().wk;
+                self.module.check_reference(wk.nat)?;
+                self.module.check_reference(wk.string_ty)?;
                 let s = arena.string(id);
                 let val = self.string(s)?;
                 fields[0] = self.ctor(1, &[val], &[])?;
                 (9, 1, expr_data(mix(3, string_hash(s)), 0, 0, 0))
             }
             ExprKind::Proj(n, i, e) => {
+                self.module.check_reference(n)?;
                 let (n, e) = (self.name(n)?, self.expr_node(e));
                 fields[..3].copy_from_slice(&[n.ptr, boxed(i), e.ptr]);
                 let d = depth(e.data) + 1;

@@ -21,7 +21,11 @@ pub(crate) fn extract_public_summary(
 ) -> Result<PublicModSummary, KernelError> {
     let b0 =
         fs::read(canon).map_err(|e| kerr(format!("failed reading `{}`: {e}", canon.display())))?;
-    let arch = OleanArchive::open_single(&b0).map_err(|e| ser_err(label, e))?;
+    public_summary(label, &b0)
+}
+
+pub(super) fn public_summary(label: &str, bytes: &[u8]) -> Result<PublicModSummary, KernelError> {
+    let arch = OleanArchive::open_single(bytes).map_err(|e| ser_err(label, e))?;
     let n_imp = arch.imports_len().map_err(|e| ser_err(label, e))?;
     let mut imports = Vec::with_capacity(n_imp);
     for i in 0..n_imp {
@@ -87,6 +91,26 @@ pub(crate) fn extract_public_summary(
         nodes,
         const_locals,
     })
+}
+
+impl PublicModSummary {
+    pub(super) fn providers<'a>(
+        &'a self,
+        names: &mut NameBank,
+    ) -> impl Iterator<Item = NameId> + use<'a> {
+        let mut mapped = Vec::with_capacity(self.nodes.len() + 1);
+        mapped.push(ANON_NAME);
+        for node in &self.nodes {
+            let nid = match *node {
+                RawNameNode::Str(p, ref s) => intern_name_str(names, mapped[p as usize], s),
+                RawNameNode::Num(p, v) => intern_name_num(names, mapped[p as usize], v),
+            };
+            mapped.push(nid);
+        }
+        self.const_locals
+            .iter()
+            .map(move |&loc| mapped[loc as usize])
+    }
 }
 
 pub(crate) struct ConeGroup {
@@ -246,21 +270,8 @@ impl ConeBuilder {
 
             let mut next_wave = Vec::new();
             for (mid, sum) in results {
-                let mut mapped = Vec::with_capacity(sum.nodes.len() + 1);
-                mapped.push(ANON_NAME);
-                for node in sum.nodes {
-                    let nid = match node {
-                        RawNameNode::Str(p, s) => {
-                            intern_name_str(&mut self.env.names, mapped[p as usize], &s)
-                        }
-                        RawNameNode::Num(p, v) => {
-                            intern_name_num(&mut self.env.names, mapped[p as usize], v)
-                        }
-                    };
-                    mapped.push(nid);
-                }
-                for loc in sum.const_locals {
-                    self.record_provider(mapped[loc as usize], mid as u32);
+                for name in sum.providers(&mut self.env.names) {
+                    self.record_provider(name, mid as u32);
                 }
                 let req_by = self.slots[mid].label.clone();
                 for (imp_name, rel_path) in sum.imports {

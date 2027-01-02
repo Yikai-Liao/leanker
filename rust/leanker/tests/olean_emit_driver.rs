@@ -292,6 +292,82 @@ fn full_import_graph_is_verified_and_protected() {
 }
 
 #[test]
+fn default_imports_expose_public_providers_only() {
+    let scratch = Scratch::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/olean/cone");
+    let out = scratch.write("Alias.olean", "original");
+    let source = scratch.write("Alias.ndjson", alias("Alias", "HiddenId"));
+    let imports = |name: &str| format!(r#","imports":["{name}"],"olean_roots":[{root:?}]"#);
+    let result = run_json_cmd(&export(&source, &out, &imports("ConeProvider")));
+    assert!(result.contains("HiddenId"), "{result}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"original");
+
+    let source = scratch.write("Alias.ndjson", alias("Alias", "PublicId"));
+    success(&export(&source, &out, &imports("ConeMiddle")));
+    leanker::check_olean_paths(&[out], &[root], &policy(&[], &[])).unwrap();
+}
+
+#[test]
+fn destination_cannot_shadow_direct_or_transitive_imports() {
+    let scratch = Scratch::new();
+    let deps = scratch.path("deps");
+    std::fs::create_dir(&deps).unwrap();
+    std::fs::create_dir(scratch.path("out")).unwrap();
+    let init = scratch.write("deps/Init.ndjson", theorem("InitId"));
+    success(&export(&init, &deps.join("Init.olean"), ""));
+    let base = scratch.write("deps/Base.ndjson", alias("BaseId", "InitId"));
+    success(&export(
+        &base,
+        &deps.join("Base.olean"),
+        r#","imports":["Init"]"#,
+    ));
+    let source = scratch.write("Derived.ndjson", alias("DerivedId", "BaseId"));
+    let imports = format!(r#","imports":["Base"],"olean_roots":[{deps:?}]"#);
+    let dest = scratch.write("out/Base.olean", "original");
+    let other = scratch.path("out/Init.olean");
+    for path in [&dest, &other] {
+        let result = run_json_cmd(&export(&source, path, &imports));
+        assert!(result.contains("shadow"), "{result}");
+    }
+    assert_eq!(std::fs::read(dest).unwrap(), b"original");
+    assert!(!other.exists());
+    let out = scratch.path("out/Derived.olean");
+    success(&export(&source, &out, &imports));
+    leanker::check_olean_paths(&[out], &[deps], &policy(&["DerivedId"], &[])).unwrap();
+}
+
+#[test]
+fn large_imported_fragment_survives_eager_inductive_check() {
+    use std::fmt::Write;
+    let scratch = Scratch::new();
+    let base = scratch.write("Base.ndjson", theorem("BaseId"));
+    success(&export(&base, &scratch.path("Base.olean"), ""));
+    let mut fragment = String::new();
+    for i in 0..180_000 {
+        writeln!(fragment, r#"{{"ie":{i},"bvar":{i}}}"#).unwrap();
+    }
+    fragment.push_str(
+        r#"{"in":1,"str":{"pre":0,"str":"Empty"}}
+{"il":1,"succ":0}
+{"ie":180000,"sort":1}
+{"inductive":{"types":[{"name":1,"type":180000,"all":[1]}],"ctors":[],"recs":[]}}"#,
+    );
+    let path = scratch.write("Empty.ndjson", &fragment);
+    let out = scratch.path("Empty.olean");
+    let imports = r#","imports":["Base"]"#;
+    success(&export(&path, &out, imports));
+    leanker::check_olean_paths(std::slice::from_ref(&out), &[], &policy(&["Empty"], &[])).unwrap();
+    let before = std::fs::read(&out).unwrap();
+    scratch.write(
+        "Empty.ndjson",
+        fragment.replace(r#""name":1"#, r#""name":0"#),
+    );
+    let result = run_json_cmd(&export(&path, &out, imports));
+    assert!(result.contains("anonymous declaration"), "{result}");
+    assert_eq!(std::fs::read(out).unwrap(), before);
+}
+
+#[test]
 fn imported_module_keeps_large_syntax_overlay_through_admission_and_replay() {
     let scratch = Scratch::new();
     let base =

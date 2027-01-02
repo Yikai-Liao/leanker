@@ -100,7 +100,7 @@ impl ImporterSession {
                             ds,
                         ))
                     }
-                    Lam | Pi if line.a < exp_id && line.c < exp_id => {
+                    Lam | Pi if self.binders.is_none() && line.a < exp_id && line.c < exp_id => {
                         if self.name_map.has_u32(line.b) {
                             let (body, ty) =
                                 (self.expr_map.map_seq(line.a), self.expr_map.map_seq(line.c));

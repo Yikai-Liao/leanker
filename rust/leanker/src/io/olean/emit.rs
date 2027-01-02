@@ -8,18 +8,20 @@ use crate::check::checker::TypeChecker;
 use crate::check::induct::{
     RawCtor, RawIndType, RawRec, check_and_add_inductive, check_and_add_quot,
 };
+use crate::io::binders::Binders;
 use crate::io::import::CheckOptions;
 use crate::syntax::expr::ExprBank;
 use crate::syntax::{self, BinderInfo, LevelBank, LevelId, NameBank, NatLit};
 use crate::{ConstantInfo, DeclKind, Environment, ExprId, KernelError, NameId, Safety};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{emit_input, emit_wire};
 
 /// Append-only syntax for a [`CheckedModule`]. Use IDs from this module only.
-/// Construction interns terms without checking them; admission checks the resulting declaration.
+/// Construction preserves lambda and Pi binder names and annotations. Admission
+/// checks the resulting declaration, not the annotations.
 /// The banks remain owned by the module so existing IDs cannot be reassigned.
 ///
 /// ```compile_fail
@@ -27,7 +29,7 @@ use super::{emit_input, emit_wire};
 /// let (_, _, exprs) = module.syntax_mut();
 /// *exprs = leanker::ExprBank::new();
 /// ```
-pub struct ModuleSyntax<'a>(&'a mut Environment);
+pub struct ModuleSyntax<'a>(&'a mut Environment, &'a mut Binders);
 
 impl ModuleSyntax<'_> {
     /// Interns a dotted name.
@@ -107,12 +109,16 @@ impl ModuleSyntax<'_> {
 
     /// Constructs a lambda abstraction.
     pub fn mk_lam(&mut self, name: NameId, bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
-        self.0.exprs.mk_lam(name, bi, ty, body)
+        self.1.build(&mut self.0.exprs, name, bi, |exprs| {
+            exprs.mk_lam(name, bi, ty, body)
+        })
     }
 
     /// Constructs a dependent function type.
     pub fn mk_pi(&mut self, name: NameId, bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
-        self.0.exprs.mk_pi(name, bi, ty, body)
+        self.1.build(&mut self.0.exprs, name, bi, |exprs| {
+            exprs.mk_pi(name, bi, ty, body)
+        })
     }
 
     /// Constructs a let binding.
@@ -134,9 +140,9 @@ impl ModuleSyntax<'_> {
 pub struct CheckedModule {
     env: Environment,
     start_order: u32,
-    imports: Vec<String>,
+    pub(super) binders: Binders,
+    imports: emit_input::Imports,
     bodies: HashMap<NameId, ExprId>,
-    inputs: HashSet<PathBuf>,
 }
 
 impl Default for CheckedModule {
@@ -152,7 +158,8 @@ impl CheckedModule {
     }
 
     /// Creates an empty checked module using caller-prepared syntax banks only.
-    /// No declarations can be supplied through this constructor.
+    /// No declarations can be supplied through this constructor. Existing kernel
+    /// terms have erased binder annotations; use [`Self::syntax_mut`] to retain them.
     pub fn with_syntax(mut names: NameBank, levels: LevelBank, exprs: ExprBank) -> Self {
         let mut env = Environment::new();
         env.wk = crate::syntax::theory::WellKnownNames::new(&mut names);
@@ -166,9 +173,9 @@ impl CheckedModule {
         Self {
             env,
             start_order: 0,
-            imports: Vec::new(),
+            binders: Binders::default(),
+            imports: emit_input::Imports::default(),
             bodies: HashMap::new(),
-            inputs: HashSet::new(),
         }
     }
 
@@ -195,9 +202,9 @@ impl CheckedModule {
     pub(super) fn from_checked(
         mut env: Environment,
         start: Option<u32>,
-        imports: Vec<String>,
+        imports: emit_input::Imports,
         bodies: HashMap<NameId, ExprId>,
-        inputs: HashSet<PathBuf>,
+        binders: Binders,
     ) -> Result<Self, KernelError> {
         let end = env.len() as u32;
         if start == Some(end) {
@@ -210,17 +217,17 @@ impl CheckedModule {
             start_order: start.unwrap_or(end),
             imports,
             bodies,
-            inputs,
+            binders,
         })
     }
 
-    pub(super) fn into_base(mut self) -> (Environment, Vec<String>, HashSet<PathBuf>) {
+    pub(super) fn into_base(mut self) -> (Environment, emit_input::Imports, Binders) {
         self.env.invalidate_tc_cache();
-        (self.env, self.imports, self.inputs)
+        (self.env, self.imports, self.binders)
     }
 
     pub(super) fn record_source(&mut self, path: &Path) -> Result<(), KernelError> {
-        self.inputs.insert(
+        self.imports.inputs.insert(
             fs::canonicalize(path)
                 .map_err(|e| kerr(format!("missing_import: {}: {e}", path.display())))?,
         );
@@ -229,7 +236,7 @@ impl CheckedModule {
 
     /// Appends syntax for subsequent admissions without exposing mutable banks.
     pub fn syntax_mut(&mut self) -> ModuleSyntax<'_> {
-        ModuleSyntax(&mut self.env)
+        ModuleSyntax(&mut self.env, &mut self.binders)
     }
 
     /// Inspects the base and newly admitted declarations without changing either.
@@ -333,15 +340,7 @@ impl CheckedModule {
         ctors: Vec<RawCtor>,
         recs: Vec<RawRec>,
     ) -> Result<(), KernelError> {
-        for ty in &types {
-            validate_header_names(&self.env, ty.name, &ty.level_params)?;
-        }
-        for ctor in &ctors {
-            validate_header_names(&self.env, ctor.name, &ctor.level_params)?;
-        }
-        for rec in &recs {
-            validate_header_names(&self.env, rec.name, &rec.level_params)?;
-        }
+        super::validate_inductive_headers(&self.env, &types, &ctors, &recs)?;
         self.prepare_admission();
         check_and_add_inductive(&mut self.env, types, ctors, recs)
     }
@@ -392,8 +391,21 @@ impl CheckedModule {
         self.env.declarations().skip(self.start_order as usize)
     }
 
-    pub(super) fn imports(&self) -> &[String] {
-        &self.imports
+    pub(super) fn check_reference(&self, id: NameId) -> Result<(), KernelError> {
+        if !self.imports.direct.is_empty()
+            && self.env.get_visible(id, self.start_order).is_some()
+            && !self.imports.public.contains(&id)
+        {
+            return Err(KernelError::new(
+                Some(syntax::format_name(&self.env.names, id)),
+                "not visible through public imports",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn imports(&self) -> &[NameId] {
+        &self.imports.direct
     }
 
     pub(super) fn body(&self, info: &ConstantInfo) -> Result<ExprId, KernelError> {
@@ -526,7 +538,7 @@ pub fn emit_olean_module(
         .map_err(|e| super::ser_err("emitted .olean", e))?;
     // The in-memory prelude is not a Lean import. Never publish a fragment
     // whose omitted prelude dependencies make standalone replay impossible.
-    if module.start_order != 0 && module.imports.is_empty() {
+    if module.start_order != 0 && module.imports().is_empty() {
         super::load_olean_bytes(&bytes, &CheckOptions::default(), None)
             .and_then(|mut verified| validate_quotients(&mut verified.env))
             .map_err(|e| {
@@ -619,6 +631,19 @@ pub fn write_olean_path(
 }
 
 fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelError> {
+    // Discovery includes the destination parent, so the shortest inferred
+    // module name is always the file stem, even before the file exists.
+    if let Some(name) = path.file_stem()
+        && module
+            .imports
+            .dependencies
+            .contains(name.to_string_lossy().as_ref())
+    {
+        return Err(kerr(format!(
+            "unsupported_format: output would shadow imported module {}",
+            name.to_string_lossy()
+        )));
+    }
     for suffix in [".server", ".private"] {
         let part = super::sibling_part(path, suffix);
         match fs::symlink_metadata(&part) {
@@ -639,7 +664,7 @@ fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelEr
     }
     match fs::canonicalize(path) {
         Ok(dest) => {
-            if module.inputs.contains(&dest) {
+            if module.imports.inputs.contains(&dest) {
                 return Err(kerr(
                     "unsupported_format: cannot overwrite source or imported module",
                 ));
@@ -650,7 +675,7 @@ fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelEr
                 let meta = fs::metadata(&dest)
                     .map_err(|e| kerr(format!("engine_internal: inspecting output: {e}")))?;
                 if meta.nlink() > 1
-                    && module.inputs.iter().any(|p| {
+                    && module.imports.inputs.iter().any(|p| {
                         fs::metadata(p)
                             .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
                     })

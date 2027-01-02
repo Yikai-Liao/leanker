@@ -56,6 +56,7 @@ impl ImporterSession {
             name_map,
             level_map,
             expr_map,
+            binders: None,
             scratch_lparams: Vec::new(),
             scratch_names: Vec::new(),
             scratch_levels: Vec::new(),

@@ -18,7 +18,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: filter
@@ -26,26 +26,26 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|proofs/|Cargo\.|policy\.toml|\.github/workflows/)'; then
+          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|proofs/|Cargo\.|policy\.toml|package\.json|governance/|scripts/|\.github/workflows/)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
   governance:
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
 
   test:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .
           key: ci-test-ubuntu-24.04
@@ -60,15 +60,15 @@ jobs:
   pr-benchmarks:
     if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
     needs: [changes, governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901

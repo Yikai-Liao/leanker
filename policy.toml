@@ -2,26 +2,25 @@
 #
 # First-Principles Mechanical Governance for leanker (4-Stratum TCB + Paradigm P3)
 #
-# Production SLOC Budgets (measured via Foundry AST extractProductionLines, comments/tests free):
-#   - Soundness TCB (S0 syntax + S1 nbe + S2 check): <= 5,400 SLOC
-#       * S0 syntax <= 1,800 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#       * S1 nbe    <= 1,700 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#   - Non-TCB S3 peers (io, solve, lkir, surface, driver, perf): per-file caps and explicit legacy ratchets
-#     No aggregate S3 ceiling is enforced during refactor.
+# Active file caps are defined below. See ROADMAP.md for the protected two-tier
+# budget plan: core_tcb and s3_subsystems, with totals derived from module caps.
 schema = 1
 phase = "refactor"
+enforce_max_loc = true
 
 [license]
 spdx = "BSD-2-Clause"
-include = ["rust/**/*.rs", "bench/rust/**/*.rs"]
+include = ["rust/**/*.rs", "bench/rust/**/*.rs", "bench/**/*.sh", "rust/**/*.py"]
 
 [symlinks]
 "CLAUDE.md" = "AGENTS.md"
 
 [lint_suppression]
 enabled = true
-exclude = ["bench/rust/src/benchkit_sdk.rs"]
+exclude = []
+
+[pins]
+workflow_sha = true
 
 [code]
 core = [
@@ -30,6 +29,10 @@ core = [
   "rust/leanker/src/check/**/*.rs",
 ]
 exclude = ["rust/leanker/src/bin/**", "rust/leanker/tests/**", "bench/**", "proofs/**", "rust/leanker/examples/**", "rust/leanker/src/**/tests.rs"]
+
+[code.anti_specialization]
+forbid_bench_identifiers = true
+forbidden_terms = []
 
 [code.legacy]
 # Owned by the S0..S2 migration. Retain checked admission and existing tests.
@@ -124,6 +127,40 @@ extensions = [".rs"]
 allow_files = ["admission.rs", "api.rs", "checker.rs", "context.rs", "conv.rs", "delta.rs", "induct.rs", "induct_nested.rs", "infer.rs", "mod.rs", "neutral.rs", "recursor.rs", "relevance.rs", "runtime.rs", "session.rs", "spine.rs", "state.rs", "state_cache.rs", "state_eval.rs", "state_reset.rs", "value_env.rs", "value_type.rs", "values.rs"]
 reason = "Refactor-phase check contains the enumerated CIC judgment modules plus mod.rs."
 
+[[directory_allowlists]]
+name = "leanker-macros-allowlist"
+dir = "rust/leanker-macros/src"
+extensions = [".rs"]
+allow_files = ["lib.rs", "parse.rs", "expand.rs"]
+reason = "The dependency-free proc macro crate is limited to its entry point, parser, and expansion."
+
+[[directory_allowlists]]
+name = "bench-rust-allowlist"
+dir = "bench/rust/src"
+extensions = [".rs"]
+allow_files = ["main.rs", "benchkit_sdk.rs"]
+reason = "The Rust benchmark adapter contains only its entry point and runner support."
+
+[[directory_allowlists]]
+name = "s3-lkir-allowlist"
+dir = "rust/leanker/src/lkir"
+extensions = [".rs"]
+allow_files = ["cap.rs", "ir.rs", "lower.rs", "mod.rs", "obligation.rs", "prelude.rs", "verify.rs", "walk.rs"]
+reason = "Keep the LkIR verification path within its enumerated S3 modules."
+
+[[directory_allowlists]]
+name = "s3-bin-allowlist"
+dir = "rust/leanker/src/bin"
+extensions = [".rs"]
+allow_files = ["leanker.rs", "lk.rs"]
+reason = "The two CLI entry points delegate verification to the library."
+
+[[directory_allowlists]]
+name = "s3-driver-allowlist"
+dir = "rust/leanker/src/driver"
+extensions = [".rs"]
+allow_files = ["exports.rs", "req.rs", "session.rs"]
+reason = "Keep the driver within its request, session, and export modules."
 
 # ============================================================================
 # Mechanical Boundaries (4-Stratum DAG, Capability Sealing, Paradigm P3)
@@ -131,7 +168,15 @@ reason = "Refactor-phase check contains the enumerated CIC judgment modules plus
 
 [[boundaries]]
 name = "zero-unsafe-and-lint-downgrade"
-files = ["rust/leanker/src/**/*.rs", "rust/leanker-macros/src/**/*.rs"]
+files = [
+  "rust/leanker/src/**/*.rs",
+  "rust/leanker-macros/src/**/*.rs",
+  "rust/**/build.rs",
+  "rust/leanker/examples/**/*.rs",
+  "rust/leanker/tests/**/*.rs",
+  "bench/rust/src/**/*.rs",
+  "bench/**/build.rs",
+]
 forbid_patterns = [
   '\bunsafe\s*(?:\{|fn\b|impl\b|trait\b)',
   '\bextern\s+"C"',
@@ -160,7 +205,12 @@ reason = "Retired dct8/pulsegc substrates, [Ff]ast prefixes, and versioned/legac
 
 [[boundaries]]
 name = "no-path-splicing-or-crate-aliasing"
-files = ["rust/leanker/src/**/*.rs"]
+files = [
+  "rust/leanker/src/**/*.rs",
+  "rust/leanker-macros/src/**/*.rs",
+  "bench/rust/src/**/*.rs",
+  "rust/**/build.rs",
+]
 forbid_patterns = [
   '#!?\[path\b',
   '\binclude(?:_str|_bytes)?!\s*\(',
@@ -169,6 +219,16 @@ forbid_patterns = [
   '\bsuper::super\b',
 ]
 reason = "Blocks relative multi-hop super::super, crate aliasing, and filesystem include/#[path] boundary evasion."
+
+[[boundaries]]
+name = "leanker-macros-no-compile-time-io"
+files = ["rust/leanker-macros/src/**/*.rs"]
+forbid_imports = [
+  '^(?:::)?std::(?:fs|process|net|env|ffi)\b',
+  '^(?:::)?std::\{.*[\{,](?:fs|process|net|env|ffi)(?=::|as|[,}])',
+]
+forbid_patterns = ['\bstd\s*::\s*(?:fs|process|net|env|ffi)\b']
+reason = "Contract macros transform tokens without filesystem, process, network, environment, or FFI access."
 
 [[boundaries]]
 name = "b0-lib-root-manifest-only"
@@ -467,6 +527,12 @@ files = [
 ]
 max_lines = 750
 reason = "Every non-TCB S3 subsystem module is capped at <= 750 Production SLOC."
+
+[[max_loc]]
+name = "bench-rust-cap"
+files = ["bench/rust/src/**/*.rs"]
+max_lines = 400
+reason = "Benchmark entry points and runner support must remain thin adapters."
 
 [[max_loc]]
 name = "test-suite-file-cap"

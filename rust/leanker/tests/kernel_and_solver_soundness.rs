@@ -553,3 +553,24 @@ fn cat5_nested_dirty_checkpoint_traps_deterministically() {
     admit(&mut env, "Dirty", truth, intro, &[]);
     let _dirty = env.checkpoint();
 }
+
+#[test]
+fn linarith_rejects_overflowing_constants_and_coefficients() {
+    let mut env = support::omega::build_algebraic_test_env();
+    let nat = constant(&mut env, "Nat", &[]);
+    let mul = constant(&mut env, "Nat.mul", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let max = env.exprs.intern_nat(NatLit::Small(u64::MAX));
+    let x = env.exprs.mk_bvar(0);
+    let scaled = app(&mut env, mul, max, x);
+    for rhs in [max, scaled] {
+        let product = app(&mut env, mul, max, rhs);
+        let goal = app(&mut env, le, product, x);
+        env.with_scoped_tc(|tc| {
+            tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+            tc.push_binder_open(nat, None);
+            let err = prove_linarith(tc, goal, &[]).unwrap_err();
+            assert!(err.message.contains("overflow"), "{err}");
+        });
+    }
+}

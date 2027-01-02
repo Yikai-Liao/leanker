@@ -15,6 +15,18 @@ use super::simplex::{
     FmRow, IneqKind, InputIneq, MAX_FM_ROWS, detect_carrier_from_hyps, gcd_i128, match_ineq_open,
     mk_false_elim_goal, prune_dominated_rows,
 };
+
+fn overflow() -> SolveError {
+    SolveError::new("linarith i128 overflow")
+}
+
+// Never wrap a coefficient, constant, or certificate weight, even in release builds.
+fn weighted_sum(a: i128, x: i128, b: i128, y: i128) -> Result<i128, SolveError> {
+    let ax = a.checked_mul(x).ok_or_else(overflow)?;
+    let by = b.checked_mul(y).ok_or_else(overflow)?;
+    ax.checked_add(by).ok_or_else(overflow)
+}
+
 /// Certifies linear inequality, equality (`le_antisymm`), or contradiction goals.
 pub fn prove_linarith(
     tc: &mut ScopedTcSession<'_>,
@@ -135,14 +147,8 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         }
         let mut parsed = Vec::with_capacity(raw_items.len());
         for (kind, l, r, pf) in raw_items {
-            let (mut lc, l_cst) = self.linearize(l)?;
-            let (rc, r_cst) = self.linearize(r)?;
-            let n = lc.len().max(rc.len()).max(self.vars.len());
-            lc.resize(n, 0);
-            for (i, &rv) in rc.iter().enumerate() {
-                lc[i] -= rv;
-            }
-            parsed.push((kind, l, r, pf, lc, l_cst - r_cst));
+            let (coeffs, cst) = self.linear_difference(l, r)?;
+            parsed.push((kind, l, r, pf, coeffs, cst));
         }
         let total_vars = self.vars.len();
         for (kind, lhs, rhs, proof, mut coeffs, cst) in parsed {
@@ -185,6 +191,20 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         idx
     }
 
+    fn linear_difference(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+    ) -> Result<(Vec<i128>, i128), SolveError> {
+        let (mut lc, left) = self.linearize(lhs)?;
+        let (rc, right) = self.linearize(rhs)?;
+        lc.resize(self.vars.len(), 0);
+        for (slot, v) in lc.iter_mut().zip(rc) {
+            *slot = slot.checked_sub(v).ok_or_else(overflow)?;
+        }
+        Ok((lc, left.checked_sub(right).ok_or_else(overflow)?))
+    }
+
     pub(super) fn linearize(&mut self, e: ExprId) -> Result<(Vec<i128>, i128), SolveError> {
         match self.ctx.classify(self.tc, e) {
             AlgNode::Let(unfolded) => self.linearize(unfolded),
@@ -192,49 +212,37 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             AlgNode::Add(a, b) => {
                 let (mut ca, ka) = self.linearize(a)?;
                 let (cb, kb) = self.linearize(b)?;
-                let n = ca.len().max(cb.len()).max(self.vars.len());
-                ca.resize(n, 0);
-                for (i, &v) in cb.iter().enumerate() {
-                    ca[i] += v;
+                ca.resize(self.vars.len(), 0);
+                for (slot, v) in ca.iter_mut().zip(cb) {
+                    *slot = slot.checked_add(v).ok_or_else(overflow)?;
                 }
-                Ok((ca, ka + kb))
+                Ok((ca, ka.checked_add(kb).ok_or_else(overflow)?))
             }
-            AlgNode::Sub(a, b) => {
-                let (mut ca, ka) = self.linearize(a)?;
-                let (cb, kb) = self.linearize(b)?;
-                let n = ca.len().max(cb.len()).max(self.vars.len());
-                ca.resize(n, 0);
-                for (i, &v) in cb.iter().enumerate() {
-                    ca[i] -= v;
-                }
-                Ok((ca, ka - kb))
-            }
+            AlgNode::Sub(a, b) => self.linear_difference(a, b),
             AlgNode::Neg(a) => {
                 let (mut ca, ka) = self.linearize(a)?;
                 for v in &mut ca {
-                    *v = -*v;
+                    *v = v.checked_neg().ok_or_else(overflow)?;
                 }
-                Ok((ca, -ka))
+                Ok((ca, ka.checked_neg().ok_or_else(overflow)?))
             }
             AlgNode::Mul(a, b) => {
-                let (mut ca, ka) = self.linearize(a)?;
-                let (mut cb, kb) = self.linearize(b)?;
-                if ca.iter().all(|&x| x == 0) {
-                    for v in &mut cb {
-                        *v *= ka;
-                    }
-                    return Ok((cb, ka * kb));
+                let (ca, ka) = self.linearize(a)?;
+                let (cb, kb) = self.linearize(b)?;
+                let (mut coeffs, scale) = if ca.iter().all(|&x| x == 0) {
+                    (cb, ka)
+                } else if cb.iter().all(|&x| x == 0) {
+                    (ca, kb)
+                } else {
+                    let idx = self.intern_var(e);
+                    let mut v = vec![0; self.vars.len()];
+                    v[idx] = 1;
+                    return Ok((v, 0));
+                };
+                for v in &mut coeffs {
+                    *v = v.checked_mul(scale).ok_or_else(overflow)?;
                 }
-                if cb.iter().all(|&x| x == 0) {
-                    for v in &mut ca {
-                        *v *= kb;
-                    }
-                    return Ok((ca, ka * kb));
-                }
-                let idx = self.intern_var(e);
-                let mut v = vec![0; self.vars.len()];
-                v[idx] = 1;
-                Ok((v, 0))
+                Ok((coeffs, ka.checked_mul(kb).ok_or_else(overflow)?))
             }
             AlgNode::PowConst(_, _) | AlgNode::Atom(_) => {
                 let idx = self.intern_var(e);
@@ -246,7 +254,10 @@ impl<'a, 'env> LinEngine<'a, 'env> {
     }
 
     /// Eliminates all variables NOT in `keep_vars` using min-`|pos|*|neg|` pivot + Chernikov pruning.
-    pub(super) fn eliminate_except(&self, keep_vars: &BTreeSet<usize>) -> Vec<FmRow> {
+    pub(super) fn eliminate_except(
+        &self,
+        keep_vars: &BTreeSet<usize>,
+    ) -> Result<Vec<FmRow>, SolveError> {
         let m = self.inputs.len();
         let nvars = self.vars.len();
         let mut rows: Vec<FmRow> = self
@@ -329,19 +340,19 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                     if origins.len() > chernikov_cap {
                         continue;
                     }
-                    let cn = -nr.coeffs[pivot];
+                    let cn = nr.coeffs[pivot].checked_neg().ok_or_else(overflow)?;
                     let g = gcd_i128(cp, cn);
                     let mp = cn / g;
                     let mn = cp / g;
                     let mut coeffs = vec![0i128; nvars];
                     for (k, slot) in coeffs.iter_mut().enumerate() {
-                        *slot = mp * pr.coeffs[k] + mn * nr.coeffs[k];
+                        *slot = weighted_sum(mp, pr.coeffs[k], mn, nr.coeffs[k])?;
                     }
                     coeffs[pivot] = 0;
-                    let cst = mp * pr.cst + mn * nr.cst;
+                    let cst = weighted_sum(mp, pr.cst, mn, nr.cst)?;
                     let mut weights = vec![0i128; m];
                     for (i, slot) in weights.iter_mut().enumerate() {
-                        *slot = mp * pr.weights[i] + mn * nr.weights[i];
+                        *slot = weighted_sum(mp, pr.weights[i], mn, nr.weights[i])?;
                     }
                     candidates.push(FmRow {
                         strict: pr.strict || nr.strict,
@@ -354,7 +365,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             }
             rows = prune_dominated_rows(candidates);
         }
-        rows
+        Ok(rows)
     }
 
     pub(super) fn try_prove_contradiction(&mut self) -> Result<ExprId, SolveError> {
@@ -362,7 +373,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             return Err(SolveError::new("no linear hypotheses"));
         }
         let empty = BTreeSet::new();
-        let rows = self.eliminate_except(&empty);
+        let rows = self.eliminate_except(&empty)?;
         for r in &rows {
             if r.coeffs.iter().all(|&c| c == 0) && (r.cst > 0 || (r.strict && r.cst >= 0)) {
                 return self.certify_contradiction_row(r);
@@ -379,18 +390,16 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         if lhs == rhs || self.tc.is_def_eq_open(lhs, rhs).unwrap_or(false) {
             return self.apply_order_lemma(&["le_refl", "Nat.le_refl", "Int.le_refl"], &[lhs]);
         }
-        let (mut lc, l_cst) = self.linearize(lhs)?;
-        let (rc, r_cst) = self.linearize(rhs)?;
+        let (lc, target_cst) = self.linear_difference(lhs, rhs)?;
         let n = self.vars.len();
-        lc.resize(n, 0);
-        for (i, &rv) in rc.iter().enumerate() {
-            lc[i] -= rv;
-        }
-        let target_cst = l_cst - r_cst;
 
         // Trivial constant inequality `lhs - rhs == cst <= 0` (`rhs == lhs + (-cst)`).
         if lc.iter().all(|&c| c == 0) && target_cst <= 0 {
-            return self.prove_const_offset_le(lhs, rhs, -target_cst);
+            return self.prove_const_offset_le(
+                lhs,
+                rhs,
+                target_cst.checked_neg().ok_or_else(overflow)?,
+            );
         }
 
         let mut keep = BTreeSet::new();
@@ -399,14 +408,19 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                 keep.insert(i);
             }
         }
-        let rows = self.eliminate_except(&keep);
+        let rows = self.eliminate_except(&keep)?;
         for r in &rows {
             // Check if `r.coeffs == scale * lc` for some positive integer `scale == 1` (or `scale >= 1` when scale=1 suffices).
             // First test direct 1x match `r.coeffs == lc` with `r.cst >= target_cst`!
             let mut r_padded = r.coeffs.clone();
             r_padded.resize(n, 0);
             if r_padded == lc && r.cst >= target_cst {
-                return self.certify_le_from_weights(&r.weights, lhs, rhs, r.cst - target_cst);
+                return self.certify_le_from_weights(
+                    &r.weights,
+                    lhs,
+                    rhs,
+                    r.cst.checked_sub(target_cst).ok_or_else(overflow)?,
+                );
             }
         }
         // Check 2-row combination on kept variables (e.g. `x <= a` + `y <= b` => `x + y <= a + b`)!
@@ -418,15 +432,21 @@ impl<'a, 'env> LinEngine<'a, 'env> {
                         for (k, slot) in comb.iter_mut().enumerate() {
                             let ci = rows[i].coeffs.get(k).copied().unwrap_or(0);
                             let cj = rows[j].coeffs.get(k).copied().unwrap_or(0);
-                            *slot = wi * ci + wj * cj;
+                            *slot = weighted_sum(wi, ci, wj, cj)?;
                         }
-                        let c_cst = wi * rows[i].cst + wj * rows[j].cst;
+                        let c_cst = weighted_sum(wi, rows[i].cst, wj, rows[j].cst)?;
                         if comb == lc && c_cst >= target_cst {
                             let mut w = vec![0i128; self.inputs.len()];
                             for (m, slot) in w.iter_mut().enumerate() {
-                                *slot = wi * rows[i].weights[m] + wj * rows[j].weights[m];
+                                *slot =
+                                    weighted_sum(wi, rows[i].weights[m], wj, rows[j].weights[m])?;
                             }
-                            return self.certify_le_from_weights(&w, lhs, rhs, c_cst - target_cst);
+                            return self.certify_le_from_weights(
+                                &w,
+                                lhs,
+                                rhs,
+                                c_cst.checked_sub(target_cst).ok_or_else(overflow)?,
+                            );
                         }
                     }
                 }
@@ -442,30 +462,29 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         lhs: ExprId,
         rhs: ExprId,
     ) -> Result<ExprId, SolveError> {
-        let (mut lc, l_cst) = self.linearize(lhs)?;
-        let (rc, r_cst) = self.linearize(rhs)?;
+        let (lc, target_cst) = self.linear_difference(lhs, rhs)?;
         let n = self.vars.len();
-        lc.resize(n, 0);
-        for (i, &rv) in rc.iter().enumerate() {
-            lc[i] -= rv;
-        }
-        let target_cst = l_cst - r_cst;
         let mut keep = BTreeSet::new();
         for (i, &c) in lc.iter().enumerate() {
             if c != 0 {
                 keep.insert(i);
             }
         }
-        let rows = self.eliminate_except(&keep);
+        let rows = self.eliminate_except(&keep)?;
         for r in &rows {
             let mut r_padded = r.coeffs.clone();
             r_padded.resize(n, 0);
             if r_padded == lc && r.strict && r.cst >= target_cst {
-                return self.certify_lt_from_weights(&r.weights, lhs, rhs, r.cst - target_cst);
+                return self.certify_lt_from_weights(
+                    &r.weights,
+                    lhs,
+                    rhs,
+                    r.cst.checked_sub(target_cst).ok_or_else(overflow)?,
+                );
             }
             if r_padded == lc && !r.strict && r.cst > target_cst {
                 // `lhs + 1 <= rhs` on discrete `Nat`/`Int` or `lhs + delta <= rhs` where `0 < delta`!
-                let delta = r.cst - target_cst;
+                let delta = r.cst.checked_sub(target_cst).ok_or_else(overflow)?;
                 let delta_e = self.ctx.mk_int_const(self.tc, delta)?;
                 let lhs_plus_d = self.ctx.mk_add(self.tc, lhs, delta_e)?;
                 let h_le = self.certify_le_from_weights(&r.weights, lhs_plus_d, rhs, 0)?;

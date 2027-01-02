@@ -48,6 +48,14 @@ name = "kernel_and_solver_soundness"
 required-features = ["engine"]
 
 [[test]]
+name = "lkir_verification"
+required-features = ["engine"]
+
+[[test]]
+name = "lkir_adversarial"
+required-features = ["engine"]
+
+[[test]]
 name = "module_paths"
 required-features = ["engine"]
 
@@ -71,10 +79,11 @@ required-features = ["engine"]
 default = ["engine"]
 std = []
 runtime-contracts = []
-engine = ["std", "dep:stria", "dep:flexser", "dep:fearless_simd", "dep:rayon", "dep:tessera-order"]
+engine = ["std", "dep:sha2", "dep:stria", "dep:flexser", "dep:fearless_simd", "dep:rayon", "dep:tessera-order"]
 tc-stats = ["engine"]
 
 [dependencies]
+sha2 = { version = "0.10", optional = true }
 leanker-macros = { path = "../leanker-macros", version = "0.1.0" }
 stria = { git = "https://github.com/Yikai-Liao/stria.git", rev = "89b3a3a74fce970660a4425664632ac82c3889bb", optional = true }
 flexser = { git = "https://github.com/Yikai-Liao/flexser.git", rev = "826b4fe5abea21cffd1140be7c815203942ac79e", optional = true }

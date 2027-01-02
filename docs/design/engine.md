@@ -12,6 +12,7 @@ All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.r
 | S1 `nbe/` | Dual-tier NbE values (`ValBank`/`Val`/`Clo` in `val.rs`), memoization, evaluation, application, reduction and recursors | `val.rs` and `memo.rs` are `b8`/`b9` pure; operational reduction modules retain `TypeChecker` state coupling. |
 | S2 `check/` | Admission (including quotient primitives), inductive/nested-inductive/recursor verification (`induct.rs`, `induct_nested.rs`, `recursor.rs`), typing, conversion, contexts, checker state and value operations | `neutral.rs`, `state_cache.rs`, `state_reset.rs`, `value_env.rs`, and `values.rs` are `b8`/`b9` pure; remaining stateful compatibility modules stay in `[code.legacy]`. |
 | S3 `io/` | NDJSON and `.olean` import and prelude construction | Readers and producers must pass checked kernel admission; `ClaimSet` audits candidate exports against pinned references. |
+| S3 `lkir/` | Host-neutral models, capability and coverage checks, CIC elaboration, proof replay, and model digests | Untrusted producer. Only checked declarations enter the environment. |
 | S3 peers | `solve/`, the language-neutral driver, and telemetry | Untrusted term producers and adapters. |
 | Rust facade | `surface.rs` and the dependency-free `leanker-macros` crate | Runtime Rust checks only; no authority to admit CIC declarations. |
 
@@ -26,6 +27,12 @@ The b8 and b9 boundaries currently cover selected foundational modules within sy
 `add_decl_checked` validates signatures and definitions. `add_theorem_checked` validates propositions and their proof terms. See [checked claims](checked-claims.md) for the independent reference and candidate policy. The default `engine` feature includes the readers and tactics; without it the facade exposes only the `no_std`-capable contract surface.
 
 The core prelude proves natural order laws by induction and equality transport, with no axioms. Symbolic upper bounds stay in order form: the solver can lift a bound through addition, decide closed endpoints, and compose kernel proof terms. It declines expensive open subtraction instead of using reduction fuel as a search budget.
+
+## LkIR transactions
+
+With `engine`, `lkir::verify_lkir_module` starts from the core prelude. The custom-base path consumes an already checked environment. Both validate base policy and structural receipts before issuing any claim. `prelude.rs` checks computational helpers and supplies proofs of additive laws by induction. `lower.rs` interns inferred product types separately from CIC syntax, so repeated pairs share children without losing word widths. `obligation.rs` gives each goal its own parameters, hypotheses and result context.
+
+`verify.rs` seals the reference expression arena before the candidate forks its syntax. The candidate retains only base declarations, not reference axioms, worker caches or rollback marks. It rebuilds definitions and seals goal syntax before proof search. Worker resets may discard scratch terms but never the reference prefix. Checked theorem admission and [claim auditing](checked-claims.md#lkir-models) precede publication of the report.
 
 ## Memory and telemetry
 

@@ -7,7 +7,7 @@
 #       * S0 syntax <= 1,800 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S1 nbe    <= 1,700 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
 #       * S2 check  <= 1,900 SLOC (<= 550 SLOC/file, mod.rs <= 45 SLOC)
-#   - Non-TCB S3 peers (io, solve, surface, driver, perf): per-file caps and explicit legacy ratchets
+#   - Non-TCB S3 peers (io, solve, lkir, surface, driver, perf): per-file caps and explicit legacy ratchets
 #     No aggregate S3 ceiling is enforced during refactor.
 schema = 1
 phase = "refactor"
@@ -86,6 +86,7 @@ io = [
   "rust/leanker/src/audit.rs",
 ]
 solve = ["rust/leanker/src/solve/**/*.rs"]
+lkir = ["rust/leanker/src/lkir/**/*.rs"]
 surface = [
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
@@ -182,14 +183,14 @@ reason = "src/lib.rs is a module manifest with zero inline tests, functions, or 
 name = "b1-s0-syntax-upward-blind"
 files = ["rust/leanker/src/syntax/mod.rs", "rust/leanker/src/syntax/nat.rs", "rust/leanker/src/syntax/name.rs", "rust/leanker/src/syntax/level.rs"]
 forbid_imports = [
-  '^crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:nbe|check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
   '\bTAG_FVAR\b',
-  'crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:nbe|check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '\bleanker_macros\b',
 ]
 reason = "The passive syntax foundation remains upward-blind while theory storage is governed by the refactor firewall."
@@ -198,13 +199,13 @@ reason = "The passive syntax foundation remains upward-blind while theory storag
 name = "b1b-s0-expr-upward-blind"
 files = ["rust/leanker/src/syntax/expr.rs", "rust/leanker/src/syntax/expr_build.rs", "rust/leanker/src/syntax/expr_subst.rs"]
 forbid_imports = [
-  '^crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:nbe|check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
-  'crate::(?:nbe|check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:nbe|check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '\bleanker_macros\b',
 ]
 reason = "S0 expression syntax and DAG substitution remain strictly upward-blind with zero NbE, checker, I/O, or telemetry coupling."
@@ -213,7 +214,7 @@ reason = "S0 expression syntax and DAG substitution remain strictly upward-blind
 name = "b2-s1-nbe-policy-free-vm"
 files = ["rust/leanker/src/nbe/mod.rs", "rust/leanker/src/nbe/memo.rs", "rust/leanker/src/nbe/val.rs"]
 forbid_imports = [
-  '^crate::(?:check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  '^crate::(?:check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '^leanker_macros\b',
 ]
 forbid_patterns = [
@@ -221,7 +222,7 @@ forbid_patterns = [
   '::\*',
   '&mut\s+(?:crate::syntax::(?:theory::)?)?Theory\b',
   '\b(?:type_of_val|val_type|is_prop|TAG_FVAR)\b',
-  'crate::(?:check|io|open|solve|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
+  'crate::(?:check|io|open|solve|lkir|surface|compat|driver|perf|nat|level|expr|env|induct|tc|olean|import|audit)\b',
   '\bleanker_macros\b',
 ]
 reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theory with zero CIC typing or upward perf coupling."
@@ -230,13 +231,13 @@ reason = "S1 nbe is a policy-free operational reduction VM over read-only &Theor
 name = "b3-s2-check-tcb-firewall"
 files = ["rust/leanker/src/check/**/*.rs"]
 forbid_imports = [
-  '^crate::(?:io|open|solve|surface|compat|driver|olean|import|audit)\b',
+  '^crate::(?:io|open|solve|lkir|surface|compat|driver|olean|import|audit)\b',
   '^leanker_macros\b',
 ]
 forbid_patterns = [
   '\bsuper::',
   '::\*',
-  'crate::(?:io|open|solve|surface|compat|driver|olean|import|audit)\b',
+  'crate::(?:io|open|solve|lkir|surface|compat|driver|olean|import|audit)\b',
   '\bleanker_macros\b',
 ]
 reason = "Refactor-phase checking retains expression, inductive, and telemetry dependencies while excluding all untrusted frontend and I/O subsystems."
@@ -274,6 +275,7 @@ files = [
   "rust/leanker/src/check/recursor.rs",
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
+  "rust/leanker/src/lkir/**/*.rs",
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
@@ -309,6 +311,7 @@ files = [
   "rust/leanker/src/check/**/*.rs",
   "rust/leanker/src/io/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
+  "rust/leanker/src/lkir/**/*.rs",
   "rust/leanker/src/surface.rs",
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
@@ -417,6 +420,7 @@ reason = "Crate root contains only module declarations and retained public compa
 [[max_loc]]
 name = "zero-logic-facade-cap"
 files = [
+  "rust/leanker/src/lkir/mod.rs",
   "rust/leanker/src/solve/mod.rs",
   "rust/leanker/src/solve/ring/mod.rs",
   "rust/leanker/src/solve/linarith/mod.rs",
@@ -458,6 +462,7 @@ files = [
   "rust/leanker/src/compat.rs",
   "rust/leanker-macros/src/**/*.rs",
   "rust/leanker/src/solve/**/*.rs",
+  "rust/leanker/src/lkir/**/*.rs",
   "rust/leanker/src/driver/**/*.rs",
 ]
 max_lines = 750
@@ -482,8 +487,8 @@ reason = "Universal backstop ensuring zero uncapped .rs files anywhere under src
 [[boundaries]]
 name = "refactor-theory-and-reduction-firewall"
 files = ["rust/leanker/src/syntax/theory*.rs", "rust/leanker/src/nbe/eval.rs", "rust/leanker/src/nbe/apply.rs", "rust/leanker/src/nbe/whnf.rs", "rust/leanker/src/nbe/recursor.rs", "rust/leanker/src/nbe/derive.rs"]
-forbid_imports = ['^crate::(?:io|open|solve|surface|compat|driver|audit|import|olean)\b', '^leanker_macros\b']
-forbid_patterns = ['crate::(?:io|open|solve|surface|compat|driver|audit|import|olean)\b', '\bleanker_macros\b']
+forbid_imports = ['^crate::(?:io|open|solve|lkir|surface|compat|driver|audit|import|olean)\b', '^leanker_macros\b']
+forbid_patterns = ['crate::(?:io|open|solve|lkir|surface|compat|driver|audit|import|olean)\b', '\bleanker_macros\b']
 reason = "Migrated storage and reduction retain existing checker coupling and cannot depend on untrusted producers."
 
 [[boundaries]]

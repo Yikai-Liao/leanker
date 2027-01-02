@@ -8,7 +8,7 @@ Complete the [S0-S2 P3 migration](docs/design/engine.md#paradigm-p3-migration). 
 
 ## M2: Standard artifacts and the verification narrow waist
 
-Complete bidirectional `.olean` interoperability with standard binary export (Slice A) and a typed LkIR-to-CIC path (Slice B). Check representative Mathlib imports, including typed computable and symbolic bindings. Export an LkIR fixture, reopen the archive to check declaration and digest parity, and replay it with all three engines named in the [design](docs/design/rust-surface-and-lkir.md#five-axioms). Reject mismatches and unapproved assumptions. This gate does not require a Rust frontend.
+[Slice B](docs/design/checked-claims.md#lkir-models) checks typed LkIR models in memory. Complete bidirectional `.olean` interoperability with standard binary export (Slice A) and connect the checked models to that exporter. Check representative Mathlib imports, including typed computable and symbolic bindings. Export an LkIR fixture, reopen the archive to check declaration and digest parity, and replay it with all three engines named in the [design](docs/design/rust-surface-and-lkir.md#five-axioms). Reject mismatches and unapproved assumptions. This gate does not require a Rust frontend.
 
 ## M3: Verify the first real Rust library
 

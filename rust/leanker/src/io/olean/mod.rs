@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-//! Olean decoding and verification. Invalid inputs return KernelError.
+//! Olean decoding, verification and checked binary export. Invalid inputs return KernelError.
 
 //! [`flexser::OleanArchive`] with O(|G|) Tarjan topological sorting and
 //! zero-retention worker-overlay theorem proof streaming.
@@ -55,3 +55,11 @@ mod cone;
 pub(crate) use cone::*;
 mod load;
 pub use load::*;
+mod emit;
+mod emit_input;
+mod emit_syntax;
+mod emit_wire;
+pub(crate) use emit::validate_olean_output;
+pub use emit::{
+    CheckedModule, ModuleSyntax, OleanEmitOptions, emit_olean_module, write_olean_path,
+};

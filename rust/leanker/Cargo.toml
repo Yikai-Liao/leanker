@@ -60,6 +60,14 @@ name = "module_paths"
 required-features = ["engine"]
 
 [[test]]
+name = "olean_emit_driver"
+required-features = ["engine"]
+
+[[test]]
+name = "olean_emit_roundtrip"
+required-features = ["engine"]
+
+[[test]]
 name = "release_conformance"
 required-features = ["engine"]
 

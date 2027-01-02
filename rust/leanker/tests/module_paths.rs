@@ -47,6 +47,18 @@ fn environment_and_checker_paths_share_types() {
     let _: Option<leanker::ClaimSet> = None;
     let _: fn(&[u8], &CheckOptions) -> Result<leanker::CheckReport, KernelError> =
         leanker::olean::check_olean_bytes;
+    let _: Option<leanker::CheckedModule> = None::<leanker::io::olean::CheckedModule>;
+    let _: Option<leanker::OleanEmitOptions> = None::<leanker::olean::OleanEmitOptions>;
+    let _ = [
+        leanker::emit_olean_module,
+        leanker::olean::emit_olean_module,
+        leanker::io::olean::emit_olean_module,
+    ];
+    let _ = [
+        leanker::write_olean_path,
+        leanker::olean::write_olean_path,
+        leanker::io::olean::write_olean_path,
+    ];
     let _ = leanker::add_theorem_checked;
     let _ = leanker::add_decl_checked;
 }

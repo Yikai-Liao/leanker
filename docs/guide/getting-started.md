@@ -22,6 +22,17 @@ An audit pins the independently supplied reference, and by default allows no axi
 
 The default Rust feature `engine` also exposes `leanker::ClaimSet`, `leanker::check_path_auto`, and `leanker::driver::run_json_cmd`. Named JSON sessions can be reused within one process, not across CLI invocations. See the [conformance specification](../../conformance/semantics.md#5-claim-audits-and-driver-error-classification) for error codes and isolation guarantees.
 
+## Export a checked Lean module
+
+```sh
+lk export-olean -o PropId.olean --require PropId proofs/prop_id.leanker
+lk audit --against proofs/prop_id.claim.ndjson --require PropId PropId.olean
+```
+
+`export-olean` verifies one artifact before creating or replacing the output. Use `--import Base,Other --olean-root DIR` for an NDJSON or packed fragment whose dependencies are in existing binary modules. For a binary input, the exporter resolves its imports and rewrites the root module without copying dependency declarations. The result contains kernel declarations, not compiler IR or environment extensions.
+
+The Rust equivalents are `CheckedModule::from_artifact_path` and `write_olean_path`. JSON callers use `{"cmd":"export_olean","sources":["proofs/prop_id.leanker"],"output":"PropId.olean","require":["PropId"]}`.
+
 ## Add Rust contracts
 
 Set `default-features = false` on your `leanker` dependency for the `no_std` surface without third-party dependencies. This example defines its predicates inline and does not need a `src/specs/mod.rs` file:

@@ -6,6 +6,7 @@ use crate::io::olean::*;
 
 pub(crate) struct LoadedModule {
     pub(crate) label: String,
+    pub(crate) canon: Option<PathBuf>,
     pub(crate) parts: Vec<Vec<u8>>,
     pub(crate) keep: Option<HashSet<NameId>>,
 }
@@ -34,9 +35,19 @@ pub(crate) struct OleanDeferred {
 
 #[derive(Default)]
 pub(crate) struct ModuleDecodeCaches {
+    pub(super) binders: Option<crate::io::binders::Binders>,
     pub(crate) names: FlatMap<u64, NameId>,
     pub(crate) levels: FlatMap<u64, LevelId>,
     pub(crate) exprs: FlatMap<u64, ExprId>,
+}
+
+impl ModuleDecodeCaches {
+    pub(super) fn for_export() -> Self {
+        Self {
+            binders: Some(Default::default()),
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Default)]

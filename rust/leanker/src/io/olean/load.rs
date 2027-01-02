@@ -31,11 +31,13 @@ pub(crate) fn topo_collect_active(
     Ok(())
 }
 
-pub(crate) fn verify_olean_cone(
-    norm_paths: &[PathBuf],
+pub(super) fn verify_olean_cone<'a>(
+    sources: impl IntoIterator<Item = ConeSource<'a>>,
     roots: &[PathBuf],
     opts: &CheckOptions,
-) -> Result<VerifiedExport, KernelError> {
+    requested: &[String],
+    seed_private: bool,
+) -> Result<(VerifiedExport, HashSet<NameId>), KernelError> {
     let workers = if opts.jobs > 0 {
         opts.jobs
     } else {
@@ -65,32 +67,51 @@ pub(crate) fn verify_olean_cone(
         intern_dotted_name(&mut cb.env.names, "Eq"),
     ];
 
-    let mut root_mids = Vec::with_capacity(norm_paths.len());
-    for p in norm_paths {
-        let canon = fs::canonicalize(p)
-            .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
-        let inferred = infer_module_name_from_roots(&canon, roots);
-        root_mids.push(cb.register_slot(canon, inferred));
+    let mut root_mids = Vec::new();
+    for source in sources {
+        let mid = match source {
+            ConeSource::File(p) => {
+                let canon = fs::canonicalize(&p)
+                    .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
+                let label = infer_module_name_from_roots(&canon, roots)
+                    .unwrap_or_else(|| canon.display().to_string());
+                cb.register_slot(ConeSource::File(canon), label)
+            }
+            ConeSource::Emitted(_) => cb.register_slot(source, "<emitted/olean>".into()),
+        };
+        root_mids.push(mid);
     }
 
     cb.ensure_public_indexed(root_mids.clone(), workers, &rt)?;
+    // Capture the public interface before activation indexes private companions.
+    // These are cross-artifact requests, not mandatory per-file policy checks.
+    let public: Vec<_> = requested
+        .iter()
+        .filter_map(|name| crate::syntax::lookup_policy_name(&cb.env.names, name))
+        .filter(|id| cb.first_provider.contains_key(id))
+        .collect();
 
-    let mut worklist: VecDeque<(usize, u32)> = VecDeque::new();
+    let mut worklist = VecDeque::new();
     for &rmid in &root_mids {
         cb.activate_module(rmid, true, workers, &rt)?;
-        if opts.required_constants.is_empty() {
-            let act = cb.slots[rmid].active.as_mut().expect("root active");
-            for gid in 0..act.groups.len() {
-                if !act.group_expanded[gid] {
-                    act.group_expanded[gid] = true;
-                    worklist.push_back((rmid, gid as u32));
-                }
+        // Admission keeps every root group, so expand every body it will check.
+        let act = cb.slots[rmid].active.as_mut().expect("root active");
+        for (gid, expanded) in act.group_expanded.iter_mut().enumerate() {
+            if !*expanded {
+                *expanded = true;
+                worklist.push_back((rmid, gid as u32));
             }
         }
     }
 
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
+    for &id in &public {
+        cb.request_const(id, anchor_mid, &mut worklist, workers, &rt)?;
+    }
     let mut pending: Vec<_> = opts.required_constants.iter().collect();
+    if seed_private {
+        pending.extend(requested.iter());
+    }
     loop {
         // Activating modules can index import-all companions. Even an interned name
         // must wait until its provider is visible; final policy validation rejects misses.
@@ -154,12 +175,14 @@ pub(crate) fn verify_olean_cone(
         };
         loaded.push(LoadedModule {
             label: slot.label.clone(),
+            canon: None,
             parts: act.parts,
             keep,
         });
     }
 
-    verify_loaded_modules_with_env(cb.env, &loaded, opts)
+    let verified = verify_loaded_modules_with_env(cb.env, &loaded, opts)?;
+    Ok((verified, public.into_iter().collect()))
 }
 
 fn drain_cone_worklist(
@@ -249,6 +272,7 @@ pub(crate) fn load_olean_bytes(
     verify_loaded_modules(
         &[LoadedModule {
             label: "<memory.olean>".to_owned(),
+            canon: None,
             parts: vec![bytes.to_vec()],
             keep: None,
         }],
@@ -262,12 +286,58 @@ pub fn check_olean_bytes(bytes: &[u8], opts: &CheckOptions) -> Result<CheckRepor
     Ok(load_olean_bytes(bytes, opts, None)?.report)
 }
 
+// Full bundles supply checked bodies and policy facts, but only the public
+// ModuleData records determine which providers are visible to consumers.
+pub(super) fn public_providers(
+    env: &mut Environment,
+    modules: &[LoadedModule],
+    providers: &HashMap<String, PathBuf>,
+    mut pending: Vec<String>,
+) -> Result<HashSet<NameId>, KernelError> {
+    if pending.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut by_name: HashMap<&str, usize> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.label.as_str(), i))
+        .collect();
+    let by_path: HashMap<&Path, usize> = modules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.canon.as_deref().map(|p| (p, i)))
+        .collect();
+    for (alias, canon) in providers {
+        if let Some(&idx) = by_path.get(canon.as_path()) {
+            by_name.entry(alias.as_str()).or_insert(idx);
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut public = HashSet::new();
+    while let Some(label) = pending.pop() {
+        let &idx = by_name
+            .get(label.as_str())
+            .ok_or_else(|| kerr(format!("missing_import: {label}")))?;
+        if !seen.insert(idx) {
+            continue;
+        }
+        let m = &modules[idx];
+        let summary = public_summary(&m.label, &m.parts[0])?;
+        public.extend(summary.providers(&mut env.names));
+        pending.extend(summary.imports.into_iter().map(|(name, _)| name));
+    }
+    Ok(public)
+}
+
+// Per-file options are enforced here. Additional requests select public
+// providers when present; the driver checks their union after verification.
 pub(crate) fn load_olean_paths(
     paths: &[PathBuf],
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
     syntax: Option<&Environment>,
-) -> Result<VerifiedExport, KernelError> {
+    requested: &[String],
+) -> Result<(VerifiedExport, Option<HashSet<NameId>>), KernelError> {
     if paths.is_empty() {
         return Err(kerr("no .olean files provided"));
     }
@@ -296,35 +366,61 @@ pub(crate) fn load_olean_paths(
         }
         standalone_loaded.push(LoadedModule {
             label,
+            canon: Some(canon),
             parts,
             keep: None,
         });
     }
-    if !any_imports {
-        return verify_loaded_modules(&standalone_loaded, opts, syntax);
-    }
-    drop(standalone_loaded);
-    if any_root_consts && syntax.is_none() {
-        return verify_olean_cone(&norm_paths, &roots, opts);
+    let allow_private = paths
+        .iter()
+        .any(|p| p.to_string_lossy().ends_with(".olean.private"));
+    if any_imports && any_root_consts && syntax.is_none() {
+        drop(standalone_loaded);
+        let (verified, public) = verify_olean_cone(
+            norm_paths.into_iter().map(ConeSource::File),
+            &roots,
+            opts,
+            requested,
+            allow_private,
+        )?;
+        return Ok((verified, (!allow_private).then_some(public)));
     }
 
-    let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =
-        (HashSet::new(), HashSet::new(), HashSet::new(), Vec::new());
-    for p in &norm_paths {
-        let inferred = fs::canonicalize(p)
-            .ok()
-            .and_then(|c| infer_module_name_from_roots(&c, &roots));
-        dfs_load_module(
-            p,
-            inferred,
-            &roots,
-            &mut in_stack,
-            &mut visited_paths,
-            &mut visited_names,
-            &mut modules,
-        )?;
-    }
-    verify_loaded_modules(&modules, opts, syntax)
+    let labels = if requested.is_empty() || allow_private {
+        Vec::new()
+    } else {
+        standalone_loaded.iter().map(|m| m.label.clone()).collect()
+    };
+    let (modules, providers) = if any_imports {
+        drop(standalone_loaded);
+        let (mut in_stack, mut visited_paths, mut providers, mut modules) =
+            (HashSet::new(), HashSet::new(), HashMap::new(), Vec::new());
+        for p in &norm_paths {
+            let inferred = fs::canonicalize(p)
+                .ok()
+                .and_then(|c| infer_module_name_from_roots(&c, &roots));
+            dfs_load_module(
+                p,
+                inferred,
+                &roots,
+                &mut in_stack,
+                &mut visited_paths,
+                &mut providers,
+                &mut modules,
+            )?;
+        }
+        (modules, providers)
+    } else {
+        (standalone_loaded, HashMap::new())
+    };
+    let mut env = Environment::for_import(syntax, 1024);
+    let public = if allow_private {
+        None
+    } else {
+        Some(public_providers(&mut env, &modules, &providers, labels)?)
+    };
+    let verified = verify_loaded_modules_with_env(env, &modules, opts)?;
+    Ok((verified, public))
 }
 
 /// Verifies one or more `.olean` (or `.olean.private`/`.olean.server`) module files and their
@@ -334,7 +430,8 @@ pub fn check_olean_paths(
     extra_roots: &[PathBuf],
     opts: &CheckOptions,
 ) -> Result<CheckReport, KernelError> {
-    Ok(load_olean_paths(paths, extra_roots, opts, None)?.report)
+    let (verified, _) = load_olean_paths(paths, extra_roots, opts, None, &[])?;
+    Ok(verified.report)
 }
 
 pub(crate) fn load_path(
@@ -345,7 +442,8 @@ pub(crate) fn load_path(
 ) -> Result<VerifiedExport, KernelError> {
     let s = path.to_string_lossy();
     if s.ends_with(".olean") || s.ends_with(".olean.private") || s.ends_with(".olean.server") {
-        return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax);
+        return load_olean_paths(&[path.to_path_buf()], extra_roots, opts, syntax, &[])
+            .map(|(verified, _)| verified);
     }
     let bytes =
         fs::read(path).map_err(|e| kerr(format!("failed reading `{}`: {e}", path.display())))?;
@@ -420,6 +518,7 @@ pub fn decode_olean_path_decls(
     let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
     let n_consts = arch.constants_len().map_err(|e| ser_err(&label, e))?;
     let mut caches = ModuleDecodeCaches {
+        binders: None,
         names: FlatMap::with_capacity(n_consts.max(1) * 2),
         levels: FlatMap::with_capacity(128),
         exprs: FlatMap::with_capacity(n_consts.max(1) * 4),

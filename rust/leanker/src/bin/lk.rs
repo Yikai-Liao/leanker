@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #![forbid(unsafe_code)]
 
-//! `lk` CLI for kernel checking and independent claim audits.
+//! `lk` CLI for kernel checking, independent claim audits, and proof-only module export.
 
 use std::process::ExitCode;
 
@@ -11,6 +11,7 @@ const USAGE: &str = "Usage:
   lk json '<json_request>'
   lk check|verify [--jobs N] [--require A,B] [--allow-axioms C,D] [--olean-root DIR] <artifact...>
   lk audit --against <reference> [--require A,B] [--allow-axioms C,D] [--jobs N] [--olean-root DIR] <candidate...>
+  lk export-olean -o <output.olean> [--import A,B] [--require A,B] [--allow-axioms C,D] [--jobs N] [--olean-root DIR] <artifact>
 
 Artifacts: .olean, .leanker, .ndjson";
 
@@ -25,6 +26,7 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
         "\"cmd\":{}",
         json_quote(match cmd {
             "audit" | "audit_claims" => "audit_claims",
+            "export-olean" => "export_olean",
             "check" | "verify" => cmd,
             _ => return Err(format!("unknown command {cmd}")),
         })
@@ -42,6 +44,8 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
         }
         let key = match arg.as_str() {
             "--against" if audit => "against",
+            "-o" | "--output" if cmd == "export-olean" => "output",
+            "--import" if cmd == "export-olean" => "imports",
             "--jobs" => "jobs",
             "--require" => "require",
             "--allow-axioms" => "allowed_axioms",
@@ -57,6 +61,7 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
         }
         match key {
             "against" => against = Some(json_quote(value)),
+            "output" => fields.push(format!("\"output\":{}", json_quote(value))),
             "jobs" => {
                 let jobs = value
                     .parse::<usize>()
@@ -76,6 +81,9 @@ fn request(cmd: &str, args: &[String]) -> Result<String, String> {
                 fields.push(format!("\"{key}\":[{names}]"));
             }
         }
+    }
+    if cmd == "export-olean" && !flags.contains("output") {
+        return Err("export-olean requires -o <output.olean>".into());
     }
     if paths.is_empty() {
         return Err("at least one artifact is required".into());

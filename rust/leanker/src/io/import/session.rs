@@ -11,6 +11,7 @@ pub struct ImporterSession {
     pub(crate) name_map: ExportIdTable,
     pub(crate) level_map: ExportIdTable,
     pub(crate) expr_map: ExportIdTable,
+    pub(in crate::io) binders: Option<crate::io::binders::Binders>,
     pub(crate) scratch_lparams: Vec<NameId>,
     pub(crate) scratch_names: Vec<NameId>,
     pub(crate) scratch_levels: Vec<LevelId>,

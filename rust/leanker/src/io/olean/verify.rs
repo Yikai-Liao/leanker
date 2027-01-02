@@ -70,10 +70,27 @@ pub(crate) fn verify_loaded_modules(
 }
 
 pub(crate) fn verify_loaded_modules_with_env(
-    mut env: Environment,
+    env: Environment,
     modules: &[LoadedModule],
     opts: &CheckOptions,
 ) -> Result<VerifiedExport, KernelError> {
+    verify_modules(env, modules, opts, None).map(|(verified, _, _)| verified)
+}
+
+#[derive(Default)]
+pub(super) struct AdmissionTasks {
+    pub(super) decl_count: usize,
+    pub(super) deferred: Vec<OleanDeferred>,
+}
+
+// Export needs the last module's admission boundary and the exact tasks that passed.
+// Normal checking drops the tasks immediately without materializing proof bodies.
+pub(super) fn verify_modules(
+    mut env: Environment,
+    modules: &[LoadedModule],
+    opts: &CheckOptions,
+    export: Option<&mut ModuleDecodeCaches>,
+) -> Result<(VerifiedExport, u32, Vec<OleanDeferred>), KernelError> {
     let t_total = Instant::now();
     let slice_vecs: Vec<Vec<&[u8]>> = modules
         .iter()
@@ -85,20 +102,29 @@ pub(crate) fn verify_loaded_modules_with_env(
     }
 
     let mut wf_cache = WfCache::new();
-    let mut decl_count = 0usize;
-    let mut deferred: Vec<OleanDeferred> = Vec::new();
+    let mut tasks = AdmissionTasks::default();
+    // Pointer keys are archive-local. Binder IDs belong to the environment
+    // and survive across modules when a caller reuses an imported signature.
+    let mut local = ModuleDecodeCaches::default();
+    let caches = export.unwrap_or(&mut local);
+    let mut start_order = 0;
     for (idx, (m, arch)) in modules.iter().zip(&archives).enumerate() {
+        start_order = env.len() as u32;
         ingest_olean_module(
-            &m.label,
+            m,
             idx as u32,
             arch,
-            m.keep.as_ref(),
             &mut env,
             &mut wf_cache,
-            &mut decl_count,
-            &mut deferred,
+            &mut tasks,
+            caches,
         )?;
     }
+    drop(local);
+    let AdmissionTasks {
+        decl_count,
+        deferred,
+    } = tasks;
 
     let parse_intern_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let t_seal = Instant::now();
@@ -133,7 +159,7 @@ pub(crate) fn verify_loaded_modules_with_env(
             .num_threads(workers.max(1))
             .stack_size(16 * 1024 * 1024)
             .build()
-            .map_err(|e| kerr(format!("rayon pool failed: {e}")))?;
+            .map_err(|e| kerr(format!("engine_internal: rayon pool failed: {e}")))?;
         let order = tessera_order::argsort_by_key(&deferred, |d| {
             (
                 d.mod_idx,
@@ -244,5 +270,5 @@ pub(crate) fn verify_loaded_modules_with_env(
         axioms,
         profile,
     };
-    Ok(VerifiedExport { env, report })
+    Ok((VerifiedExport { env, report }, start_order, deferred))
 }

@@ -173,7 +173,7 @@ impl ImporterSession {
             Lam | Pi => {
                 let (body, n, ty) = (expr(self, a)?, name(self, b)?, expr(self, c)?);
                 let wf = self.wf_cache.node_pair(ty, body);
-                let e = if pure_bulk {
+                let e = if pure_bulk && self.binders.is_none() {
                     let tag = if matches!(kind, Lam) {
                         crate::syntax::expr::TAG_LAM
                     } else {
@@ -187,11 +187,7 @@ impl ImporterSession {
                         2 => BinderInfo::StrictImplicit,
                         _ => BinderInfo::InstImplicit,
                     };
-                    if matches!(kind, Lam) {
-                        self.env.exprs.mk_lam(n, bi, ty, body)
-                    } else {
-                        self.env.exprs.mk_pi(n, bi, ty, body)
-                    }
+                    self.make_binder(matches!(kind, Pi), n, bi, ty, body)
                 };
                 (e, wf)
             }

@@ -4,6 +4,14 @@
 
 use crate::io::olean::*;
 
+fn decode_hints(hints: OleanHints) -> Reducibility {
+    match hints {
+        OleanHints::Abbrev => Reducibility::Abbrev,
+        OleanHints::Regular(h) => Reducibility::Regular(h),
+        OleanHints::Opaque => Reducibility::Opaque,
+    }
+}
+
 pub(crate) fn validate_header_names(
     env: &Environment,
     name: NameId,
@@ -25,31 +33,44 @@ pub(crate) fn validate_header_names(
     Ok(dname)
 }
 
-#[allow(
-    clippy::too_many_lines,
-    clippy::too_many_arguments,
-    reason = "cohesive per-module topological grouping and header admission"
-)]
-pub(crate) fn ingest_olean_module(
-    label: &str,
+pub(super) fn validate_inductive_headers(
+    env: &Environment,
+    types: &[RawIndType],
+    ctors: &[RawCtor],
+    recs: &[RawRec],
+) -> Result<(), KernelError> {
+    for ty in types {
+        validate_header_names(env, ty.name, &ty.level_params)?;
+    }
+    for ctor in ctors {
+        validate_header_names(env, ctor.name, &ctor.level_params)?;
+    }
+    for rec in recs {
+        validate_header_names(env, rec.name, &rec.level_params)?;
+    }
+    Ok(())
+}
+
+pub(super) fn ingest_olean_module(
+    module: &LoadedModule,
     mod_idx: u32,
     arch: &OleanArchive<'_>,
-    keep: Option<&HashSet<NameId>>,
     env: &mut Environment,
     wf_cache: &mut WfCache,
-    decl_count: &mut usize,
-    deferred: &mut Vec<OleanDeferred>,
+    tasks: &mut AdmissionTasks,
+    caches: &mut ModuleDecodeCaches,
 ) -> Result<(), KernelError> {
+    let label = module.label.as_str();
+    let keep = module.keep.as_ref();
+    let AdmissionTasks {
+        decl_count,
+        deferred,
+    } = tasks;
     let n_consts = arch.constants_len().map_err(|e| ser_err(label, e))?;
-    if n_consts == 0 {
-        return Ok(());
-    }
-    let cap = keep.map_or(n_consts, |k| k.len().clamp(1, n_consts));
-    let mut caches = ModuleDecodeCaches {
-        names: FlatMap::with_capacity(cap * 2),
-        levels: FlatMap::with_capacity(256),
-        exprs: FlatMap::with_capacity(cap * 4),
-    };
+    let cap = keep.map_or(n_consts, |k| k.len().min(n_consts));
+    caches.names = FlatMap::with_capacity(cap * 2);
+    caches.levels = FlatMap::with_capacity(256);
+    caches.exprs = FlatMap::with_capacity(cap * 4);
     let mut raw_entries = Vec::with_capacity(cap);
     let mut units: Vec<ModuleUnit> = Vec::with_capacity(cap);
     let mut ind_leader: FlatMap<NameId, u32> = FlatMap::new();
@@ -61,7 +82,7 @@ pub(crate) fn ingest_olean_module(
             label,
             arch,
             env,
-            caches: &mut caches,
+            caches,
         };
         for i in 0..n_consts {
             let entry = arch.constant_at(i).map_err(|e| ser_err(label, e))?;
@@ -86,7 +107,7 @@ pub(crate) fn ingest_olean_module(
                             ex.safety == Safety::Safe
                                 && matches!(ex.kind, DeclKind::Theorem)
                                 && ex.level_params == lparams
-                                && ex.ty == ty
+                                && ctx.env.exprs.struct_eq(ex.ty, ty)
                         });
                         if ok {
                             continue;
@@ -108,31 +129,11 @@ pub(crate) fn ingest_olean_module(
                         let ok = ctx.env.get(cname).is_some_and(|ex| {
                             ex.safety == Safety::Safe
                                 && ex.level_params == lparams
-                                && ex.ty == ty
-                                && match (&ex.kind, hints) {
-                                    (
-                                        DeclKind::Def {
-                                            value: Some(ev),
-                                            reducibility: Reducibility::Abbrev,
-                                        },
-                                        OleanHints::Abbrev,
-                                    ) => *ev == val,
-                                    (
-                                        DeclKind::Def {
-                                            value: Some(ev),
-                                            reducibility: Reducibility::Opaque,
-                                        },
-                                        OleanHints::Opaque,
-                                    ) => *ev == val,
-                                    (
-                                        DeclKind::Def {
-                                            value: Some(ev),
-                                            reducibility: Reducibility::Regular(eh),
-                                        },
-                                        OleanHints::Regular(h),
-                                    ) => *ev == val && *eh == h,
-                                    _ => false,
-                                }
+                                && ctx.env.exprs.struct_eq(ex.ty, ty)
+                                && matches!(&ex.kind, DeclKind::Def {
+                                    value: Some(ev), reducibility
+                                } if *reducibility == decode_hints(hints)
+                                    && ctx.env.exprs.struct_eq(*ev, val))
                         });
                         if ok {
                             continue;
@@ -326,7 +327,7 @@ pub(crate) fn ingest_olean_module(
                         label,
                         arch,
                         env,
-                        caches: &mut caches,
+                        caches,
                     };
                     (
                         ctx.name_list(entry.level_params_list_ptr)?,
@@ -411,7 +412,7 @@ pub(crate) fn ingest_olean_module(
                         label,
                         arch,
                         env,
-                        caches: &mut caches,
+                        caches,
                     };
                     for (iname, ientry) in sorted_inds {
                         let OleanConstKind::Inductive {
@@ -512,6 +513,7 @@ pub(crate) fn ingest_olean_module(
                         });
                     }
                 }
+                validate_inductive_headers(env, &raw_types, &raw_ctors, &raw_recs)?;
                 check_and_add_inductive(env, raw_types, raw_ctors, raw_recs)?;
                 *decl_count += 1;
             }
@@ -522,7 +524,7 @@ pub(crate) fn ingest_olean_module(
                         label,
                         arch,
                         env,
-                        caches: &mut caches,
+                        caches,
                     };
                     (
                         ctx.name_list(entry.level_params_list_ptr)?,
@@ -609,7 +611,7 @@ pub(crate) fn ingest_olean_module(
                                 label,
                                 arch,
                                 env,
-                                caches: &mut caches,
+                                caches,
                             }
                             .name_list(all_list_ptr)?;
                             if all.is_empty() { vec![cname] } else { all }
@@ -657,11 +659,7 @@ pub(crate) fn ingest_olean_module(
                             OleanSafety::Partial => Safety::Partial,
                             OleanSafety::Unsafe => Safety::Unsafe,
                         };
-                        let reducibility = match hints {
-                            OleanHints::Abbrev => Reducibility::Abbrev,
-                            OleanHints::Regular(h) => Reducibility::Regular(h),
-                            OleanHints::Opaque => Reducibility::Opaque,
-                        };
+                        let reducibility = decode_hints(hints);
                         env.check_expr_wf_monotonic(ty, &lparams, safety, u32::MAX, &[], wf_cache)
                             .map_err(|e| KernelError::new(Some(dname.clone()), e.message))?;
                         let pre_ceiling = env.len() as u32;
@@ -670,7 +668,7 @@ pub(crate) fn ingest_olean_module(
                                 label,
                                 arch,
                                 env,
-                                caches: &mut caches,
+                                caches,
                             }
                             .expr(value_ptr)?;
                             env.insert(ConstantInfo {
@@ -709,7 +707,7 @@ pub(crate) fn ingest_olean_module(
                                 label,
                                 arch,
                                 env,
-                                caches: &mut caches,
+                                caches,
                             }
                             .name_list(all_list_ptr)?;
                             let allowed_self = if all.is_empty() { vec![cname] } else { all };

@@ -17,16 +17,22 @@ fn requested_bundle(path: &Path) -> (PathBuf, usize) {
     (path.to_path_buf(), 1)
 }
 
-pub(crate) fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
+fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
     let mut os = base_olean.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn bundle_parts(path: &Path) -> Vec<PathBuf> {
+pub(super) fn bundle_companions(base: &Path) -> [PathBuf; 2] {
+    [
+        sibling_part(base, ".server"),
+        sibling_part(base, ".private"),
+    ]
+}
+
+pub(super) fn bundle_parts(path: &Path) -> Vec<PathBuf> {
     let (base, required) = requested_bundle(path);
-    let server = sibling_part(&base, ".server");
-    let private = sibling_part(&base, ".private");
+    let [server, private] = bundle_companions(&base);
     let mut parts = vec![base];
     if required >= 2 || server.is_file() {
         parts.push(server);
@@ -59,8 +65,7 @@ pub(crate) fn validate_olean_path(path: &Path) -> Result<(), KernelError> {
             .map_err(|e| kerr(format!("missing_import: {}: {e}", base.display())))?;
         // Import resolution follows the canonical public file. Do not accept an
         // explicit sibling that normalization would replace with another file.
-        for (part, suffix) in parts[1..required].iter().zip([".server", ".private"]) {
-            let sibling = sibling_part(&canonical, suffix);
+        for (part, sibling) in parts[1..required].iter().zip(bundle_companions(&canonical)) {
             let requested = fs::canonicalize(part);
             if !sibling.is_file()
                 || requested.is_err()
@@ -109,6 +114,17 @@ pub(crate) fn push_unique_dir(roots: &mut Vec<PathBuf>, dir: PathBuf) {
 }
 
 pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let locations = paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    discover_olean_roots_at(locations, extra_roots)
+}
+
+// The exporter supplies the final location, not the target of any old symlink.
+pub(super) fn discover_olean_roots_at(
+    locations: impl IntoIterator<Item = PathBuf>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for r in extra_roots {
         push_unique_dir(&mut roots, r.clone());
@@ -118,9 +134,8 @@ pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -
             push_unique_dir(&mut roots, r);
         }
     }
-    for p in paths {
-        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        for (depth, anc) in abs.ancestors().skip(1).enumerate() {
+    for path in locations {
+        for (depth, anc) in path.ancestors().skip(1).enumerate() {
             if depth < 6 {
                 push_unique_dir(&mut roots, anc.to_path_buf());
             }
@@ -162,6 +177,37 @@ pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -
     roots
 }
 
+fn validate_segment(segment: &str) -> Result<(), KernelError> {
+    if segment.trim().is_empty()
+        || segment.contains(['.', '/', '\\', ':'])
+        || segment.chars().any(char::is_control)
+    {
+        return Err(kerr(format!(
+            "unsupported_format: invalid import module segment {segment:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn import_relative_path(name: &str) -> Result<PathBuf, KernelError> {
+    let mut rel = PathBuf::new();
+    for (i, segment) in name.split('.').enumerate() {
+        if i >= 511 {
+            return Err(kerr("unsupported_format: import module name too deep"));
+        }
+        validate_segment(segment)?;
+        rel.push(segment);
+    }
+    Ok(rel.with_extension("olean"))
+}
+
+pub(super) fn import_candidates<'a>(
+    roots: &'a [PathBuf],
+    relative: &'a Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    roots.iter().map(move |root| root.join(relative))
+}
+
 pub(crate) fn module_rel_path(
     label: &str,
     arch: &OleanArchive<'_>,
@@ -176,17 +222,11 @@ pub(crate) fn module_rel_path(
                     return Err(kerr("anonymous import module name"));
                 }
                 let mod_name = segs.join(".");
-                let mut rel = PathBuf::new();
-                for (i, seg) in segs.iter().enumerate() {
-                    if i + 1 == segs.len() {
-                        rel.push(format!("{seg}.olean"));
-                    } else {
-                        rel.push(seg);
-                    }
-                }
+                let rel = import_relative_path(&mod_name)?;
                 return Ok((mod_name, rel));
             }
             OleanNameStep::Str(pre, s) => {
+                validate_segment(s)?;
                 segs.push(s.to_owned());
                 raw = pre;
             }
@@ -230,16 +270,20 @@ pub(crate) fn dfs_load_module(
     roots: &[PathBuf],
     in_stack: &mut HashSet<PathBuf>,
     visited_paths: &mut HashSet<PathBuf>,
-    visited_names: &mut HashSet<String>,
+    providers: &mut HashMap<String, PathBuf>,
     out: &mut Vec<LoadedModule>,
 ) -> Result<(), KernelError> {
-    let canon = fs::canonicalize(base_olean).unwrap_or_else(|_| base_olean.to_path_buf());
-    if visited_paths.contains(&canon) {
+    if let Some(ref name) = opt_mod_name
+        && providers.contains_key(name)
+    {
         return Ok(());
     }
-    if let Some(ref mn) = opt_mod_name
-        && visited_names.contains(mn)
-    {
+    let canon = fs::canonicalize(base_olean)
+        .map_err(|e| kerr(format!("missing_import: {}: {e}", base_olean.display())))?;
+    if visited_paths.contains(&canon) {
+        if let Some(name) = opt_mod_name {
+            providers.insert(name, canon);
+        }
         return Ok(());
     }
     if !in_stack.insert(canon.clone()) {
@@ -249,6 +293,7 @@ pub(crate) fn dfs_load_module(
         )));
     }
     let label = opt_mod_name
+        .clone()
         .or_else(|| infer_module_name_from_roots(&canon, roots))
         .unwrap_or_else(|| canon.display().to_string());
     let parts = read_olean_bundle(&canon)?;
@@ -257,23 +302,24 @@ pub(crate) fn dfs_load_module(
         let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
         let n_imp = arch.imports_len().map_err(|e| ser_err(&label, e))?;
         let mut list = Vec::with_capacity(n_imp);
+        let mut direct = HashSet::new();
         for i in 0..n_imp {
             let imp = arch.import_at(i).map_err(|e| ser_err(&label, e))?;
             if !imp.runtime_only {
-                list.push(module_rel_path(&label, &arch, imp.module_name_ptr)?);
+                let (name, path) = module_rel_path(&label, &arch, imp.module_name_ptr)?;
+                if !direct.insert(name.clone()) {
+                    return Err(kerr(format!("unsupported_format: duplicate import {name}")));
+                }
+                list.push((name, path));
             }
         }
         list
     };
     for (imp_name, rel_path) in imports {
-        if visited_names.contains(&imp_name) {
+        if providers.contains_key(&imp_name) {
             continue;
         }
-        let Some(found) = roots
-            .iter()
-            .map(|r| r.join(&rel_path))
-            .find(|cand| cand.is_file())
-        else {
+        let Some(found) = import_candidates(roots, &rel_path).find(|p| p.is_file()) else {
             return Err(kerr(format!(
                 "cannot locate imported module `{imp_name}` (`{}`) required by `{label}`; pass --olean-root <DIR> or set LEAN_PATH",
                 rel_path.display()
@@ -285,15 +331,18 @@ pub(crate) fn dfs_load_module(
             roots,
             in_stack,
             visited_paths,
-            visited_names,
+            providers,
             out,
         )?;
     }
     in_stack.remove(&canon);
-    visited_paths.insert(canon);
-    visited_names.insert(label.clone());
+    if let Some(name) = opt_mod_name {
+        providers.insert(name, canon.clone());
+    }
+    visited_paths.insert(canon.clone());
     out.push(LoadedModule {
         label,
+        canon: Some(canon),
         parts,
         keep: None,
     });

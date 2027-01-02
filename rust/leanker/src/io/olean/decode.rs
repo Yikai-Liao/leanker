@@ -3,6 +3,10 @@
 //! Olean decode implementation.
 
 use crate::io::olean::*;
+use stria::FlatSet;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) fn kerr(msg: impl Into<String>) -> KernelError {
     KernelError::new(None, msg)
@@ -155,6 +159,14 @@ pub(crate) trait OleanDecodeBackend {
     fn cache_level(&mut self, key: u64, id: LevelId);
     fn expr_cached(&self, key: u64) -> Option<ExprId>;
     fn cache_expr(&mut self, key: u64, id: ExprId);
+    fn binder(
+        &mut self,
+        _name_ptr: u64,
+        _bi: BinderInfo,
+        build: impl FnOnce(&mut ExprBank) -> ExprId,
+    ) -> Result<ExprId, KernelError> {
+        Ok(build(self.arenas_mut().1))
+    }
     fn resolve_level_param(&mut self, name_ptr: u64) -> Result<NameId, KernelError>;
     fn check_nat_lit(&self) -> Result<(), KernelError>;
     fn check_str_lit(&self) -> Result<(), KernelError>;
@@ -162,11 +174,32 @@ pub(crate) trait OleanDecodeBackend {
     fn resolve_proj_struct(&mut self, name_ptr: u64) -> Result<NameId, KernelError>;
 }
 
+// Only ancestors awaiting a postorder visit are active. Queued siblings may
+// share the same child; completed nodes are handled by the backend cache.
+fn descend(
+    stack: &mut Vec<(u64, bool)>,
+    visiting: &mut FlatSet<u64>,
+    key: u64,
+    parent: u64,
+    children: &[u64],
+    label: &str,
+) -> Result<(), KernelError> {
+    if !visiting.insert(key) {
+        return Err(kerr(format!(
+            "malformed .olean `{label}`: cyclic syntax graph"
+        )));
+    }
+    stack.push((parent, true));
+    stack.extend(children.iter().rev().map(|&child| (child, false)));
+    Ok(())
+}
+
 pub(crate) fn decode_level_dag(
     b: &mut impl OleanDecodeBackend,
     root_ptr: u64,
 ) -> Result<LevelId, KernelError> {
-    let mut stack: Vec<(u64, bool)> = vec![(root_ptr, false)];
+    let mut stack = vec![(root_ptr, false)];
+    let mut visiting = FlatSet::new();
     while let Some((lp, post)) = stack.pop() {
         let key = b.arch().node_key(lp).map_err(|e| ser_err(b.label(), e))?;
         if b.level_cached(key).is_some() {
@@ -188,16 +221,14 @@ pub(crate) fn decode_level_dag(
                     return Err(kerr("universe metavariable in .olean"));
                 }
                 OleanLevelStep::Succ(u) => {
-                    stack.push((lp, true));
-                    stack.push((u, false));
+                    descend(&mut stack, &mut visiting, key, lp, &[u], b.label())?;
                 }
                 OleanLevelStep::Max(u, v) | OleanLevelStep::IMax(u, v) => {
-                    stack.push((lp, true));
-                    stack.push((v, false));
-                    stack.push((u, false));
+                    descend(&mut stack, &mut visiting, key, lp, &[u, v], b.label())?;
                 }
             }
         } else {
+            visiting.remove(&key);
             let lid = match step {
                 OleanLevelStep::Succ(u) => {
                     let uk = b.arch().node_key(u).map_err(|e| ser_err(b.label(), e))?;
@@ -238,7 +269,8 @@ pub(crate) fn decode_expr_dag(
     b: &mut impl OleanDecodeBackend,
     root_ptr: u64,
 ) -> Result<ExprId, KernelError> {
-    let mut stack: Vec<(u64, bool)> = vec![(root_ptr, false)];
+    let mut stack = vec![(root_ptr, false)];
+    let mut visiting = FlatSet::new();
     while let Some((ep, post)) = stack.pop() {
         let key = b.arch().node_key(ep).map_err(|e| ser_err(b.label(), e))?;
         if b.expr_cached(key).is_some() {
@@ -302,24 +334,19 @@ pub(crate) fn decode_expr_dag(
                     b.cache_expr(key, eid);
                 }
                 OleanExprStep::MData(inner) | OleanExprStep::Proj(_, _, inner) => {
-                    stack.push((ep, true));
-                    stack.push((inner, false));
+                    descend(&mut stack, &mut visiting, key, ep, &[inner], b.label())?;
                 }
                 OleanExprStep::App(f, a)
                 | OleanExprStep::Lam(_, f, a, _)
                 | OleanExprStep::ForallE(_, f, a, _) => {
-                    stack.push((ep, true));
-                    stack.push((a, false));
-                    stack.push((f, false));
+                    descend(&mut stack, &mut visiting, key, ep, &[f, a], b.label())?;
                 }
                 OleanExprStep::LetE(_, t, v, body, _) => {
-                    stack.push((ep, true));
-                    stack.push((body, false));
-                    stack.push((v, false));
-                    stack.push((t, false));
+                    descend(&mut stack, &mut visiting, key, ep, &[t, v, body], b.label())?;
                 }
             }
         } else {
+            visiting.remove(&key);
             let eid = match step {
                 OleanExprStep::MData(inner) => {
                     let ik = b
@@ -349,25 +376,21 @@ pub(crate) fn decode_expr_dag(
                     );
                     b.arenas_mut().1.mk_app(fe, ae)
                 }
-                OleanExprStep::Lam(_, d, body, bi_raw) => {
+                OleanExprStep::Lam(n, d, body, bi_raw)
+                | OleanExprStep::ForallE(n, d, body, bi_raw) => {
                     let bi = decode_binder_info(bi_raw)?;
                     let dk = b.arch().node_key(d).map_err(|e| ser_err(b.label(), e))?;
                     let bk = b.arch().node_key(body).map_err(|e| ser_err(b.label(), e))?;
-                    let (de, be) = (
-                        b.expr_cached(dk).expect("dom"),
-                        b.expr_cached(bk).expect("body"),
-                    );
-                    b.arenas_mut().1.mk_lam(ANON_NAME, bi, de, be)
-                }
-                OleanExprStep::ForallE(_, d, body, bi_raw) => {
-                    let bi = decode_binder_info(bi_raw)?;
-                    let dk = b.arch().node_key(d).map_err(|e| ser_err(b.label(), e))?;
-                    let bk = b.arch().node_key(body).map_err(|e| ser_err(b.label(), e))?;
-                    let (de, be) = (
-                        b.expr_cached(dk).expect("dom"),
-                        b.expr_cached(bk).expect("body"),
-                    );
-                    b.arenas_mut().1.mk_pi(ANON_NAME, bi, de, be)
+                    let de = b.expr_cached(dk).expect("dom");
+                    let be = b.expr_cached(bk).expect("body");
+                    let lam = matches!(step, OleanExprStep::Lam(..));
+                    b.binder(n, bi, |exprs| {
+                        if lam {
+                            exprs.mk_lam(ANON_NAME, bi, de, be)
+                        } else {
+                            exprs.mk_pi(ANON_NAME, bi, de, be)
+                        }
+                    })?
                 }
                 OleanExprStep::LetE(_, t, v, body, _) => {
                     let tk = b.arch().node_key(t).map_err(|e| ser_err(b.label(), e))?;

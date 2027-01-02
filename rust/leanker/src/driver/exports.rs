@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::audit::ClaimSet;
 use crate::io::import::{CheckOptions, LEANKER_MAGIC, VerifiedExport};
-use crate::io::olean::{decode_olean_path_decls, load_path, validate_olean_path};
+use crate::io::olean::{
+    CheckedModule, OleanEmitOptions, decode_olean_path_decls, load_olean_paths, load_path,
+    validate_olean_output, validate_olean_path, write_olean_path,
+};
 use crate::syntax::theory::{DeclKind, Environment, Safety};
 use crate::syntax::{format_name, lookup_policy_name};
 
@@ -134,6 +137,10 @@ pub(super) fn load(
 ) -> Result<VerifiedExport, String> {
     validate_format(path)?;
     let loaded = load_path(Path::new(path), roots, opts, syntax).map_err(|e| e.to_string())?;
+    ensure_nonempty(path, loaded)
+}
+
+fn ensure_nonempty(path: &str, loaded: VerifiedExport) -> Result<VerifiedExport, String> {
     if loaded.report.declarations == 0 || loaded.env.is_empty() {
         return Err(format!("unsupported_format: empty export {path:?}"));
     }
@@ -152,9 +159,24 @@ pub(super) fn check(
     let mut axioms = BTreeSet::new();
     let mut required: HashSet<_> = req.require.iter().collect();
     for path in &req.sources {
-        let loaded = load(path, &req.olean_roots, opts, syntax)?;
+        // Verify each source independently, but satisfy requirements across their union.
+        let (loaded, public) = if is_olean(path) && !req.require.is_empty() {
+            validate_format(path)?;
+            let (loaded, public) = load_olean_paths(
+                &[PathBuf::from(path)],
+                &req.olean_roots,
+                opts,
+                syntax,
+                &req.require,
+            )
+            .map_err(|e| e.to_string())?;
+            (ensure_nonempty(path, loaded)?, public)
+        } else {
+            (load(path, &req.olean_roots, opts, syntax)?, None)
+        };
         required.retain(|name| {
             !lookup_policy_name(&loaded.env.names, name)
+                .filter(|id| public.as_ref().is_none_or(|names| names.contains(id)))
                 .and_then(|id| loaded.env.get(id))
                 .is_some_and(|info| {
                     info.safety == Safety::Safe && !matches!(info.kind, DeclKind::Axiom)
@@ -172,6 +194,34 @@ pub(super) fn check(
     Ok(format!(
         "{{\"ok\":true,\"sessionHit\":{hit},\"constants\":{constants},\"declarations\":{declarations},\"axioms\":{axioms}}}"
     ))
+}
+
+pub(super) fn export_olean(
+    req: &DriverReq,
+    mut opts: CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<String, String> {
+    let [source] = req.sources.as_slice() else {
+        return Err("unsupported_format: export_olean requires exactly one source artifact".into());
+    };
+    let output = Path::new(
+        req.output
+            .as_deref()
+            .ok_or("unsupported_format: export_olean requires output")?,
+    );
+    validate_olean_output(output).map_err(|e| e.to_string())?;
+    validate_format(source)?;
+    opts.required_constants.clone_from(&req.require);
+    let module = CheckedModule::load_artifact(
+        Path::new(source),
+        &req.olean_roots,
+        &opts,
+        req.imports.as_deref(),
+        syntax,
+    )
+    .map_err(|e| e.to_string())?;
+    write_olean_path(output, &module, &OleanEmitOptions::default()).map_err(|e| e.to_string())?;
+    Ok("{\"ok\":true}".into())
 }
 
 pub(super) fn audit_claims(

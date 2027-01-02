@@ -697,12 +697,9 @@ fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelEr
                 use std::os::unix::fs::MetadataExt;
                 let meta = fs::metadata(&dest)
                     .map_err(|e| kerr(format!("engine_internal: inspecting output: {e}")))?;
-                if meta.nlink() > 1
-                    && module.imports.inputs.iter().any(|p| {
-                        fs::metadata(p)
-                            .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
-                    })
-                {
+                if module.imports.inputs.iter().any(|p| {
+                    fs::metadata(p).is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())
+                }) {
                     return Err(kerr(
                         "unsupported_format: output aliases source or imported module",
                     ));

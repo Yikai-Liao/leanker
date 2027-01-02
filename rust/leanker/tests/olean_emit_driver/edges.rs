@@ -207,3 +207,95 @@ fn unicode_equivalent_filename_collision_matches_volume_semantics() {
         .collect();
     assert!(probes.is_empty(), "leftover probe dirs: {probes:?}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bind_mount_preserves_dependency_and_blocks_shadowing() {
+    let scratch = Scratch::new();
+    let imports_pkg = scratch.path("imports/Pkg");
+    let later_pkg = scratch.path("later/Pkg");
+    let out = scratch.path("out");
+    std::fs::create_dir_all(&imports_pkg).unwrap();
+    std::fs::create_dir_all(&later_pkg).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+
+    let base_src = scratch.write("Base.ndjson", theorem("BaseId"));
+    let base_in_imports = imports_pkg.join("Base.olean");
+    let base_in_later = later_pkg.join("Base.olean");
+    success(&export(&base_src, &base_in_imports, ""));
+    success(&export(&base_src, &base_in_later, ""));
+    let orig_bytes = std::fs::read(&base_in_imports).unwrap();
+
+    let derived_src = scratch.write("Derived.ndjson", alias("DerivedId", "BaseId"));
+    let lk = env!("CARGO_BIN_EXE_lk");
+    let imports = scratch.path("imports");
+    let later = scratch.path("later");
+
+    // Probe whether user+mount namespaces allow an unprivileged bind mount here.
+    let can_mount = Command::new("unshare")
+        .args(["-rm", "true"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !can_mount {
+        return;
+    }
+
+    let run_in_bind = |script: &str| {
+        Command::new("unshare")
+            .args(["-rm", "sh", "-eu", "-c", script, "bind-test"])
+            .arg(lk)
+            .arg(&imports)
+            .arg(&imports_pkg)
+            .arg(&later)
+            .arg(&out)
+            .arg(&derived_src)
+            .output()
+            .unwrap()
+    };
+
+    // 1) Existing single-link Base.olean exposed via bind mount must reject and stay intact.
+    let r1 = run_in_bind(
+        r#"mount --bind "$3" "$5"
+if "$1" export-olean --olean-root "$2" --import Pkg.Base -o "$5/Base.olean" "$6"; then
+  exit 99
+fi"#,
+    );
+    assert!(
+        r1.status.success(),
+        "bind overwrite check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r1.stdout),
+        String::from_utf8_lossy(&r1.stderr)
+    );
+    assert_eq!(std::fs::read(&base_in_imports).unwrap(), orig_bytes);
+
+    // 2) Neighboring Derived.olean in the bind mount exports and replays cleanly.
+    let r2 = run_in_bind(
+        r#"mount --bind "$3" "$5"
+"$1" export-olean --olean-root "$2" --import Pkg.Base -o "$5/Derived.olean" "$6"
+"$1" check --olean-root "$2" --require DerivedId "$5/Derived.olean""#,
+    );
+    assert!(
+        r2.status.success(),
+        "bind neighbor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r2.stdout),
+        String::from_utf8_lossy(&r2.stderr)
+    );
+
+    // 3) With Base.olean absent in the bind-mounted earlier root and provided by a later root,
+    // writing /out/Base.olean must reject before creating the shadowing file.
+    std::fs::remove_file(&base_in_imports).unwrap();
+    let r3 = run_in_bind(
+        r#"mount --bind "$3" "$5"
+if "$1" export-olean --olean-root "$2" --olean-root "$4" --import Pkg.Base -o "$5/Base.olean" "$6"; then
+  exit 99
+fi
+test ! -e "$5/Base.olean""#,
+    );
+    assert!(
+        r3.status.success(),
+        "bind shadow check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&r3.stdout),
+        String::from_utf8_lossy(&r3.stderr)
+    );
+    assert!(!base_in_imports.exists());
+}

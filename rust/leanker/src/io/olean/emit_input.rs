@@ -217,9 +217,37 @@ fn same_name_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
             .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
+// Match canon against an ancestor of dest by path prefix or, on Unix,
+// by directory identity (dev, ino) so Linux bind mounts and firmlinks align.
+fn strip_same_dir<'a>(dest: &'a Path, canon: &Path) -> Option<Vec<&'a std::ffi::OsStr>> {
+    if let Ok(rel) = dest.strip_prefix(canon) {
+        return Some(rel.components().map(|c| c.as_os_str()).collect());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target = fs::metadata(canon).ok()?;
+        let (dev, ino) = (target.dev(), target.ino());
+        let mut tail = Vec::new();
+        let mut cur = dest;
+        while let Some(name) = cur.file_name() {
+            tail.push(name);
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if fs::metadata(parent).is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino) {
+                tail.reverse();
+                return Some(tail);
+            }
+            cur = parent;
+        }
+    }
+    None
+}
+
 // The destination has a canonical parent, but the file may not exist yet.
 // Combine portable case-insensitive matching with an OS-exact directory probe
-// so both case-only and Unicode-normalization aliases are rejected before write.
+// so case-only, Unicode-normalization, and bind-mount aliases reject before write.
 fn same_entry(
     probe: &mut DirAliasProbe,
     candidate: &Path,
@@ -232,10 +260,9 @@ fn same_entry(
     let mut cur = candidate.parent();
     while let Some(dir) = cur {
         if let Ok(canon) = fs::canonicalize(dir) {
-            let Ok(dest_tail) = dest.strip_prefix(&canon) else {
+            let Some(dest_parts) = strip_same_dir(dest, &canon) else {
                 return Ok(false);
             };
-            let dest_parts: Vec<_> = dest_tail.components().map(|c| c.as_os_str()).collect();
             if dest_parts.len() != tail.len() {
                 return Ok(false);
             }
@@ -246,7 +273,7 @@ fn same_entry(
             {
                 return Ok(true);
             }
-            if dest_parts.len() == 1 && probe.parent.as_deref() == Some(canon.as_path()) {
+            if dest_parts.len() == 1 {
                 return probe.aliases(dest_parts[0], tail[0]);
             }
             return Ok(false);

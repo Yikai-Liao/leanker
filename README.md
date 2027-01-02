@@ -1,8 +1,8 @@
 <h1 align="center">leanker</h1>
 
 <p align="center">
-  <strong>A <code>#![forbid(unsafe_code)]</code> Lean 4 (<code>v4.35.0</code>) proof-checking kernel in Rust.</strong><br>
-  Native proof-artifact tools and an optional dependency-light Rust contract surface.
+  <strong>A minimal <code>#![forbid(unsafe_code)]</code> Lean 4 CIC verification kernel in Rust.</strong><br>
+  A stock-Rust runtime contract surface advancing toward agent-native formal verification.
 </p>
 
 <p align="center">
@@ -12,16 +12,14 @@
 
 ## Quick start
 
-Install `lk` and `leanker` from a [native release](RELEASING.md) or run `cargo install --locked --path rust/leanker --bins` from a checkout. Then verify a proof artifact, or audit it against an independent specification:
+Install `lk` and `leanker` from a checkout with `cargo install --locked --path rust/leanker --bins`. Prebuilt archives will be available once a release is [tagged and published](RELEASING.md). Then verify a proof artifact, or audit it against an independent specification:
 
 ```sh
 lk verify --require PropId proofs/prop_id.leanker
 lk audit --against proofs/prop_id.claim.ndjson --require PropId proofs/prop_id.leanker
 ```
 
-The engine accepts Lean `.olean` modules, `.leanker` frames and NDJSON exports. Rust applications can also use the `ClaimSet` API. With `default-features = false`, only the `no_std`-capable contract and concrete-witness surface is available; it does not perform static source verification.
-
-See the [getting-started guide](docs/guide/getting-started.md) for Rust contract examples and artifact policy.
+See the [getting-started guide](docs/guide/getting-started.md) for supported artifacts, the Rust audit API, and runtime contract examples.
 
 ## Performance
 
@@ -31,7 +29,7 @@ Continuous measurements run on pull requests and `main` via [Foundry](https://gi
 
 ## Scope
 
-Leanker checks supported Lean-derived exports; it is not a Lean compiler or a substitute for reviewing the trust boundary. See the [getting-started guide](docs/guide/getting-started.md) for current API details.
+Leanker checks imported proof artifacts; it does not compile Lean source. Its Rust contracts check executions, not Rust source. See the [Rust surface and LkIR design](docs/design/rust-surface-and-lkir.md) for the verification goal and the [roadmap](ROADMAP.md) for what remains to be built.
 
 ## Learn more
 

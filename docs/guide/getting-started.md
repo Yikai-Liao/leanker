@@ -1,6 +1,6 @@
 # Getting started
 
-Install the two binaries from a [native release](../../RELEASING.md), or build them from a checkout:
+From the root of a checkout, install `lk` and `leanker` and check their versions:
 
 ```sh
 cargo install --locked --path rust/leanker --bins
@@ -24,7 +24,7 @@ The default Rust feature `engine` also exposes `leanker::ClaimSet`, `leanker::ch
 
 ## Add Rust contracts
 
-Use `default-features = false` for the dependency-free `no_std` Rust surface. The example assumes your crate depends on `leanker` and mounts its detached predicates (an empty module is sufficient for this inline-only example):
+Set `default-features = false` on your `leanker` dependency for the `no_std` surface without third-party dependencies. This example defines its predicates inline and does not need a `src/specs/mod.rs` file:
 
 ```rust
 use leanker as lk;
@@ -37,7 +37,7 @@ fn advance(x: u8) -> u8 {
 }
 ```
 
-Choose contract activation with `lk::specs!` at crate root. `lk::specs!()` mounts `src/specs/mod.rs` and runs detached contracts only in that crate's test builds; `lk::specs!(pub)` makes that module public. To run detached contracts in normal builds too, use `lk::specs!(runtime)` (or `lk::specs!(pub, runtime)`) and declare a `runtime-contracts` feature in your crate that forwards to `leanker/runtime-contracts`. Enabling the dependency feature elsewhere in the workspace does not activate test-only detached contracts.
+Choose contract activation with `lk::specs!` at crate root. `lk::specs!()` mounts `src/specs/mod.rs` in that crate's test builds; `lk::specs!(pub)` makes the test-only module public. `lk::specs!(runtime)` is shorthand for `lk::specs!(pub, runtime)`: it exports `pub mod specs`, mounts detached predicates in tests or when the crate defining the contracts enables its own `runtime-contracts` feature, and exports an empty module otherwise. For detached runtime checks, declare that local feature without forwarding it to `leanker/runtime-contracts`. Cargo feature unification can otherwise enable checks in sibling crates that use `lk::specs!(inline)`.
 
 For inline predicates, `lk::specs!(inline)` needs no `src/specs/mod.rs` and activates in tests or when `leanker/runtime-contracts` is enabled. Use `lk::specs!(inline, test)` to make inline contracts test-only even if Cargo unifies features. `lk::proofs!()` mounts `src/proofs/mod.rs` for test helpers. Use `#[lk::refines(reference_function)]` to compare a return value against a reference implementation at runtime.
 

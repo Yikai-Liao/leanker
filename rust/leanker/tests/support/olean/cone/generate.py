@@ -39,6 +39,9 @@ class Part:
         string = self.object(249, words(size, size, len(utf8)) + utf8 + b"\0")
         return self.ctor(1, prefix, string, data=words(0))
 
+    def num_name(self, value, prefix):
+        return self.ctor(2, prefix, (value << 1) | 1, data=words(0))
+
     def imports(self, module, *, import_all=False):
         # Import { module, importAll, isExported, isMeta }
         return self.array(
@@ -97,11 +100,15 @@ def main():
 
     private = Part(0x50000000)
     hidden = private.theorem(private.name("HiddenId"), signature, proof)
-    numeric_name = private.ctor(2, private.name("Numeric"), (42 << 1) | 1, data=words(0))
-    numeric = private.theorem(numeric_name, signature, proof)
     extra = private.theorem(private.name("ExtraId"), signature, proof)
+    prefix = private.name("Numeric")
+    numeric_only = private.theorem(private.num_name(42, prefix), signature, proof)
+    numeric_sibling = private.theorem(private.num_name(43, prefix), signature, proof)
+    string_sibling = private.theorem(private.name("43", prefix), signature, proof)
     private.write(
-        "ConeProvider.olean.private", empty, constants=private.array(hidden, numeric, extra)
+        "ConeProvider.olean.private",
+        empty,
+        constants=private.array(hidden, extra, numeric_only, numeric_sibling, string_sibling),
     )
 
 

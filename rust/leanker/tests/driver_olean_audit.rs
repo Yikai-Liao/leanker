@@ -433,7 +433,7 @@ fn transitive_import_all_keeps_exact_string_segment_matching() {
     // The companion's Name.num cannot satisfy the string-only requirement "Numeric.42".
     let provider = Path::new(CONE).join("ConeProvider.olean.private");
     let report = check_olean_paths(&[provider], &[], &Default::default()).unwrap();
-    assert_eq!(report.declarations, 3);
+    assert_eq!(report.declarations, 5);
 
     for required in [
         "MissingId",
@@ -450,6 +450,11 @@ fn transitive_import_all_keeps_exact_string_segment_matching() {
             "required constant missing from verified environment"
         );
     }
+
+    // Both siblings display as "Numeric.43". Neither occurs in a proof, so
+    // the string theorem is admitted only if it is selected as a root.
+    let report = check_cone(Path::new(CONE), &["PublicId", "Numeric.43"]).unwrap();
+    assert_eq!(report.declarations, 3);
 }
 
 #[test]

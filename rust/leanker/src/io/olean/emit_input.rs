@@ -4,8 +4,9 @@
 
 use super::{
     CheckedModule, DeferredValue, LoadedModule, ModBackend, ModuleDecodeCaches, bundle_parts,
-    dfs_load_module, discover_olean_roots, import_relative_path, kerr, normalize_base_olean,
-    public_summary, ser_err, validate_olean_path, verify_modules,
+    dfs_load_module, discover_olean_roots, discover_olean_roots_at, import_candidates,
+    import_relative_path, infer_module_name_from_roots, kerr, normalize_base_olean, public_summary,
+    ser_err, validate_olean_path, verify_modules,
 };
 use crate::io::import::{CheckOptions, DeferredTask, ImporterSession, export_records};
 use crate::syntax::theory::{DeclKind, WfCache};
@@ -38,7 +39,7 @@ impl ImportRoots {
 #[derive(Default)]
 pub(super) struct Imports {
     pub(super) direct: Vec<NameId>,
-    pub(super) dependencies: HashSet<String>,
+    providers: HashMap<String, PathBuf>,
     pub(super) roots: ImportRoots,
     pub(super) replay: CheckOptions,
     pub(super) inputs: HashSet<PathBuf>,
@@ -52,6 +53,7 @@ impl Imports {
         env: &mut Environment,
         direct: Vec<NameId>,
         modules: &[LoadedModule],
+        providers: HashMap<String, PathBuf>,
         paths: HashSet<PathBuf>,
         roots: ImportRoots,
         opts: &CheckOptions,
@@ -73,17 +75,89 @@ impl Imports {
         }
         Ok(Self {
             direct,
-            dependencies: modules.iter().map(|m| m.label.clone()).collect(),
+            providers,
             roots,
-            // Seed every emitted declaration, not just the user's requested subset.
-            replay: CheckOptions {
-                jobs: opts.jobs,
-                allowed_axioms: opts.allowed_axioms.clone(),
-                ..Default::default()
-            },
+            replay: replay_options(opts),
             inputs: input_paths(paths)?,
             public,
         })
+    }
+
+    // Check the first provider replay will see, including the not-yet-written output.
+    pub(super) fn destination_roots(&self, dest: &Path) -> Result<Vec<PathBuf>, KernelError> {
+        if self.providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let roots = discover_olean_roots_at([dest.to_path_buf()], &self.roots.extra);
+        let output_label = infer_module_name_from_roots(dest, &roots);
+        for (name, checked) in &self.providers {
+            let shadow = || {
+                kerr(format!(
+                    "unsupported_format: output would shadow imported module {name}"
+                ))
+            };
+            // Replay registers the output's label before searching the filesystem.
+            if output_label.as_ref() == Some(name) {
+                return Err(shadow());
+            }
+            let rel = import_relative_path(name)?;
+            let is_output = |candidate: &Path| {
+                candidate.file_name() == dest.file_name()
+                    && candidate
+                        .parent()
+                        .and_then(|p| fs::canonicalize(p).ok())
+                        .as_deref()
+                        == dest.parent()
+            };
+            let mut resolved = None;
+            for candidate in import_candidates(&roots, &rel) {
+                if is_output(&candidate) {
+                    return Err(shadow());
+                }
+                if candidate.is_file() {
+                    resolved = Some(fs::canonicalize(&candidate).map_err(|e| {
+                        kerr(format!("missing_import: {}: {e}", candidate.display()))
+                    })?);
+                    break;
+                }
+                // A dangling link ahead of the checked provider could become
+                // resolvable as soon as the output is written.
+                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_symlink())
+                    && fs::canonicalize(&candidate).is_err()
+                {
+                    return Err(kerr(format!(
+                        "unsupported_format: unresolved import link for {name}: {}",
+                        candidate.display()
+                    )));
+                }
+            }
+            let actual = resolved.ok_or_else(|| {
+                kerr(format!(
+                    "missing_import: cannot locate imported module {name} from output {}",
+                    dest.display()
+                ))
+            })?;
+            if actual == dest {
+                return Err(shadow());
+            }
+            if &actual != checked {
+                return Err(kerr(format!(
+                    "unsupported_format: import provider mismatch for {name}: checked {}, but output resolves to {}",
+                    checked.display(),
+                    actual.display()
+                )));
+            }
+        }
+        Ok(roots)
+    }
+}
+
+fn replay_options(opts: &CheckOptions) -> CheckOptions {
+    CheckOptions {
+        jobs: opts.jobs,
+        allowed_axioms: opts.allowed_axioms.clone(),
+        required_constants: opts.required_constants.clone(),
+        ..Default::default()
     }
 }
 
@@ -95,17 +169,14 @@ pub(super) fn verified_base(
 ) -> Result<CheckedModule, KernelError> {
     let mut direct = HashSet::new();
     let mut visited = HashSet::new();
-    let mut names = HashSet::new();
+    let mut providers = HashMap::new();
     let mut modules = Vec::new();
     for name in imports {
         if !direct.insert(name) {
             return Err(kerr(format!("unsupported_format: duplicate import {name}")));
         }
         let rel = import_relative_path(name)?;
-        let path = roots
-            .resolved
-            .iter()
-            .map(|root| root.join(&rel))
+        let path = import_candidates(&roots.resolved, &rel)
             .find(|p| p.is_file())
             .ok_or_else(|| {
                 kerr(format!(
@@ -118,7 +189,7 @@ pub(super) fn verified_base(
             &roots.resolved,
             &mut HashSet::new(),
             &mut visited,
-            &mut names,
+            &mut providers,
             &mut modules,
         )?;
     }
@@ -129,7 +200,15 @@ pub(super) fn verified_base(
         .iter()
         .map(|s| intern_dotted_name(&mut verified.env.names, s))
         .collect();
-    let imports = Imports::new(&mut verified.env, direct, &modules, visited, roots, opts)?;
+    let imports = Imports::new(
+        &mut verified.env,
+        direct,
+        &modules,
+        providers,
+        visited,
+        roots,
+        opts,
+    )?;
     CheckedModule::from_checked(
         verified.env,
         None,
@@ -160,7 +239,7 @@ pub(super) fn ndjson(
     check_mutual_lists(records)?;
     let est = (records.len() / 56).clamp(64, 64_000_000);
     let mut reader = ImporterSession::start(syntax.filter(|_| base.is_none()), est, est * 2);
-    let imports = if let Some(base) = base {
+    let mut imports = if let Some(base) = base {
         let (env, imports, binders) = base.into_base();
         reader.binders = Some(binders);
         reader.env = env;
@@ -173,6 +252,7 @@ pub(super) fn ndjson(
         reader.binders = Some(Default::default());
         Imports::default()
     };
+    imports.replay = replay_options(opts);
     let start_order = reader.env.len() as u32;
     let t_total = Instant::now();
     let mut deferred = Vec::new();
@@ -290,13 +370,14 @@ fn binary(
     let roots = ImportRoots::new(std::slice::from_ref(&path), roots);
     let mut modules = Vec::new();
     let mut visited = HashSet::new();
+    let mut providers = HashMap::new();
     dfs_load_module(
         &path,
         None,
         &roots.resolved,
         &mut HashSet::new(),
         &mut visited,
-        &mut HashSet::new(),
+        &mut providers,
         &mut modules,
     )?;
     let last = modules
@@ -370,7 +451,15 @@ fn binary(
             bodies.insert(d.name, decoder.expr(value_ptr)?);
         }
     }
-    let imports = Imports::new(&mut env, direct, &modules[..root_idx], visited, roots, opts)?;
+    let imports = Imports::new(
+        &mut env,
+        direct,
+        &modules[..root_idx],
+        providers,
+        visited,
+        roots,
+        opts,
+    )?;
     CheckedModule::from_checked(
         env,
         Some(start_order),

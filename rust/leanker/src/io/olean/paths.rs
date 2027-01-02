@@ -109,6 +109,17 @@ pub(crate) fn push_unique_dir(roots: &mut Vec<PathBuf>, dir: PathBuf) {
 }
 
 pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let locations = paths
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+    discover_olean_roots_at(locations, extra_roots)
+}
+
+// The exporter supplies the final location, not the target of any old symlink.
+pub(super) fn discover_olean_roots_at(
+    locations: impl IntoIterator<Item = PathBuf>,
+    extra_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for r in extra_roots {
         push_unique_dir(&mut roots, r.clone());
@@ -118,9 +129,8 @@ pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -
             push_unique_dir(&mut roots, r);
         }
     }
-    for p in paths {
-        let abs = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        for (depth, anc) in abs.ancestors().skip(1).enumerate() {
+    for path in locations {
+        for (depth, anc) in path.ancestors().skip(1).enumerate() {
             if depth < 6 {
                 push_unique_dir(&mut roots, anc.to_path_buf());
             }
@@ -186,6 +196,13 @@ pub(super) fn import_relative_path(name: &str) -> Result<PathBuf, KernelError> {
     Ok(rel.with_extension("olean"))
 }
 
+pub(super) fn import_candidates<'a>(
+    roots: &'a [PathBuf],
+    relative: &'a Path,
+) -> impl Iterator<Item = PathBuf> + 'a {
+    roots.iter().map(move |root| root.join(relative))
+}
+
 pub(crate) fn module_rel_path(
     label: &str,
     arch: &OleanArchive<'_>,
@@ -248,16 +265,20 @@ pub(crate) fn dfs_load_module(
     roots: &[PathBuf],
     in_stack: &mut HashSet<PathBuf>,
     visited_paths: &mut HashSet<PathBuf>,
-    visited_names: &mut HashSet<String>,
+    providers: &mut HashMap<String, PathBuf>,
     out: &mut Vec<LoadedModule>,
 ) -> Result<(), KernelError> {
-    let canon = fs::canonicalize(base_olean).unwrap_or_else(|_| base_olean.to_path_buf());
-    if visited_paths.contains(&canon) {
+    if let Some(ref name) = opt_mod_name
+        && providers.contains_key(name)
+    {
         return Ok(());
     }
-    if let Some(ref mn) = opt_mod_name
-        && visited_names.contains(mn)
-    {
+    let canon = fs::canonicalize(base_olean)
+        .map_err(|e| kerr(format!("missing_import: {}: {e}", base_olean.display())))?;
+    if visited_paths.contains(&canon) {
+        if let Some(name) = opt_mod_name {
+            providers.insert(name, canon);
+        }
         return Ok(());
     }
     if !in_stack.insert(canon.clone()) {
@@ -267,6 +288,7 @@ pub(crate) fn dfs_load_module(
         )));
     }
     let label = opt_mod_name
+        .clone()
         .or_else(|| infer_module_name_from_roots(&canon, roots))
         .unwrap_or_else(|| canon.display().to_string());
     let parts = read_olean_bundle(&canon)?;
@@ -289,14 +311,10 @@ pub(crate) fn dfs_load_module(
         list
     };
     for (imp_name, rel_path) in imports {
-        if visited_names.contains(&imp_name) {
+        if providers.contains_key(&imp_name) {
             continue;
         }
-        let Some(found) = roots
-            .iter()
-            .map(|r| r.join(&rel_path))
-            .find(|cand| cand.is_file())
-        else {
+        let Some(found) = import_candidates(roots, &rel_path).find(|p| p.is_file()) else {
             return Err(kerr(format!(
                 "cannot locate imported module `{imp_name}` (`{}`) required by `{label}`; pass --olean-root <DIR> or set LEAN_PATH",
                 rel_path.display()
@@ -308,13 +326,15 @@ pub(crate) fn dfs_load_module(
             roots,
             in_stack,
             visited_paths,
-            visited_names,
+            providers,
             out,
         )?;
     }
     in_stack.remove(&canon);
+    if let Some(name) = opt_mod_name {
+        providers.insert(name, canon.clone());
+    }
     visited_paths.insert(canon);
-    visited_names.insert(label.clone());
     out.push(LoadedModule {
         label,
         parts,

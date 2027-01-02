@@ -67,6 +67,7 @@ pub(super) fn verify_olean_cone<'a>(
 
     let mut root_mids = Vec::new();
     for source in sources {
+        let seed_all = matches!(source, ConeSource::Emitted(_));
         let mid = match source {
             ConeSource::File(p) => {
                 let canon = fs::canonicalize(&p)
@@ -77,15 +78,20 @@ pub(super) fn verify_olean_cone<'a>(
             }
             ConeSource::Emitted(_) => cb.register_slot(source, "<emitted/olean>".into()),
         };
-        root_mids.push(mid);
+        root_mids.push((mid, seed_all));
     }
 
-    cb.ensure_public_indexed(root_mids.clone(), workers, &rt)?;
+    cb.ensure_public_indexed(
+        root_mids.iter().map(|&(mid, _)| mid).collect(),
+        workers,
+        &rt,
+    )?;
 
     let mut worklist: VecDeque<(usize, u32)> = VecDeque::new();
-    for &rmid in &root_mids {
+    for &(rmid, seed_all) in &root_mids {
         cb.activate_module(rmid, true, workers, &rt)?;
-        if opts.required_constants.is_empty() {
+        // Export checks every emitted body as well as the user's required constants.
+        if seed_all || opts.required_constants.is_empty() {
             let act = cb.slots[rmid].active.as_mut().expect("root active");
             for gid in 0..act.groups.len() {
                 if !act.group_expanded[gid] {
@@ -96,7 +102,7 @@ pub(super) fn verify_olean_cone<'a>(
         }
     }
 
-    let anchor_mid = root_mids.last().copied().unwrap_or(0);
+    let anchor_mid = root_mids.last().map_or(0, |&(mid, _)| mid);
     let mut pending: Vec<_> = opts.required_constants.iter().collect();
     loop {
         // Activating modules can index import-all companions. Even an interned name
@@ -123,7 +129,7 @@ pub(super) fn verify_olean_cone<'a>(
     let mut in_stack = HashSet::new();
     let mut visited = vec![false; cb.slots.len()];
     let mut active_order = Vec::new();
-    for &rmid in &root_mids {
+    for &(rmid, _) in &root_mids {
         topo_collect_active(
             rmid,
             &cb.slots,
@@ -315,8 +321,8 @@ pub(crate) fn load_olean_paths(
         return verify_olean_cone(norm_paths.into_iter().map(ConeSource::File), &roots, opts);
     }
 
-    let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =
-        (HashSet::new(), HashSet::new(), HashSet::new(), Vec::new());
+    let (mut in_stack, mut visited_paths, mut providers, mut modules) =
+        (HashSet::new(), HashSet::new(), HashMap::new(), Vec::new());
     for p in &norm_paths {
         let inferred = fs::canonicalize(p)
             .ok()
@@ -327,7 +333,7 @@ pub(crate) fn load_olean_paths(
             &roots,
             &mut in_stack,
             &mut visited_paths,
-            &mut visited_names,
+            &mut providers,
             &mut modules,
         )?;
     }

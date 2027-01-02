@@ -202,12 +202,7 @@ impl<'a> ConeBuilder<'a> {
         if let Some(&mid) = self.name_to_mid.get(&imp_name) {
             return Ok(mid);
         }
-        let Some(found) = self
-            .roots
-            .iter()
-            .map(|r| r.join(rel_path))
-            .find(|cand| cand.is_file())
-        else {
+        let Some(found) = import_candidates(&self.roots, rel_path).find(|p| p.is_file()) else {
             return Err(kerr(format!(
                 "cannot locate imported module `{imp_name}` (`{}`) required by `{req_by}`; pass --olean-root <DIR> or set LEAN_PATH",
                 rel_path.display()

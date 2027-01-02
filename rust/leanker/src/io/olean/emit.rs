@@ -529,31 +529,47 @@ impl Default for OleanEmitOptions {
 
 /// Emits a single proof-only Lean 4 v2 region, or fails without returning any bytes.
 /// Imported modules must remain available for proof replay during emission.
+/// Required constants must replay as public, safe non-axioms.
 /// Lean compiler IR and environment extensions are not part of this format boundary.
 pub fn emit_olean_module(
     module: &CheckedModule,
     opts: &OleanEmitOptions,
+) -> Result<Vec<u8>, KernelError> {
+    emit_with_roots(module, opts, &module.imports.roots.resolved)
+}
+
+fn emit_with_roots(
+    module: &CheckedModule,
+    opts: &OleanEmitOptions,
+    roots: &[PathBuf],
 ) -> Result<Vec<u8>, KernelError> {
     let bytes = emit_wire::encode(module, opts)?;
     flexser::validate(&bytes, flexser::Format::Olean)
         .map_err(|e| super::ser_err("emitted .olean", e))?;
     // Full-graph admission sees private bodies even when a reachable proof
     // cannot resolve them on replay. Check the actual encoded references.
+    let replay = &module.imports.replay;
     if !module.imports().is_empty() {
-        super::verify_olean_cone(
-            [super::ConeSource::Emitted(&bytes)],
-            &module.imports.roots.resolved,
-            &module.imports.replay,
-        )?;
-    }
-    // The in-memory prelude is not a Lean import. Never publish a fragment
-    // whose omitted prelude dependencies make standalone replay impossible.
-    if module.start_order != 0 && module.imports().is_empty() {
-        super::load_olean_bytes(&bytes, &CheckOptions::default(), None)
+        // A private dependency may be loaded to check a public proof, but it
+        // cannot itself satisfy a requirement on the public output.
+        for required in &replay.required_constants {
+            if let Some(id) = syntax::lookup_policy_name(&module.env.names, required)
+                && module.check_reference(id).is_err()
+            {
+                return Err(KernelError::new(
+                    Some(required.clone()),
+                    "required constant missing from public output",
+                ));
+            }
+        }
+        super::verify_olean_cone([super::ConeSource::Emitted(&bytes)], roots, replay)?;
+    } else if module.start_order != 0 || !replay.required_constants.is_empty() {
+        // The in-memory prelude is not a Lean import. Replay without it.
+        super::load_olean_bytes(&bytes, replay, None)
             .and_then(|mut verified| validate_quotients(&mut verified.env))
             .map_err(|e| {
                 kerr(format!(
-                    "unsupported_format: module requires a verified binary base: {e}"
+                    "unsupported_format: standalone output did not replay: {e}"
                 ))
             })?;
     }
@@ -571,6 +587,7 @@ pub(crate) fn validate_olean_output(path: &Path) -> Result<(), KernelError> {
 }
 
 /// Serializes and validates the complete region before atomically replacing `path`.
+/// Replay must resolve every import to the same file that source checking used.
 /// Kernel, format, and filesystem failures do not leave a partial destination.
 pub fn write_olean_path(
     path: &Path,
@@ -597,8 +614,9 @@ pub fn write_olean_path(
     let dest = fs::canonicalize(parent)
         .map_err(|e| kerr(format!("engine_internal: resolving output directory: {e}")))?
         .join(file_name);
+    let roots = module.imports.destination_roots(&dest)?;
     check_destination(&dest, module)?;
-    let bytes = emit_olean_module(module, opts)?;
+    let bytes = emit_with_roots(module, opts, &roots)?;
     let mut temp = None;
     for _ in 0..32 {
         let candidate = parent.join(format!(
@@ -643,46 +661,7 @@ pub fn write_olean_path(
     Ok(())
 }
 
-fn check_import_paths(dest: &Path, imports: &emit_input::Imports) -> Result<(), KernelError> {
-    if imports.dependencies.is_empty() {
-        return Ok(());
-    }
-    let roots = super::discover_olean_roots(&[dest.to_path_buf()], &imports.roots.extra);
-    for name in &imports.dependencies {
-        // Replay registers the inferred root label before searching the filesystem.
-        let shadow = || {
-            kerr(format!(
-                "unsupported_format: output would shadow imported module {name}"
-            ))
-        };
-        if dest.file_stem().is_some_and(|stem| stem == name.as_str()) {
-            return Err(shadow());
-        }
-        let rel = super::import_relative_path(name)?;
-        if rel.file_name() != dest.file_name() {
-            continue;
-        }
-        for root in &roots {
-            let candidate = root.join(&rel);
-            // The output need not exist yet, and a root may contain symlinks.
-            if candidate
-                .parent()
-                .and_then(|p| fs::canonicalize(p).ok())
-                .as_deref()
-                == dest.parent()
-            {
-                return Err(shadow());
-            }
-            if candidate.is_file() {
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
 fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelError> {
-    check_import_paths(path, &module.imports)?;
     for suffix in [".server", ".private"] {
         let part = super::sibling_part(path, suffix);
         match fs::symlink_metadata(&part) {

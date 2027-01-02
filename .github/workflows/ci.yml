@@ -8,9 +8,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  checks: write
-  pull-requests: write
+  contents: read
 
 jobs:
   changes:
@@ -18,7 +16,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: filter
@@ -26,26 +24,26 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" != "pull_request" ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|proofs/|Cargo\.|policy\.toml|\.github/workflows/)'; then
+          elif git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -Eq '^(rust/|bench/|proofs/|Cargo\.|policy\.toml|package\.json|governance/|scripts/|\.github/workflows/)'; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
           fi
 
   governance:
-    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/governance.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
 
   test:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .
           key: ci-test-ubuntu-24.04
@@ -60,15 +58,221 @@ jobs:
   pr-benchmarks:
     if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
     needs: [changes, governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    uses: Yikai-Liao/foundry/.github/workflows/pr-benchmarks.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
+
+  publish-pr-benchmarks:
+    if: >-
+      always() && !cancelled() &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.changes.outputs.rust == 'true' &&
+      needs.governance.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.pr-benchmarks.result != 'skipped'
+    needs: [changes, governance, test, pr-benchmarks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: Yikai-Liao/foundry/.github/actions/setup-foundry@7b22cd183276c9f847f17928c7e8ec4f2e633901
+        with:
+          foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
+          with-bun: "false"
+      - name: Derive deterministic lane keys
+        id: lane
+        run: |
+          python3 - << 'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json
+          key_tuple = ("", "rust", "", "")
+          auto_digest = hashlib.sha256(json.dumps(("rust", "", "")).encode("utf-8")).hexdigest()[:8]
+          digest = hashlib.sha256(json.dumps(key_tuple).encode("utf-8")).hexdigest()[:8]
+          print(f"label=auto:rust#{auto_digest}")
+          print(f"slug=rust-{digest}")
+          PY
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ${{ steps.lane.outputs.slug }}-prepared-revisions-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/prepared-all
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ${{ steps.lane.outputs.slug }}-prep-${{ github.run_id }}-*-paired-shard-*-attempt-*
+          path: ${{ runner.temp }}/shards
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: "*pr-benchmark-report-${{ github.run_id }}-*"
+          path: ${{ runner.temp }}/reports
+      - name: Publish Check Run, SVGs & PR report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          BENCH_RES: ${{ needs.pr-benchmarks.result }}
+          LANE_SLUG: ${{ steps.lane.outputs.slug }}
+          FOUNDRY_BENCH_LANE: ${{ steps.lane.outputs.label }}
+        run: |
+          python3 - << 'PY'
+          import json, os, re, shutil, subprocess, sys, urllib.request
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          slug = os.environ["LANE_SLUG"]
+          run_id = os.environ["RUN_ID"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+          pr_num = os.environ["PR_NUMBER"]
+          head_sha = os.environ["HEAD_SHA"]
+          bench_res = os.environ["BENCH_RES"]
+          out_dir = str(tmp / "published-report")
+
+          def latest_bench_attempt():
+              api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              repo = os.environ["GITHUB_REPOSITORY"]
+              token = os.environ["GITHUB_TOKEN"]
+              best = None
+              page = 1
+              max_attempt = int(run_attempt)
+              while True:
+                  url = f"{api}/repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100&page={page}"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      jobs = json.loads(resp.read().decode("utf-8")).get("jobs", [])
+                  for job in jobs:
+                      if str(job.get("name", "")).startswith("pr-benchmarks /"):
+                          att = int(job.get("run_attempt", 0))
+                          if 0 < att <= max_attempt and (best is None or att > best):
+                              best = att
+                  if len(jobs) < 100:
+                      break
+                  page += 1
+              return best
+
+          def latest_by_attempt(root: Path, regex: str):
+              if not root.is_dir():
+                  return None
+              pat = re.compile(regex)
+              best = None
+              for child in root.iterdir():
+                  m = pat.match(child.name)
+                  if m and child.is_dir():
+                      att = int(m.group(1))
+                      if best is None or att > best[0]:
+                          best = (att, child)
+              return best
+
+          try:
+              bench_attempt = latest_bench_attempt()
+          except Exception as exc:
+              print(f"Failed to query latest pr-benchmarks attempt: {exc}", file=sys.stderr)
+              bench_attempt = None
+
+          rep = latest_by_attempt(
+              tmp / "reports",
+              rf"^(?:{re.escape(slug)}-)?pr-benchmark-report-{re.escape(run_id)}-(\d+)$",
+          )
+          verdict = None
+          if (
+              bench_attempt is not None
+              and rep is not None
+              and rep[0] == bench_attempt
+              and (rep[1] / "verdict.json").is_file()
+          ):
+              verdict = json.loads((rep[1] / "verdict.json").read_text()).get("verdict")
+
+          if bench_res == "success" and verdict == "no-baseline":
+              rc = subprocess.run(
+                  [
+                      "foundry", "continuous", "publish-pr",
+                      "--no-baseline",
+                      "--project", "leanker",
+                      "--out", out_dir,
+                      "--pr", pr_num,
+                      "--sha", head_sha,
+                      "--publish",
+                  ]
+              ).returncode
+              sys.exit(rc)
+
+          can_publish_measured = (
+              (bench_res == "success" and verdict == "pass")
+              or (bench_res != "success" and verdict == "regression")
+          )
+          prep = latest_by_attempt(
+              tmp / "prepared-all",
+              rf"^{re.escape(slug)}-prepared-revisions-{re.escape(run_id)}-(\d+)$",
+          )
+          shards_root = tmp / "shards"
+          if (
+              can_publish_measured
+              and rep is not None
+              and prep is not None
+              and rep[0] >= prep[0]
+              and (prep[1] / "prepared.json").is_file()
+          ):
+              prep_att, prep_dir = prep
+              shard_prefix = f"{slug}-prep-{run_id}-{prep_att}-"
+              expected = int(json.loads((prep_dir / "prepared.json").read_text())["shardCount"])
+              slot_pat = re.compile(rf"^{re.escape(shard_prefix)}paired-shard-(\d+)-attempt-(\d+)$")
+              selected_dir = tmp / "selected-shards"
+              shutil.rmtree(selected_dir, ignore_errors=True)
+              selected_dir.mkdir(parents=True, exist_ok=True)
+              slots = set()
+              if shards_root.is_dir():
+                  for child in shards_root.iterdir():
+                      m = slot_pat.match(child.name)
+                      if m and child.is_dir():
+                          slots.add(m.group(1))
+                          shutil.move(str(child), str(selected_dir / child.name))
+              if expected > 0 and len(slots) >= expected:
+                  env = dict(os.environ, FOUNDRY_SHARD_PREFIX=shard_prefix)
+                  rc = subprocess.run(
+                      [
+                          "foundry", "continuous", "publish-pr",
+                          "--prepared", str(prep_dir),
+                          "--shards", str(selected_dir),
+                          "--out", out_dir,
+                          "--pr", pr_num,
+                          "--sha", head_sha,
+                          "--publish",
+                      ],
+                      env=env,
+                  ).returncode
+                  sys.exit(rc)
+
+          subprocess.run(
+              [
+                  "foundry", "continuous", "publish-pr",
+                  "--inconclusive",
+                  "--project", "leanker",
+                  "--out", out_dir,
+                  "--pr", pr_num,
+                  "--sha", head_sha,
+                  "--publish",
+              ]
+          )
+          sys.exit(1)
+          PY
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [governance, test]
-    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@acaf981d66fa571a19eafc53df8b1619063279ec
+    permissions:
+      contents: write
+    uses: Yikai-Liao/foundry/.github/workflows/main-benchmarks.yml@7b22cd183276c9f847f17928c7e8ec4f2e633901
     with:
       language: rust
-      foundry-ref: acaf981d66fa571a19eafc53df8b1619063279ec
+      foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901

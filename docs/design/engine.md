@@ -18,7 +18,7 @@ All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.r
 
 ## Paradigm P3 migration
 
-The target uses value handles, passive lifetime-free stores, and module free functions over explicit disjoint borrows. Soundness TCB targets are at most 5,400 production SLOC, split across syntax (1,800), reduction (1,700), and checking (1,900). The counting authority and file budgets belong to `policy.toml`.
+The target uses value handles, passive lifetime-free stores, and module free functions over explicit disjoint borrows. The earlier 5,400-SLOC paper target is retired; the counting authority and active file budgets belong to `policy.toml`, with two-tier per-module budgets (`core_tcb` and `s3_subsystems`) planned in [the roadmap](../../ROADMAP.md#permanent-hard-ci-gates).
 
 The b8 and b9 boundaries currently cover selected foundational modules within syntax/, nbe/, and check/. `[code.legacy].globs` explicitly inventories the remaining stateful compatibility modules observed to violate these rules during the refactor phase. The S0..S2 migration owns this inventory. Each entry exits when its implementation satisfies b8/b9 and passes boundary checks and existing regression tests. Frontend firewalls, safe checked admission, file budgets, and the independent out-of-line test rule continue to apply throughout migration. Merged Foundry lifecycle governance supports this refactor-phase schema. S3 has per-file caps and explicit legacy ratchets, with no enforced aggregate ceiling. Production accounting excludes proof fixtures, Rust examples, and out-of-line Rust tests. Production code outside the core strata remains visible as uncounted production LOC. No open/ subsystem currently exists.
 

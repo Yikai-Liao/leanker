@@ -3,23 +3,11 @@
 //! Zero-dependency Rust std-only worker SDK speaking `benchkit.ipc.v1`.
 
 use std::collections::BTreeMap;
-#[allow(unused_imports)]
-pub use std::hint::black_box;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Instant;
 
-#[allow(dead_code, reason = "SDK hash helper available to benchmark workers")]
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
-pub struct VerifyResult {
+pub(crate) struct VerifyResult {
     pub ok: bool,
     pub digest: u64,
     pub aux: BTreeMap<String, f64>,
@@ -27,21 +15,22 @@ pub struct VerifyResult {
     pub error: String,
 }
 
-pub trait Kernel {
+pub(crate) trait Kernel {
     fn restore(&mut self, _batch: usize) {}
     fn run_batch(&mut self, batch: usize);
     fn verify(&mut self, batch: usize) -> VerifyResult;
 }
 
-pub struct CaseDef {
+type Prepare = dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>;
+
+pub(crate) struct CaseDef {
     pub id: String,
     pub operation: String,
     pub axes: BTreeMap<String, String>,
     pub work_units: u64,
     pub unit: String,
     pub columns: Vec<String>,
-    #[allow(clippy::type_complexity)]
-    pub prepare: Box<dyn Fn(&str, u64) -> Result<Box<dyn Kernel>, String>>,
+    pub prepare: Box<Prepare>,
 }
 
 #[derive(Clone)]
@@ -190,7 +179,7 @@ fn req_u64(m: &BTreeMap<String, JsonVal>, key: &str, default: Option<u64>) -> Re
     }
 }
 
-pub fn run_cli(cases: &[CaseDef], compiler: &str, flags: &str) -> i32 {
+pub(crate) fn run_cli(cases: &[CaseDef], compiler: &str, flags: &str) -> i32 {
     let worker = std::env::args().any(|a| a == "--worker");
     if !worker {
         for c in cases {

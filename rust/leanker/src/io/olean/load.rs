@@ -91,7 +91,12 @@ pub(crate) fn verify_olean_cone(
 
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
     for req in &opts.required_constants {
-        let req_nid = intern_dotted_name(&mut cb.env.names, req);
+        let req_nid = crate::syntax::lookup_policy_name(&cb.env.names, req).ok_or_else(|| {
+            KernelError::new(
+                Some(req.clone()),
+                "required constant missing from .olean index",
+            )
+        })?;
         cb.request_const(req_nid, anchor_mid, &mut worklist, workers, &rt)?;
     }
 

@@ -120,7 +120,7 @@ pub(crate) fn prune_deferred_cone(
 ) {
     let mut seeds = Vec::with_capacity(required.len());
     for req in required {
-        let Some(nid) = lookup_dotted_name(&env.names, req) else {
+        let Some(nid) = lookup_policy_name(&env.names, req) else {
             return;
         };
         if env.get(nid).is_none() {

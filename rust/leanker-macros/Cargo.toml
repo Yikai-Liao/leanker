@@ -12,8 +12,5 @@ authors.workspace = true
 [lib]
 proc-macro = true
 
-[features]
-runtime-contracts = []
-
 [lints]
 workspace = true

@@ -30,8 +30,7 @@ use crate::syntax::theory::{
 use crate::syntax::{
     LEVEL_ZERO, LevelId, NameId, NameView, NatLit, format_name, intern_level_imax,
     intern_level_max, intern_level_param, intern_level_succ, intern_name_num, intern_name_str,
-    level_has_param, lookup_dotted_name, lookup_name_str, lookup_policy_name, name_view,
-    parse_decimal_nat,
+    level_has_param, lookup_name_str, lookup_policy_name, name_view, parse_decimal_nat,
 };
 
 mod options;

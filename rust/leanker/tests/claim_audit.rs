@@ -125,6 +125,39 @@ fn policy_names_do_not_collapse_distinct_lean_names() {
 }
 
 #[test]
+fn numeric_sibling_cannot_hide_a_forged_required_theorem() {
+    let opts = CheckOptions {
+        required_constants: vec!["Math.1".into()],
+        ..policy()
+    };
+    // Type 9 is ∀ P : Prop, P. Only the string-segment name is a policy goal.
+    let terms = format!(
+        r#"{TERMS}{{"in":3,"str":{{"pre":0,"str":"Math"}}}}
+{{"in":4,"str":{{"pre":3,"str":"1"}}}}
+{{"in":5,"num":{{"pre":3,"i":1}}}}
+{{"ie":9,"forallE":{{"name":0,"type":0,"body":1,"binderInfo":"default"}}}}
+"#
+    );
+    let reference = format!(r#"{terms}{{"axiom":{{"name":4,"type":9}}}}"#);
+    let claims = ClaimSet::from_bytes(reference.as_bytes(), &opts).unwrap();
+    let forged = format!(
+        r#"{terms}{{"thm":{{"name":5,"type":4,"value":6}}}}
+{{"thm":{{"name":4,"type":9,"value":0}}}}"#
+    );
+    for result in [
+        check_ndjson(forged.as_bytes(), &opts),
+        claims.check_bytes(forged.as_bytes()),
+    ] {
+        let error = result.unwrap_err();
+        assert_eq!(error.decl.as_deref(), Some("Math.1"));
+        assert!(
+            error.message.contains("body type does not match"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn claim_audit_pins_exact_policy_name_and_ignores_numeric_sibling() {
     let ab_names = r#"{"in":1,"str":{"pre":0,"str":"A"}}
 {"in":2,"str":{"pre":1,"str":"B"}}

@@ -54,6 +54,42 @@ fn checked_admission_accepts_axiom_definition_and_theorem() {
 }
 
 #[test]
+fn checked_admission_rejects_bodyless_opaque() {
+    let mut env = Environment::new();
+    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+    let p = env.exprs.mk_bvar(0);
+    let impossible = env.exprs.mk_pi(0, BinderInfo::Default, prop, p);
+    let name = named(&mut env, "unproved");
+    assert!(add_decl_checked(&mut env, info(name, impossible, DeclKind::Opaque)).is_err());
+    assert!(env.get(name).is_none());
+}
+
+#[test]
+fn well_formedness_rejects_free_variables_even_with_cached_summaries() {
+    let mut env = Environment::new();
+    let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);
+    let free = env.exprs.mk_fvar(0);
+    let nested = env.exprs.mk_pi(0, BinderInfo::Default, prop, free);
+    let mut cache = leanker::syntax::theory::WfCache::new();
+    env.sync_wf_cache(&mut cache);
+    for expr in [free, nested] {
+        assert!(env.check_expr_wf(expr, &[], Safety::Safe).is_err());
+        assert!(
+            env.check_expr_wf_monotonic(expr, &[], Safety::Safe, u32::MAX, &[], &mut cache)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn well_formedness_rejects_out_of_bounds_expression_ids() {
+    let env = Environment::new();
+    for invalid in [env.exprs.len() as u32, u32::MAX] {
+        assert!(env.check_expr_wf(invalid, &[], Safety::Safe).is_err());
+    }
+}
+
+#[test]
 fn checked_admission_rejects_invalid_declarations_and_theorems() {
     let mut env = Environment::new();
     let prop = env.exprs.mk_sort(&env.levels, LEVEL_ZERO);

@@ -7,6 +7,7 @@ use leanker::{BinderInfo, Environment, add_theorem_checked};
 
 mod support {
     pub(crate) mod comm_ring;
+    pub(crate) mod linarith;
     pub(crate) mod omega;
 }
 
@@ -552,4 +553,117 @@ fn cat5_nested_dirty_checkpoint_traps_deterministically() {
     let _base = env.checkpoint();
     admit(&mut env, "Dirty", truth, intro, &[]);
     let _dirty = env.checkpoint();
+}
+
+#[test]
+fn linarith_prefix_checks_the_order_instance_and_certifies_shared_sums() {
+    use leanker::syntax::LEVEL_ZERO;
+    let mut env = leanker::io::prelude::build_core_prelude().unwrap();
+    let nat = constant(&mut env, "Nat", &[]);
+    let add = constant(&mut env, "Nat.add", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let one = env.exprs.intern_nat(NatLit::Small(1));
+    let inst_ty = support::linarith::declare_local_order_type(&mut env, nat);
+    let projection = constant(&mut env, "LE.le", &[]);
+    let inst = env.exprs.mk_bvar(0);
+    let local = app(&mut env, projection, nat, inst);
+    let x = env.exprs.mk_bvar(1);
+    let mut sum = x;
+    for depth in 1..=30 {
+        sum = app(&mut env, add, sum, sum);
+        if depth != 1 && depth != 30 {
+            continue;
+        }
+        for (hyp_le, goal_le) in [(local, le), (le, local), (le, le)] {
+            let hyp = app(&mut env, hyp_le, sum, one);
+            let goal = app(&mut env, goal_le, x, one);
+            let goal = env.exprs.lift_loose_bvars(goal, 0, 1);
+            let h = HypEntry {
+                name: None,
+                expr: env.exprs.mk_bvar(0),
+                ty: env.exprs.lift_loose_bvars(hyp, 0, 1),
+            };
+            let domains = [nat, inst_ty, hyp];
+            let result = env.with_scoped_tc(|tc| {
+                tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+                for domain in domains {
+                    let ty = tc.open_bvars(domain);
+                    tc.ensure_sort_open(ty).unwrap();
+                    tc.push_binder_open(ty, None);
+                }
+                let target = tc.open_bvars(goal);
+                assert_eq!(tc.ensure_sort_open(target).unwrap(), LEVEL_ZERO);
+                prove_linarith(tc, goal, &[h])
+            });
+            if hyp_le == local || goal_le == local {
+                assert!(result.is_err(), "unexpected certificate: {result:?}");
+            } else {
+                admit(
+                    &mut env,
+                    &format!("Prefix{depth}"),
+                    goal,
+                    result.unwrap(),
+                    &domains,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn linarith_rejects_overflowing_constants_and_coefficients() {
+    let mut env = support::omega::build_algebraic_test_env();
+    let nat = constant(&mut env, "Nat", &[]);
+    let mul = constant(&mut env, "Nat.mul", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let max = env.exprs.intern_nat(NatLit::Small(u64::MAX));
+    let x = env.exprs.mk_bvar(0);
+    let scaled = app(&mut env, mul, max, x);
+    for rhs in [max, scaled] {
+        let product = app(&mut env, mul, max, rhs);
+        let goal = app(&mut env, le, product, x);
+        env.with_scoped_tc(|tc| {
+            tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+            tc.push_binder_open(nat, None);
+            let err = prove_linarith(tc, goal, &[]).unwrap_err();
+            assert!(err.message.contains("overflow"), "{err}");
+        });
+    }
+}
+
+#[test]
+fn linarith_checks_shared_and_deep_hypotheses_before_search() {
+    let mut env = support::omega::build_algebraic_test_env();
+    let nat = constant(&mut env, "Nat", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let x = env.exprs.mk_bvar(0);
+    let add = constant(&mut env, "Nat.add", &[]);
+    let mut doubled = x;
+    for _ in 0..127 {
+        doubled = app(&mut env, add, doubled, doubled);
+    }
+    let mut deep = doubled;
+    for _ in 0..10_000 {
+        deep = app(&mut env, add, deep, x);
+    }
+    for product in [doubled, deep] {
+        // Harvest before solving a trivial goal so even the deep case
+        // exercises linearization rather than conversion of the goal.
+        let hypothesis = app(&mut env, le, product, x);
+        let goal = app(&mut env, le, x, x);
+        env.with_scoped_tc(|tc| {
+            tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+            tc.push_binder_open(nat, None);
+            let ty = tc.open_bvars(hypothesis);
+            let (_, expr) = tc.push_binder_open(ty, None);
+            let goal = tc.tc.exprs.lift_loose_bvars(goal, 0, 1);
+            let h = HypEntry {
+                name: None,
+                expr: tc.close_to_bvars(expr),
+                ty: tc.close_to_bvars(ty),
+            };
+            let err = prove_linarith(tc, goal, &[h]).unwrap_err();
+            assert!(err.message.contains("overflow"), "{err}");
+        });
+    }
 }

@@ -8,7 +8,7 @@
 use leanker::induct::{RawCtor, RawIndType, declare_inductive};
 use leanker::{BinderInfo, ConstantInfo, DeclKind, Environment, Safety};
 
-fn add_axiom(env: &mut Environment, dotted: &str, lparams: Vec<u32>, ty: u32) {
+pub(super) fn add_axiom(env: &mut Environment, dotted: &str, lparams: Vec<u32>, ty: u32) {
     let id = leanker::syntax::intern_dotted_name(&mut env.names, dotted);
     leanker::add_decl_checked(
         env,

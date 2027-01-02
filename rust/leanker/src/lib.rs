@@ -18,6 +18,8 @@ pub mod driver;
 #[cfg(feature = "engine")]
 pub mod io;
 #[cfg(feature = "engine")]
+pub mod lkir;
+#[cfg(feature = "engine")]
 pub mod nbe;
 #[cfg(feature = "engine")]
 pub mod perf;

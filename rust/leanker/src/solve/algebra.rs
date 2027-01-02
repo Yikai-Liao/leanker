@@ -164,14 +164,11 @@ impl AlgebraicCtx {
                 return AlgNode::Atom(e);
             }
             ExprKind::Let(_, _, val, body) => {
-                let unfolded = if let Some(&u) = self.let_cache.get(&e) {
-                    u
-                } else {
-                    let unfolded = tc.tc.exprs.instantiate1(body, val);
-                    self.let_cache.insert(e, unfolded);
-                    unfolded
-                };
-                return AlgNode::Let(unfolded);
+                let unfolded = self
+                    .let_cache
+                    .entry(e)
+                    .or_insert_with(|| tc.tc.exprs.instantiate1(body, val));
+                return AlgNode::Let(*unfolded);
             }
             ExprKind::Const(cname, _) if format_name(&tc.tc.env.names, cname) == "Nat.zero" => {
                 return AlgNode::Const(0);
@@ -192,8 +189,9 @@ impl AlgebraicCtx {
                 }
             }
             ("Nat.succ", [x]) => {
-                if let AlgNode::Const(k) = self.classify(tc, *x) {
-                    return AlgNode::Const(k + 1);
+                let (base, count) = strip_successors(tc, *x);
+                if let Some(k) = extract_raw_or_ofnat(tc, base) {
+                    return AlgNode::Const(i128::from(k) + i128::from(count) + 1);
                 }
             }
             ("HAdd.hAdd", [_, _, _, _, a, b])
@@ -298,18 +296,22 @@ impl AlgebraicCtx {
     }
 }
 
+fn strip_successors(tc: &ScopedTcSession<'_>, mut e: ExprId) -> (ExprId, u64) {
+    let mut count = 0;
+    while let ExprKind::App(f, a) = tc.tc.exprs.kind(e)
+        && matches!(tc.tc.exprs.kind(f), ExprKind::Const(c, _) if c == tc.tc.env.wk.nat_succ)
+    {
+        e = a;
+        count += 1;
+    }
+    (e, count)
+}
+
 pub(crate) fn extract_nat_u64(tc: &ScopedTcSession<'_>, e: ExprId) -> Option<u64> {
-    match tc.tc.exprs.kind(e) {
-        ExprKind::NatVal(nid) => tc.tc.exprs.nat(nid).as_u64(),
-        ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == "Nat.zero" => Some(0),
-        ExprKind::App(f, a) => {
-            if let ExprKind::Const(c, _) = tc.tc.exprs.kind(f)
-                && format_name(&tc.tc.env.names, c) == "Nat.succ"
-            {
-                return extract_nat_u64(tc, a).map(|k| k + 1);
-            }
-            None
-        }
+    let (base, count) = strip_successors(tc, e);
+    match tc.tc.exprs.kind(base) {
+        ExprKind::NatVal(nid) => tc.tc.exprs.nat(nid).as_u64()?.checked_add(count),
+        ExprKind::Const(c, _) if format_name(&tc.tc.env.names, c) == "Nat.zero" => Some(count),
         _ => None,
     }
 }

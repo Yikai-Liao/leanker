@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 // Source ancestors help locate inputs but must not outrank the output's
@@ -77,6 +78,7 @@ impl Imports {
         let output_label = infer_module_name_from_roots(dest, &roots);
         let [server, private] = bundle_companions(dest);
         let output = [dest, &server, &private];
+        let mut probe = DirAliasProbe::new(dest.parent());
         for (name, checked) in &self.providers {
             let shadow = || {
                 kerr(format!(
@@ -90,10 +92,10 @@ impl Imports {
             let rel = import_relative_path(name)?;
             let mut resolved = None;
             for candidate in import_candidates(&roots, &rel) {
-                if same_entry(&candidate, dest) {
+                if same_entry(&mut probe, &candidate, dest)? {
                     return Err(shadow());
                 }
-                check_import_link(&candidate, &output)?;
+                check_import_link(&mut probe, &candidate, &output)?;
                 if candidate.is_file() {
                     resolved = Some(fs::canonicalize(&candidate).map_err(|e| {
                         kerr(format!("missing_import: {}: {e}", candidate.display()))
@@ -120,10 +122,91 @@ impl Imports {
             // bundle_parts omits a dangling server and any private part behind
             // it. Publication must not change which parts the reader opens.
             for part in bundle_companions(&normalize_base_olean(checked)) {
-                check_import_link(&part, &output)?;
+                check_import_link(&mut probe, &part, &output)?;
             }
         }
         Ok(roots)
+    }
+}
+
+// Ask the destination directory's actual filesystem whether two distinct
+// filenames map to the same entry (covering APFS NFC/NFD normalization,
+// HFS+, NTFS case/short names, and case-folded mounts without hand-rolled tables).
+struct DirAliasProbe {
+    parent: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+impl DirAliasProbe {
+    fn new(parent: Option<&Path>) -> Self {
+        Self {
+            parent: parent.map(Path::to_path_buf),
+            dir: None,
+        }
+    }
+
+    fn ensure_dir(&mut self) -> Result<&Path, KernelError> {
+        if self.dir.is_none() {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let parent = self
+                .parent
+                .as_deref()
+                .ok_or_else(|| kerr("engine_internal: missing output directory for alias probe"))?;
+            let pid = std::process::id();
+            let mut created = None;
+            for _ in 0..1024 {
+                let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let cand = parent.join(format!(".leanker-probe-{pid}-{seq}"));
+                match fs::create_dir(&cand) {
+                    Ok(()) => {
+                        created = Some(cand);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(kerr(format!(
+                            "engine_internal: creating alias probe directory: {e}"
+                        )));
+                    }
+                }
+            }
+            self.dir = Some(created.ok_or_else(|| {
+                kerr("engine_internal: unable to allocate alias probe directory")
+            })?);
+        }
+        Ok(self.dir.as_deref().expect("probe dir initialized"))
+    }
+
+    fn aliases(
+        &mut self,
+        target_name: &std::ffi::OsStr,
+        cand_name: &std::ffi::OsStr,
+    ) -> Result<bool, KernelError> {
+        let dir = self.ensure_dir()?;
+        let target_path = dir.join(target_name);
+        let cand_path = dir.join(cand_name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target_path)
+            .map_err(|e| kerr(format!("engine_internal: creating alias probe file: {e}")))?;
+        let res = match fs::symlink_metadata(&cand_path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(kerr(format!(
+                "engine_internal: probing filename alias: {e}"
+            ))),
+        };
+        let _ = fs::remove_file(&target_path);
+        res
+    }
+}
+
+impl Drop for DirAliasProbe {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -135,38 +218,55 @@ fn same_name_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 }
 
 // The destination has a canonical parent, but the file may not exist yet.
-// Compare uncreated trailing components case-insensitively to prevent
-// self-import aliasing on case-insensitive filesystems such as macOS APFS.
-fn same_entry(candidate: &Path, dest: &Path) -> bool {
+// Combine portable case-insensitive matching with an OS-exact directory probe
+// so both case-only and Unicode-normalization aliases are rejected before write.
+fn same_entry(
+    probe: &mut DirAliasProbe,
+    candidate: &Path,
+    dest: &Path,
+) -> Result<bool, KernelError> {
     let Some(file_name) = candidate.file_name() else {
-        return false;
+        return Ok(false);
     };
     let mut tail = vec![file_name];
     let mut cur = candidate.parent();
     while let Some(dir) = cur {
         if let Ok(canon) = fs::canonicalize(dir) {
             let Ok(dest_tail) = dest.strip_prefix(&canon) else {
-                return false;
+                return Ok(false);
             };
             let dest_parts: Vec<_> = dest_tail.components().map(|c| c.as_os_str()).collect();
-            return dest_parts.len() == tail.len()
-                && dest_parts
-                    .iter()
-                    .zip(tail.iter().rev())
-                    .all(|(a, b)| same_name_ci(a, b));
+            if dest_parts.len() != tail.len() {
+                return Ok(false);
+            }
+            if dest_parts
+                .iter()
+                .zip(tail.iter().rev())
+                .all(|(a, b)| same_name_ci(a, b))
+            {
+                return Ok(true);
+            }
+            if dest_parts.len() == 1 && probe.parent.as_deref() == Some(canon.as_path()) {
+                return probe.aliases(dest_parts[0], tail[0]);
+            }
+            return Ok(false);
         }
         let Some(name) = dir.file_name() else {
-            return false;
+            return Ok(false);
         };
         tail.push(name);
         cur = dir.parent();
     }
-    false
+    Ok(false)
 }
 
 // Follow the final symlinks one at a time: canonicalize cannot resolve a
 // missing target and would skip an existing link about to be replaced.
-fn check_import_link(path: &Path, output: &[&Path]) -> Result<(), KernelError> {
+fn check_import_link(
+    probe: &mut DirAliasProbe,
+    path: &Path,
+    output: &[&Path],
+) -> Result<(), KernelError> {
     let inspect = |e| {
         kerr(format!(
             "engine_internal: inspecting {}: {e}",
@@ -190,12 +290,14 @@ fn check_import_link(path: &Path, output: &[&Path]) -> Result<(), KernelError> {
         }
         let link = fs::read_link(&current).map_err(inspect)?;
         current = current.with_file_name(link);
-        if let Some(target) = output.iter().find(|dest| same_entry(&current, dest)) {
-            return Err(kerr(format!(
-                "unsupported_format: unresolved import link {} points into output bundle {}",
-                path.display(),
-                target.display()
-            )));
+        for target in output {
+            if same_entry(probe, &current, target)? {
+                return Err(kerr(format!(
+                    "unsupported_format: unresolved import link {} points into output bundle {}",
+                    path.display(),
+                    target.display()
+                )));
+            }
         }
     }
     Err(kerr(format!(

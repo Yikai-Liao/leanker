@@ -375,8 +375,12 @@ fn full_graph_checks_do_not_expose_private_proofs_as_requirements() {
     };
     success(&verify("PublicId"));
     let result = run_json_cmd(&verify("HiddenId"));
+    let priv_ok = run_json_cmd(&format!(
+        r#"{{"cmd":"verify","session_id":{id},"sources":[{private:?}],"require":["HiddenId"]}}"#
+    ));
     success(&format!(r#"{{"cmd":"session_close","session_id":{id}}}"#));
     assert!(result.contains("missing required HiddenId"), "{result}");
+    assert!(priv_ok.contains(r#""ok":true"#), "{priv_ok}");
 }
 
 #[test]

@@ -119,3 +119,91 @@ fn case_only_filename_collision_blocks_self_import() {
     )
     .unwrap();
 }
+
+#[test]
+fn unicode_equivalent_filename_collision_matches_volume_semantics() {
+    let scratch = Scratch::new();
+    let out = scratch.path("out");
+    let deps = scratch.path("deps");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&deps).unwrap();
+
+    let nfc = "Café";
+    let nfd = "Café";
+    let base_src = scratch.write("Base.ndjson", theorem("BaseId"));
+    let base_out = deps.join(format!("{nfc}.olean"));
+    let base_cmd = Command::new(env!("CARGO_BIN_EXE_lk"))
+        .args(["export-olean", "-o"])
+        .arg(&base_out)
+        .arg(&base_src)
+        .output()
+        .unwrap();
+    assert!(
+        base_cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base_cmd.stdout)
+    );
+
+    // Detect whether this volume treats NFC and NFD spellings as one entry.
+    let probe = scratch.path("norm-probe");
+    std::fs::create_dir_all(&probe).unwrap();
+    std::fs::write(probe.join(format!("{nfd}.olean")), b"").unwrap();
+    let volume_normalizes = probe.join(format!("{nfc}.olean")).exists();
+
+    let src = scratch.write("Derived.ndjson", alias("DerivedId", "BaseId"));
+    let run_export = |dest: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_lk"))
+            .args(["export-olean", "--import", nfc, "--olean-root"])
+            .arg(&out)
+            .arg("--olean-root")
+            .arg(&deps)
+            .arg("-o")
+            .arg(dest)
+            .arg(&src)
+            .output()
+            .unwrap()
+    };
+
+    let nfd_out = out.join(format!("{nfd}.olean"));
+    let res = run_export(&nfd_out);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    if volume_normalizes {
+        assert!(!res.status.success(), "{stdout}");
+        assert!(!nfd_out.exists(), "{stdout}");
+        assert!(stdout.contains("shadow imported module"), "{stdout}");
+    } else {
+        assert!(res.status.success(), "{stdout}");
+        check_olean_paths(
+            std::slice::from_ref(&nfd_out),
+            &[out.clone(), deps.clone()],
+            &policy(&["DerivedId"], &[]),
+        )
+        .unwrap();
+    }
+
+    let distinct = out.join("Derived.olean");
+    let ok = run_export(&distinct);
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    check_olean_paths(
+        std::slice::from_ref(&distinct),
+        &[out.clone(), deps],
+        &policy(&["DerivedId"], &[]),
+    )
+    .unwrap();
+
+    // Verify no temporary alias-probe directories remain in the output directory.
+    let probes: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".leanker-probe-")
+        })
+        .collect();
+    assert!(probes.is_empty(), "leftover probe dirs: {probes:?}");
+}

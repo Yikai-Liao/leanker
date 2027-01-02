@@ -337,7 +337,7 @@ pub(crate) fn load_olean_paths(
     opts: &CheckOptions,
     syntax: Option<&Environment>,
     requested: &[String],
-) -> Result<(VerifiedExport, HashSet<NameId>), KernelError> {
+) -> Result<(VerifiedExport, Option<HashSet<NameId>>), KernelError> {
     if paths.is_empty() {
         return Err(kerr("no .olean files provided"));
     }
@@ -371,21 +371,22 @@ pub(crate) fn load_olean_paths(
             keep: None,
         });
     }
+    let allow_private = paths
+        .iter()
+        .any(|p| p.to_string_lossy().ends_with(".olean.private"));
     if any_imports && any_root_consts && syntax.is_none() {
         drop(standalone_loaded);
-        let seed_private = paths
-            .iter()
-            .any(|p| p.to_string_lossy().ends_with(".olean.private"));
-        return verify_olean_cone(
+        let (verified, public) = verify_olean_cone(
             norm_paths.into_iter().map(ConeSource::File),
             &roots,
             opts,
             requested,
-            seed_private,
-        );
+            allow_private,
+        )?;
+        return Ok((verified, (!allow_private).then_some(public)));
     }
 
-    let labels = if requested.is_empty() {
+    let labels = if requested.is_empty() || allow_private {
         Vec::new()
     } else {
         standalone_loaded.iter().map(|m| m.label.clone()).collect()
@@ -413,7 +414,11 @@ pub(crate) fn load_olean_paths(
         (standalone_loaded, HashMap::new())
     };
     let mut env = Environment::for_import(syntax, 1024);
-    let public = public_providers(&mut env, &modules, &providers, labels)?;
+    let public = if allow_private {
+        None
+    } else {
+        Some(public_providers(&mut env, &modules, &providers, labels)?)
+    };
     let verified = verify_loaded_modules_with_env(env, &modules, opts)?;
     Ok((verified, public))
 }

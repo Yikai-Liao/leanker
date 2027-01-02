@@ -170,11 +170,7 @@ pub(super) fn check(
                 &req.require,
             )
             .map_err(|e| e.to_string())?;
-            let filter_public = !path.ends_with(".olean.private");
-            (
-                ensure_nonempty(path, loaded)?,
-                filter_public.then_some(public),
-            )
+            (ensure_nonempty(path, loaded)?, public)
         } else {
             (load(path, &req.olean_roots, opts, syntax)?, None)
         };

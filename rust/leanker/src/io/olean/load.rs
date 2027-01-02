@@ -90,16 +90,85 @@ pub(crate) fn verify_olean_cone(
     }
 
     let anchor_mid = root_mids.last().copied().unwrap_or(0);
-    for req in &opts.required_constants {
-        let req_nid = crate::syntax::lookup_policy_name(&cb.env.names, req).ok_or_else(|| {
-            KernelError::new(
-                Some(req.clone()),
-                "required constant missing from .olean index",
-            )
-        })?;
-        cb.request_const(req_nid, anchor_mid, &mut worklist, workers, &rt)?;
+    let mut pending: Vec<_> = opts.required_constants.iter().collect();
+    loop {
+        // Activating modules can index import-all companions. Even an interned name
+        // must wait until its provider is visible; final policy validation rejects misses.
+        let mut seeds = Vec::new();
+        pending.retain(|req| {
+            let Some(nid) = crate::syntax::lookup_policy_name(&cb.env.names, req)
+                .filter(|nid| cb.first_provider.contains_key(nid))
+            else {
+                return true;
+            };
+            seeds.push(nid);
+            false
+        });
+        if seeds.is_empty() && worklist.is_empty() {
+            break;
+        }
+        for nid in seeds {
+            cb.request_const(nid, anchor_mid, &mut worklist, workers, &rt)?;
+        }
+        drain_cone_worklist(&mut cb, &mut worklist, &quot_prims, workers, &rt)?;
     }
 
+    let mut in_stack = HashSet::new();
+    let mut visited = vec![false; cb.slots.len()];
+    let mut active_order = Vec::new();
+    for &rmid in &root_mids {
+        topo_collect_active(
+            rmid,
+            &cb.slots,
+            &mut in_stack,
+            &mut visited,
+            &mut active_order,
+        )?;
+    }
+    for mid in 0..cb.slots.len() {
+        if cb.slots[mid].active.is_some() && !visited[mid] {
+            topo_collect_active(
+                mid,
+                &cb.slots,
+                &mut in_stack,
+                &mut visited,
+                &mut active_order,
+            )?;
+        }
+    }
+
+    let mut loaded = Vec::with_capacity(active_order.len());
+    for mid in active_order {
+        let slot = &mut cb.slots[mid];
+        let act = slot.active.take().expect("active slot");
+        let keep = if act.is_root {
+            None
+        } else {
+            let mut ks = HashSet::new();
+            for (gi, exp) in act.group_expanded.iter().enumerate() {
+                if *exp {
+                    ks.extend(act.groups[gi].members.iter().copied());
+                }
+            }
+            Some(ks)
+        };
+        loaded.push(LoadedModule {
+            label: slot.label.clone(),
+            parts: act.parts,
+            keep,
+        });
+    }
+
+    verify_loaded_modules_with_env(cb.env, &loaded, opts)
+}
+
+fn drain_cone_worklist(
+    cb: &mut ConeBuilder,
+    worklist: &mut VecDeque<(usize, u32)>,
+    quot_prims: &[NameId],
+    workers: usize,
+    rt: &ThreadPool,
+) -> Result<(), KernelError> {
     while let Some((mid, gid)) = worklist.pop_front() {
         let mut deps_to_request: Vec<NameId> = Vec::new();
         {
@@ -107,7 +176,7 @@ pub(crate) fn verify_olean_cone(
             let act = cb.slots[mid].active.as_mut().expect("active");
             let grp = &act.groups[gid as usize];
             if grp.is_quot {
-                deps_to_request.extend_from_slice(&quot_prims);
+                deps_to_request.extend_from_slice(quot_prims);
             }
             deps_to_request.extend_from_slice(&grp.peer_names);
             let expr_roots = grp.expr_ptrs.clone();
@@ -166,57 +235,10 @@ pub(crate) fn verify_olean_cone(
             }
         }
         for dep in deps_to_request {
-            cb.request_const(dep, mid, &mut worklist, workers, &rt)?;
+            cb.request_const(dep, mid, worklist, workers, rt)?;
         }
     }
-
-    let mut in_stack = HashSet::new();
-    let mut visited = vec![false; cb.slots.len()];
-    let mut active_order = Vec::new();
-    for &rmid in &root_mids {
-        topo_collect_active(
-            rmid,
-            &cb.slots,
-            &mut in_stack,
-            &mut visited,
-            &mut active_order,
-        )?;
-    }
-    for mid in 0..cb.slots.len() {
-        if cb.slots[mid].active.is_some() && !visited[mid] {
-            topo_collect_active(
-                mid,
-                &cb.slots,
-                &mut in_stack,
-                &mut visited,
-                &mut active_order,
-            )?;
-        }
-    }
-
-    let mut loaded = Vec::with_capacity(active_order.len());
-    for mid in active_order {
-        let slot = &mut cb.slots[mid];
-        let act = slot.active.take().expect("active slot");
-        let keep = if act.is_root {
-            None
-        } else {
-            let mut ks = HashSet::new();
-            for (gi, exp) in act.group_expanded.iter().enumerate() {
-                if *exp {
-                    ks.extend(act.groups[gi].members.iter().copied());
-                }
-            }
-            Some(ks)
-        };
-        loaded.push(LoadedModule {
-            label: slot.label.clone(),
-            parts: act.parts,
-            keep,
-        });
-    }
-
-    verify_loaded_modules_with_env(cb.env, &loaded, opts)
+    Ok(())
 }
 
 pub(crate) fn load_olean_bytes(

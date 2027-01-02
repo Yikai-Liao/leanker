@@ -396,3 +396,81 @@ fn pinned_context_definitions_require_matching_kind_safety_and_body() {
         );
     }
 }
+
+const CONE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/olean/cone");
+const CONE_ROOT: &str = "ConeRoot.olean";
+
+fn check_cone(dir: &Path, required: &[&str]) -> Result<leanker::CheckReport, leanker::KernelError> {
+    check_olean_paths(
+        &[dir.join(CONE_ROOT)],
+        &[dir.to_path_buf()],
+        &CheckOptions {
+            jobs: 1,
+            allowed_axioms: Some(Vec::new()),
+            required_constants: required.iter().map(|name| (*name).into()).collect(),
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn transitive_import_all_finds_companion_requirements_in_either_order() {
+    for required in [["HiddenId", "PublicId"], ["PublicId", "HiddenId"]] {
+        let report = check_cone(Path::new(CONE), &required)
+            .unwrap_or_else(|err| panic!("{required:?}: {err}"));
+        assert_eq!(report.declarations, 2, "{required:?}");
+    }
+}
+
+#[test]
+fn transitive_import_all_seeds_a_requirement_outside_the_dependency_cone() {
+    let report = check_cone(Path::new(CONE), &["ExtraId", "PublicId"]).unwrap();
+    assert_eq!(report.declarations, 3);
+}
+
+#[test]
+fn transitive_import_all_keeps_exact_string_segment_matching() {
+    // The companion's Name.num cannot satisfy the string-only requirement "Numeric.42".
+    let provider = Path::new(CONE).join("ConeProvider.olean.private");
+    let report = check_olean_paths(&[provider], &[], &Default::default()).unwrap();
+    assert_eq!(report.declarations, 3);
+
+    for required in [
+        "MissingId",
+        "Numeric.42",
+        "",
+        ".HiddenId",
+        "HiddenId.",
+        "Hidden..Id",
+    ] {
+        let err = check_cone(Path::new(CONE), &["PublicId", required]).unwrap_err();
+        assert_eq!(err.decl.as_deref(), Some(required));
+        assert_eq!(
+            err.message,
+            "required constant missing from verified environment"
+        );
+    }
+}
+
+#[test]
+fn transitive_import_all_rejects_absent_or_malformed_companion() {
+    let scratch = Scratch::new();
+    for name in [
+        CONE_ROOT,
+        "ConeMiddle.olean",
+        "ConeProvider.olean",
+        "ConeProvider.olean.server",
+    ] {
+        scratch.write(name, std::fs::read(Path::new(CONE).join(name)).unwrap());
+    }
+    let err = check_cone(&scratch.0, &["PublicId"]).unwrap_err();
+    assert!(err.to_string().contains("HiddenId"), "{err}");
+
+    scratch.write("ConeProvider.olean.private", b"not a Lean archive");
+    let err = check_cone(&scratch.0, &["PublicId"]).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        message.contains("malformed .olean") && message.contains("ConeProvider"),
+        "{err}"
+    );
+}

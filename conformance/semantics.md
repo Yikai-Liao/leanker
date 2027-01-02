@@ -2,10 +2,10 @@
 
 `leanker` implements the Calculus of Inductive Constructions (CIC) of Lean 4 (`v4.35.0` binary `.olean` and NDJSON wire compatibility) under a `#![forbid(unsafe_code)]` stratified narrow-waist architecture:
 
-- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/`, plus remaining root `induct.rs`, targeting `<= 5,400` Production SLOC)**. Safe Rust admission, well-formedness, universe algebra, reduction, conversion, and inductive checking form the trust anchor. `policy.toml` records `phase = "refactor"`. Stateful compatibility modules are explicitly listed in `[code.legacy].globs` while the passive-store P3 architecture is completed.
+- **Soundness TCB (`S0 syntax/`, `S1 nbe/`, `S2 check/`, targeting `<= 5,400` Production SLOC)**. Safe Rust admission, well-formedness, universe algebra, reduction, conversion, and inductive checking form the trust anchor. `policy.toml` records `phase = "refactor"`. Stateful compatibility modules are explicitly listed in `[code.legacy].globs` while the passive-store P3 architecture is completed.
 - **Certifying toolchain and differential auditors (`S3 io/`, `solve/`, plus `driver` and `perf`)**. These are untrusted producers and decoders. Every declaration must pass TCB well-formedness and CIC typing before admission.
 
-The root monoliths `import.rs`, `olean.rs`, `env.rs`, `tc.rs`, and `expr.rs` have been deleted. Readers live in `io/import/` and `io/olean/`, expression and environment implementation in `syntax/{expr*,theory*}.rs`, NbE values in `nbe/val.rs`, and checking/reduction in `check/` and `nbe/`. Directory-wide b8/b9 rules track P3 and purity requirements alongside the explicit compatibility inventory. See the [engine reference](../docs/design/engine.md) for migration ownership and exit criteria.
+All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.rs`, and `induct.rs`) have been deleted. Readers live in `io/import/` and `io/olean/`, expression and environment implementation in `syntax/{expr*,theory*}.rs`, NbE values in `nbe/val.rs`, and checking/inductive/recursor/reduction logic in `check/` and `nbe/`. Directory-wide b8/b9 rules track P3 and purity requirements alongside the explicit compatibility inventory. See the [engine reference](../docs/design/engine.md) for migration ownership and exit criteria.
 
 ## 1. Universe Algebra (`syntax/level.rs`, `nbe/memo.rs`, `check/`)
 
@@ -22,13 +22,13 @@ The root monoliths `import.rs`, `olean.rs`, `env.rs`, `tc.rs`, and `expr.rs` hav
 3. **Safety lattice (`Safe < Partial < Unsafe`)**:
    - `Safety::Safe` declarations (and all `Theorem`s) may only reference `Safety::Safe` constants.
    - `Safety::Partial` declarations may not reference `Safety::Unsafe` constants.
-4. **Topological `order_id` acyclicity**: constants receive strictly monotonic `order_id`s upon `Environment::insert` (except mutual inductive blocks checked atomically by `induct.rs`); any constant reference outside the admitted environment or violating `order_id` ordering is rejected.
+4. **Topological `order_id` acyclicity**: constants receive strictly monotonic `order_id`s upon `Environment::insert` (except mutual inductive blocks checked atomically by `check/induct.rs`); any constant reference outside the admitted environment or violating `order_id` ordering is rejected.
 
-## 3. Inductive Types, Strict Positivity, and Large Elimination (`induct.rs`)
+## 3. Inductive Types, Strict Positivity, and Large Elimination (`check/induct.rs`, `check/induct_nested.rs`, `check/recursor.rs`)
 
 1. **Strict positivity**: in every constructor telescope of an inductive family `I`, recursive occurrences of `I` may appear only strictly positively in parameter domains—never to the left of an arrow inside a constructor argument (`(I -> False) -> I` Curry paradox and `((I -> Prop) -> Prop) -> I` Cantor nested non-positivity are rejected).
 2. **`Prop` large elimination restriction**: an inductive type `I : ... -> Prop` may eliminate into `Sort u` with `u != 0` (`Type _`) only when `I` has zero constructors (`False`), or `I` has exactly one constructor and every non-parameter field of that constructor either inhabits `Prop` or appears as an index of `I` (syntactic subsingleton criterion; e.g., `Eq`, `Acc`). Multi-constructor `Prop` inductives (`Or`) and existential wrappers carrying data (`Exists`, `PBoxNat`) cannot eliminate or project (`ExprKind::Proj`) into `Type _`.
-3. **Canonical recursor synthesis**: `induct.rs` synthesizes canonical eliminator signatures and reduction rules (`RecRule`); imported recursors whose type or iota-rules diverge from the synthesized signature are rejected.
+3. **Canonical recursor synthesis**: `check/recursor.rs` synthesizes canonical eliminator signatures and reduction rules (`RecRule`); imported recursors whose type or iota-rules diverge from the synthesized signature are rejected.
 
 ## 4. Definitional Equality and Proof Irrelevance (`check/`, `nbe/`)
 

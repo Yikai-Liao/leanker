@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use crate::induct::{RawCtor, RawIndType, declare_inductive};
+use crate::check::induct::{RawCtor, RawIndType, declare_inductive};
 use crate::{BinderInfo, Environment};
 
 fn pis(env: &mut Environment, bs: &[(BinderInfo, u32)], ret: u32) -> u32 {

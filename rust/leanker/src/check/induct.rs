@@ -14,6 +14,7 @@ use crate::syntax::expr::{ExprId, FVarId};
 use crate::syntax::theory::{
     ConstantInfo, DeclKind, Environment, KernelError, RecRule, Safety, WfCache,
 };
+use crate::syntax::theory_storage::const_position;
 use crate::syntax::{NameId, intern_name_str};
 
 /// Raw inductive type record parsed from an export stream.
@@ -370,9 +371,7 @@ fn add_inductive_impl(
     let result = (|| {
         stage_block(env, &d, &mut WfCache::new())?;
         let slots = auxiliary_slots(&mut env.names, &d, |n| {
-            env.const_idx
-                .get(n as usize)
-                .is_some_and(|&i| i != u32::MAX)
+            const_position(&env.const_idx, n).is_some()
         });
         let keep_exported_recs = !d.recs.is_empty();
         let prev_bulk = env.exprs.is_bulk_import();

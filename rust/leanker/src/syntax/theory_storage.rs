@@ -15,6 +15,13 @@ use crate::syntax::theory::{
     CachedTcHolder, ConstantInfo, DeclKind, EnvMark, Environment, KernelError,
 };
 
+/// Returns the stored declaration position for `name`, if present.
+#[inline]
+pub(crate) fn const_position(const_idx: &[u32], name: NameId) -> Option<u32> {
+    let &position = const_idx.get(name as usize)?;
+    (position != u32::MAX).then_some(position)
+}
+
 impl Environment {
     /// Creates an empty [`Environment`].
     pub fn new() -> Self {
@@ -88,9 +95,7 @@ impl Environment {
     }
 
     pub(crate) fn remove_constant(&mut self, name: NameId) {
-        if let Some(&pos) = self.const_idx.get(name as usize)
-            && pos != u32::MAX
-        {
+        if let Some(pos) = const_position(&self.const_idx, name) {
             self.const_idx[name as usize] = u32::MAX;
             let _ = self.const_vec.remove(pos as usize);
             for i in (pos as usize)..self.const_vec.len() {
@@ -273,8 +278,7 @@ impl Environment {
     /// Looks up a constant by [`NameId`].
     #[inline(always)]
     pub fn get(&self, name: NameId) -> Option<&ConstantInfo> {
-        let idx = *self.const_idx.get(name as usize)?;
-        (idx != u32::MAX).then(|| &self.const_vec[idx as usize])
+        const_position(&self.const_idx, name).map(|idx| &self.const_vec[idx as usize])
     }
 
     /// Looks up a constant visible strictly before `order_ceiling`.
@@ -286,9 +290,7 @@ impl Environment {
     /// Returns `true` if `name` is already declared.
     #[inline(always)]
     pub fn contains(&self, name: NameId) -> bool {
-        self.const_idx
-            .get(name as usize)
-            .is_some_and(|&i| i != u32::MAX)
+        const_position(&self.const_idx, name).is_some()
     }
 
     /// Sorted list of axiom names present in the environment.

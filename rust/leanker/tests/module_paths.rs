@@ -2,7 +2,10 @@
 
 //! Public compatibility paths must resolve to the canonical modular implementations.
 
-use leanker::{CheckOptions, Environment, KernelError, ScopedTcSession, TypeChecker};
+use leanker::induct::{RawCtor, RawIndType};
+use leanker::{
+    CheckOptions, Environment, ExprId, KernelError, NameId, ScopedTcSession, TypeChecker,
+};
 
 #[test]
 fn environment_and_checker_paths_share_types() {
@@ -11,8 +14,18 @@ fn environment_and_checker_paths_share_types() {
     let _: Option<leanker::induct::RawIndType> = None::<leanker::check::induct::RawIndType>;
     let _: Option<leanker::induct::DeferredInductive> =
         None::<leanker::check::induct::DeferredInductive>;
-    let _ = leanker::induct::declare_inductive;
-    let _ = leanker::induct::check_and_add_quot;
+    type DeclareInductive =
+        fn(&mut Environment, Vec<RawIndType>, Vec<RawCtor>) -> Result<(), KernelError>;
+    type CheckAndAddQuot =
+        fn(&mut Environment, NameId, Vec<NameId>, ExprId, &str) -> Result<(), KernelError>;
+    let _: [DeclareInductive; 2] = [
+        leanker::induct::declare_inductive,
+        leanker::check::induct::declare_inductive,
+    ];
+    let _: [CheckAndAddQuot; 2] = [
+        leanker::induct::check_and_add_quot,
+        leanker::check::induct::check_and_add_quot,
+    ];
     let env = Environment::new();
     let canonical: &leanker::syntax::theory::Environment = &env;
     let compatibility: &leanker::env::Environment = canonical;

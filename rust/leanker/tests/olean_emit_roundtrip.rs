@@ -7,15 +7,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use flexser::{Format, OleanArchive, OleanConstKind, OleanExprStep, OleanHints, OleanSafety};
 use leanker::driver::run_json_cmd;
-use leanker::induct::{RawCtor, RawIndType};
+use leanker::induct::{RawCtor, RawIndType, RawRec};
 use leanker::io::olean::{
     CheckedModule, OleanEmitOptions, decode_olean_path_decls, emit_olean_module, write_olean_path,
 };
 use leanker::io::prelude::build_core_prelude;
 use leanker::solve::{prove_decide, prove_omega, prove_ring};
 use leanker::syntax::{
-    LEVEL_ONE, LEVEL_ZERO, NatLit, intern_dotted_name, intern_level_param, intern_name_num,
-    lookup_dotted_name,
+    ANON_NAME, LEVEL_ONE, LEVEL_ZERO, NatLit, intern_dotted_name, intern_level_param,
+    intern_name_num, lookup_dotted_name,
 };
 use leanker::{
     BinderInfo, CheckOptions, ClaimSet, ConstantInfo, DeclKind, Environment, ExprId, NameId,
@@ -260,9 +260,9 @@ fn all_constant_kinds_and_shared_syntax_roundtrip() {
     let mut partial = def(partial_name, nat, zero, Reducibility::Abbrev);
     partial.safety = Safety::Partial;
     module.admit_decl(partial).unwrap();
-    let (names, levels, exprs) = module.syntax_mut();
-    let p = exprs.mk_const(levels, partial_name, &[]);
-    let unsafe_name = intern_dotted_name(names, "UnsafeDef");
+    let mut syntax = module.syntax_mut();
+    let p = syntax.mk_const(partial_name, &[]);
+    let unsafe_name = syntax.intern_dotted_name("UnsafeDef");
     let mut unsafe_def = def(unsafe_name, nat, zero, Reducibility::Regular(2));
     unsafe_def.safety = Safety::Unsafe;
     module.admit_decl(unsafe_def).unwrap();
@@ -485,6 +485,39 @@ fn verify_and_audit_a_causal_module_cone() {
     let copy = scratch.path("DerivedCopy.olean");
     success(&export(&derived, &copy, r#", "jobs":2"#));
     check_olean_paths(&[copy], &[], &opts).unwrap();
+}
+
+#[test]
+fn inductive_headers_reject_anonymous_names_before_staging() {
+    let mut module = CheckedModule::new();
+    let mut syntax = module.syntax_mut();
+    let name = syntax.intern_dotted_name("Empty");
+    let ty = syntax.mk_sort(LEVEL_ONE);
+    let empty = |name| RawIndType {
+        name,
+        all: vec![name],
+        ty,
+        ..Default::default()
+    };
+    let mut invalid = empty(name);
+    invalid.level_params.push(ANON_NAME);
+    let err = module
+        .admit_inductive(vec![invalid], vec![], vec![])
+        .unwrap_err();
+    assert!(err.message.contains("universe parameter names"), "{err}");
+
+    for (ind, ctors, recs) in [
+        (empty(ANON_NAME), vec![], vec![]),
+        (empty(name), vec![RawCtor::default()], vec![]),
+        (empty(name), vec![], vec![RawRec::default()]),
+    ] {
+        let err = module.admit_inductive(vec![ind], ctors, recs).unwrap_err();
+        assert!(err.message.contains("anonymous declaration name"), "{err}");
+    }
+    assert!(module.environment().is_empty());
+    module
+        .admit_inductive(vec![empty(name)], vec![], vec![])
+        .unwrap();
 }
 
 #[test]

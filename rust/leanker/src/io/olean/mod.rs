@@ -60,4 +60,6 @@ mod emit_input;
 mod emit_syntax;
 mod emit_wire;
 pub(crate) use emit::validate_olean_output;
-pub use emit::{CheckedModule, OleanEmitOptions, emit_olean_module, write_olean_path};
+pub use emit::{
+    CheckedModule, ModuleSyntax, OleanEmitOptions, emit_olean_module, write_olean_path,
+};

@@ -10,13 +10,121 @@ use crate::check::induct::{
 };
 use crate::io::import::CheckOptions;
 use crate::syntax::expr::ExprBank;
-use crate::syntax::{LevelBank, NameBank};
+use crate::syntax::{self, BinderInfo, LevelBank, LevelId, NameBank, NatLit};
 use crate::{ConstantInfo, DeclKind, Environment, ExprId, KernelError, NameId, Safety};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{emit_input, emit_wire};
+
+/// Append-only syntax for a [`CheckedModule`]. Use IDs from this module only.
+/// Construction interns terms without checking them; admission checks the resulting declaration.
+/// The banks remain owned by the module so existing IDs cannot be reassigned.
+///
+/// ```compile_fail
+/// let mut module = leanker::CheckedModule::new();
+/// let (_, _, exprs) = module.syntax_mut();
+/// *exprs = leanker::ExprBank::new();
+/// ```
+pub struct ModuleSyntax<'a>(&'a mut Environment);
+
+impl ModuleSyntax<'_> {
+    /// Interns a dotted name.
+    pub fn intern_dotted_name(&mut self, path: &str) -> NameId {
+        syntax::intern_dotted_name(&mut self.0.names, path)
+    }
+
+    /// Looks up a dotted name without interning it.
+    pub fn lookup_dotted_name(&self, path: &str) -> Option<NameId> {
+        syntax::lookup_dotted_name(&self.0.names, path)
+    }
+
+    /// Appends a string component to a name.
+    pub fn intern_name_str(&mut self, prefix: NameId, segment: &str) -> NameId {
+        syntax::intern_name_str(&mut self.0.names, prefix, segment)
+    }
+
+    /// Appends a numeric component to a name.
+    pub fn intern_name_num(&mut self, prefix: NameId, number: u64) -> NameId {
+        syntax::intern_name_num(&mut self.0.names, prefix, number)
+    }
+
+    /// Interns a universe parameter.
+    pub fn intern_level_param(&mut self, name: NameId) -> LevelId {
+        syntax::intern_level_param(&mut self.0.levels, name)
+    }
+
+    /// Interns a universe successor.
+    pub fn intern_level_succ(&mut self, level: LevelId) -> LevelId {
+        syntax::intern_level_succ(&mut self.0.levels, level)
+    }
+
+    /// Interns a universe maximum.
+    pub fn intern_level_max(&mut self, left: LevelId, right: LevelId) -> LevelId {
+        syntax::intern_level_max(&mut self.0.levels, left, right)
+    }
+
+    /// Interns an impredicative universe maximum.
+    pub fn intern_level_imax(&mut self, left: LevelId, right: LevelId) -> LevelId {
+        syntax::intern_level_imax(&mut self.0.levels, left, right)
+    }
+
+    /// Interns a natural number literal.
+    pub fn intern_nat(&mut self, value: NatLit) -> ExprId {
+        self.0.exprs.intern_nat(value)
+    }
+
+    /// Interns a string literal.
+    pub fn intern_str(&mut self, value: &str) -> ExprId {
+        self.0.exprs.intern_str(value)
+    }
+
+    /// Constructs a bound variable by de Bruijn index.
+    pub fn mk_bvar(&mut self, index: u32) -> ExprId {
+        self.0.exprs.mk_bvar(index)
+    }
+
+    /// Constructs a sort at the given universe level.
+    pub fn mk_sort(&mut self, level: LevelId) -> ExprId {
+        self.0.exprs.mk_sort(&self.0.levels, level)
+    }
+
+    /// Constructs a constant with its universe arguments.
+    pub fn mk_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
+        self.0.exprs.mk_const(&self.0.levels, name, levels)
+    }
+
+    /// Applies a function to an argument.
+    pub fn mk_app(&mut self, function: ExprId, arg: ExprId) -> ExprId {
+        self.0.exprs.mk_app(function, arg)
+    }
+
+    /// Applies a function to arguments in order.
+    pub fn mk_app_many(&mut self, function: ExprId, args: &[ExprId]) -> ExprId {
+        self.0.exprs.mk_app_many(function, args)
+    }
+
+    /// Constructs a lambda abstraction.
+    pub fn mk_lam(&mut self, name: NameId, bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
+        self.0.exprs.mk_lam(name, bi, ty, body)
+    }
+
+    /// Constructs a dependent function type.
+    pub fn mk_pi(&mut self, name: NameId, bi: BinderInfo, ty: ExprId, body: ExprId) -> ExprId {
+        self.0.exprs.mk_pi(name, bi, ty, body)
+    }
+
+    /// Constructs a let binding.
+    pub fn mk_let(&mut self, name: NameId, ty: ExprId, value: ExprId, body: ExprId) -> ExprId {
+        self.0.exprs.mk_let(name, ty, value, body)
+    }
+
+    /// Projects a field by zero-based index.
+    pub fn mk_proj(&mut self, structure: NameId, index: u32, expr: ExprId) -> ExprId {
+        self.0.exprs.mk_proj(structure, index, expr)
+    }
+}
 
 /// An owned kernel environment and the checked bodies needed to export its new declarations.
 ///
@@ -96,6 +204,7 @@ impl CheckedModule {
             return Err(kerr("unsupported_format: empty export"));
         }
         validate_quotients(&mut env)?;
+        env.invalidate_tc_cache();
         Ok(Self {
             env,
             start_order: start.unwrap_or(end),
@@ -105,7 +214,8 @@ impl CheckedModule {
         })
     }
 
-    pub(super) fn into_base(self) -> (Environment, Vec<String>, HashSet<PathBuf>) {
+    pub(super) fn into_base(mut self) -> (Environment, Vec<String>, HashSet<PathBuf>) {
+        self.env.invalidate_tc_cache();
         (self.env, self.imports, self.inputs)
     }
 
@@ -117,14 +227,9 @@ impl CheckedModule {
         Ok(())
     }
 
-    /// Append syntax for subsequent admissions. IDs are local to these banks;
-    /// do not replace, rewind or reset banks containing admitted syntax.
-    pub fn syntax_mut(&mut self) -> (&mut NameBank, &mut LevelBank, &mut ExprBank) {
-        (
-            &mut self.env.names,
-            &mut self.env.levels,
-            &mut self.env.exprs,
-        )
+    /// Appends syntax for subsequent admissions without exposing mutable banks.
+    pub fn syntax_mut(&mut self) -> ModuleSyntax<'_> {
+        ModuleSyntax(&mut self.env)
     }
 
     /// Inspects the base and newly admitted declarations without changing either.
@@ -132,9 +237,17 @@ impl CheckedModule {
         &self.env
     }
 
+    fn prepare_admission(&mut self) {
+        // Reduction plans describe a fixed declaration prefix. Seal only the
+        // expressions: a checker may recycle its entire overlay on entry.
+        self.env.invalidate_tc_cache();
+        self.env.exprs.seal_shared();
+    }
+
     /// Checks and admits an axiom or definition. Other kinds have their own admission paths.
     pub fn admit_decl(&mut self, mut info: ConstantInfo) -> Result<(), KernelError> {
         validate_header_names(&self.env, info.name, &info.level_params)?;
+        self.prepare_admission();
         match info.kind {
             DeclKind::Opaque => Err(kerr("opaque declaration requires a checked body")),
             DeclKind::Axiom if info.safety == Safety::Partial => Err(kerr(
@@ -162,6 +275,7 @@ impl CheckedModule {
         proof: ExprId,
     ) -> Result<(), KernelError> {
         validate_header_names(&self.env, name, &level_params)?;
+        self.prepare_admission();
         add_theorem_checked(&mut self.env, name, level_params, ty, proof).map_err(kerr)?;
         self.bodies.insert(name, proof);
         Ok(())
@@ -182,6 +296,7 @@ impl CheckedModule {
                 "unsupported_format: Lean opaque declarations cannot encode partial safety",
             ));
         }
+        self.prepare_admission();
         self.admit_hidden(
             ConstantInfo {
                 name,
@@ -218,6 +333,16 @@ impl CheckedModule {
         ctors: Vec<RawCtor>,
         recs: Vec<RawRec>,
     ) -> Result<(), KernelError> {
+        for ty in &types {
+            validate_header_names(&self.env, ty.name, &ty.level_params)?;
+        }
+        for ctor in &ctors {
+            validate_header_names(&self.env, ctor.name, &ctor.level_params)?;
+        }
+        for rec in &recs {
+            validate_header_names(&self.env, rec.name, &rec.level_params)?;
+        }
+        self.prepare_admission();
         check_and_add_inductive(&mut self.env, types, ctors, recs)
     }
 
@@ -231,6 +356,7 @@ impl CheckedModule {
         kind: &str,
     ) -> Result<(), KernelError> {
         validate_header_names(&self.env, name, &level_params)?;
+        self.prepare_admission();
         check_eq(&mut self.env)?;
         check_predecessor(&self.env, name, self.env.len() as u32)?;
         check_and_add_quot(&mut self.env, name, level_params, ty, kind)
@@ -401,11 +527,13 @@ pub fn emit_olean_module(
     // The in-memory prelude is not a Lean import. Never publish a fragment
     // whose omitted prelude dependencies make standalone replay impossible.
     if module.start_order != 0 && module.imports.is_empty() {
-        super::check_olean_bytes(&bytes, &CheckOptions::default()).map_err(|e| {
-            kerr(format!(
-                "unsupported_format: module requires a verified binary base: {e}"
-            ))
-        })?;
+        super::load_olean_bytes(&bytes, &CheckOptions::default(), None)
+            .and_then(|mut verified| validate_quotients(&mut verified.env))
+            .map_err(|e| {
+                kerr(format!(
+                    "unsupported_format: module requires a verified binary base: {e}"
+                ))
+            })?;
     }
     Ok(bytes)
 }

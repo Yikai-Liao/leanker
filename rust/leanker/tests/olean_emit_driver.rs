@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use flexser::{OleanArchive, OleanConstKind};
 use leanker::driver::run_json_cmd;
 use leanker::io::olean::{CheckedModule, OleanEmitOptions, emit_olean_module, write_olean_path};
-use leanker::syntax::{LEVEL_ZERO, intern_dotted_name, lookup_dotted_name};
+use leanker::syntax::{ANON_NAME, LEVEL_ZERO, lookup_dotted_name};
 use leanker::{CheckOptions, ClaimSet, check_olean_bytes, pack_ndjson_to_leanker};
 
 const TERMS: &str = r#"{"in":1,"str":{"pre":0,"str":"PropId"}}
@@ -261,9 +261,9 @@ fn full_import_graph_is_verified_and_protected() {
     let env = module.environment();
     let init_id = lookup_dotted_name(&env.names, "InitId").unwrap();
     let ty = env.get(init_id).unwrap().ty;
-    let (names, levels, exprs) = module.syntax_mut();
-    let id = intern_dotted_name(names, "FromRust");
-    let proof = exprs.mk_const(levels, init_id, &[]);
+    let mut syntax = module.syntax_mut();
+    let id = syntax.intern_dotted_name("FromRust");
+    let proof = syntax.mk_const(init_id, &[]);
     module.admit_theorem(id, vec![], ty, proof).unwrap();
     let rust = scratch.path("FromRust.olean");
     write_olean_path(&rust, &module, &OleanEmitOptions::default()).unwrap();
@@ -292,19 +292,58 @@ fn full_import_graph_is_verified_and_protected() {
 }
 
 #[test]
+fn imported_module_keeps_large_syntax_overlay_through_admission_and_replay() {
+    let scratch = Scratch::new();
+    let base =
+        CheckedModule::from_ndjson_cone(theorem("BaseId").as_bytes(), &policy(&[], &[])).unwrap();
+    let opts = OleanEmitOptions::default();
+    write_olean_path(&scratch.path("Base.olean"), &base, &opts).unwrap();
+    let roots = std::slice::from_ref(&scratch.0);
+    let mut module = CheckedModule::from_verified_imports(
+        &["Base".to_owned()],
+        roots,
+        &policy(&["BaseId"], &[]),
+    )
+    .unwrap();
+    let env = module.environment();
+    assert!(env.exprs.base_len() > 0);
+    let base_id = lookup_dotted_name(&env.names, "BaseId").unwrap();
+    let base_ty = env.get(base_id).unwrap().ty;
+
+    let mut syntax: leanker::ModuleSyntax<'_> = module.syntax_mut();
+    // Fill the overlay past the worker reset quota before interning either root.
+    for index in 0..700_000 {
+        syntax.mk_bvar(index);
+    }
+    let id = syntax.intern_dotted_name("LargeId");
+    let u = syntax.intern_dotted_name("u");
+    let level = syntax.intern_level_param(u);
+    let sort = syntax.mk_sort(level);
+    let body = syntax.mk_const(base_id, &[]);
+    let bi = leanker::BinderInfo::Default;
+    let ty = syntax.mk_pi(ANON_NAME, bi, sort, base_ty);
+    let proof = syntax.mk_lam(ANON_NAME, bi, sort, body);
+    assert!(module.environment().exprs.overlay_bytes() > 16 * 1024 * 1024);
+    module.admit_theorem(id, vec![u], ty, proof).unwrap();
+    let bytes = emit_olean_module(&module, &opts).unwrap();
+    let path = scratch.write("Large.olean", bytes);
+    CheckedModule::from_artifact_path(&path, roots, &policy(&["LargeId"], &[])).unwrap();
+}
+
+#[test]
 fn core_syntax_is_available_without_fabricated_imports() {
     let mut module = CheckedModule::with_core_prelude().unwrap();
-    let (names, levels, exprs) = module.syntax_mut();
-    assert!(lookup_dotted_name(names, "Eq").is_some());
-    let id = intern_dotted_name(names, "CoreId");
-    let prop = exprs.mk_sort(levels, LEVEL_ZERO);
-    let a = exprs.mk_bvar(0);
-    let b = exprs.mk_bvar(1);
+    let mut syntax = module.syntax_mut();
+    assert!(syntax.lookup_dotted_name("Eq").is_some());
+    let id = syntax.intern_dotted_name("CoreId");
+    let prop = syntax.mk_sort(LEVEL_ZERO);
+    let a = syntax.mk_bvar(0);
+    let b = syntax.mk_bvar(1);
     let bi = leanker::BinderInfo::Default;
-    let inner = exprs.mk_pi(0, bi, a, b);
-    let ty = exprs.mk_pi(0, bi, prop, inner);
-    let body = exprs.mk_lam(0, bi, a, a);
-    let proof = exprs.mk_lam(0, bi, prop, body);
+    let inner = syntax.mk_pi(0, bi, a, b);
+    let ty = syntax.mk_pi(0, bi, prop, inner);
+    let body = syntax.mk_lam(0, bi, a, a);
+    let proof = syntax.mk_lam(0, bi, prop, body);
     module.admit_theorem(id, vec![], ty, proof).unwrap();
     let bytes = emit_olean_module(&module, &OleanEmitOptions::default()).unwrap();
     assert_eq!(
@@ -320,16 +359,40 @@ fn core_syntax_is_available_without_fabricated_imports() {
             .constants,
         1
     );
-    let (names, levels, exprs) = module.syntax_mut();
-    let goal = intern_dotted_name(names, "CoreOnly");
-    let truth = exprs.mk_const(levels, lookup_dotted_name(names, "True").unwrap(), &[]);
-    let intro = exprs.mk_const(
-        levels,
-        lookup_dotted_name(names, "True.intro").unwrap(),
-        &[],
-    );
+    let mut syntax = module.syntax_mut();
+    let goal = syntax.intern_dotted_name("CoreOnly");
+    let truth = syntax.mk_const(syntax.lookup_dotted_name("True").unwrap(), &[]);
+    let intro = syntax.mk_const(syntax.lookup_dotted_name("True.intro").unwrap(), &[]);
     module.admit_theorem(goal, vec![], truth, intro).unwrap();
     assert!(emit_olean_module(&module, &OleanEmitOptions::default()).is_err());
+}
+
+#[test]
+fn standalone_quotients_cannot_depend_on_omitted_prelude_equality() {
+    use leanker::BinderInfo::{Default as D, Implicit as I};
+    let mut module = CheckedModule::with_core_prelude().unwrap();
+    let mut syntax = module.syntax_mut();
+    let u = syntax.intern_dotted_name("u");
+    let level = syntax.intern_level_param(u);
+    let sort = syntax.mk_sort(level);
+    let prop = syntax.mk_sort(LEVEL_ZERO);
+    let [a, b, c] = [0, 1, 2].map(|i| syntax.mk_bvar(i));
+    let rhs = syntax.mk_pi(0, D, b, prop);
+    let relation = syntax.mk_pi(0, D, a, rhs);
+    let quot = syntax.intern_dotted_name("Quot");
+    let mk = syntax.intern_name_str(quot, "mk");
+    let family = syntax.mk_const(quot, &[level]);
+    let result = syntax.mk_app_many(family, &[c, b]);
+    let ctor = syntax.mk_pi(0, D, b, result);
+    let [quot_ty, mk_ty] = [sort, ctor].map(|result| {
+        let body = syntax.mk_pi(0, D, relation, result);
+        syntax.mk_pi(0, I, sort, body)
+    });
+    for (name, ty, kind) in [(quot, quot_ty, "type"), (mk, mk_ty, "ctor")] {
+        module.admit_quot(name, vec![u], ty, kind).unwrap();
+        let err = emit_olean_module(&module, &OleanEmitOptions::default()).unwrap_err();
+        assert!(err.message.contains("canonical Eq"), "{err}");
+    }
 }
 
 #[test]

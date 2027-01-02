@@ -238,8 +238,8 @@ reason = "Blocks crate aliasing and multi-hop super::super traversal in integrat
 name = "leanker-macros-no-compile-time-io"
 files = ["rust/leanker-macros/src/**/*.rs"]
 forbid_imports = [
-  '^(?:::)?std::(?:fs|process|net|env|ffi)\b',
-  '^(?:::)?std::\{(?:.*[,{]\s*)?(?:fs|process|net|env|ffi)(?=::|(?:\s+)?as\b|\s*[,}])',
+  '^(?:::)?std::(?:fs|process|net|env|ffi)(?:$|::|as[A-Za-z_])',
+  '^(?:::)?std::\{(?:.*[,{])?(?:fs|process|net|env|ffi)(?=::|as[A-Za-z_]|[,}])',
 ]
 forbid_patterns = ['\bstd\s*::\s*(?:fs|process|net|env|ffi)\b']
 reason = "Contract macros transform tokens without filesystem, process, network, environment, or FFI access."

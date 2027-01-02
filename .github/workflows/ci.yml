@@ -84,57 +84,123 @@ jobs:
         with:
           foundry-ref: 7b22cd183276c9f847f17928c7e8ec4f2e633901
           with-bun: "false"
-      - name: Derive deterministic lane and shard keys
+      - name: Derive deterministic lane keys
         id: lane
         run: |
           python3 - << 'PY' >> "$GITHUB_OUTPUT"
-          import hashlib, json, os, re
+          import hashlib, json
           key_tuple = ("", "rust", "", "")
           auto_digest = hashlib.sha256(json.dumps(("rust", "", "")).encode("utf-8")).hexdigest()[:8]
-          label = f"auto:rust#{auto_digest}"
           digest = hashlib.sha256(json.dumps(key_tuple).encode("utf-8")).hexdigest()[:8]
-          slug = f"rust-{digest}"
-          rid = os.environ["GITHUB_RUN_ID"]
-          att = os.environ["GITHUB_RUN_ATTEMPT"]
-          print(f"label={label}")
-          print(f"prep_id={slug}-prep-{rid}-{att}-")
-          print(f"prepared_artifact={slug}-prepared-revisions-{rid}-{att}")
+          print(f"label=auto:rust#{auto_digest}")
+          print(f"slug=rust-{digest}")
           PY
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ${{ steps.lane.outputs.prepared_artifact }}
-          path: ${{ runner.temp }}/prepared
-          merge-multiple: true
+          pattern: ${{ steps.lane.outputs.slug }}-prepared-revisions-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/prepared-all
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: ${{ steps.lane.outputs.prep_id }}paired-shard-*-attempt-*
+          pattern: ${{ steps.lane.outputs.slug }}-prep-${{ github.run_id }}-*-paired-shard-*-attempt-*
           path: ${{ runner.temp }}/shards
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ${{ steps.lane.outputs.slug }}-pr-benchmark-report-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/reports
       - name: Publish Check Run, SVGs & PR report
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
           BENCH_RES: ${{ needs.pr-benchmarks.result }}
+          LANE_SLUG: ${{ steps.lane.outputs.slug }}
           FOUNDRY_BENCH_LANE: ${{ steps.lane.outputs.label }}
-          FOUNDRY_SHARD_PREFIX: ${{ steps.lane.outputs.prep_id }}
         run: |
-          set -euo pipefail
-          PREP_JSON="${RUNNER_TEMP}/prepared/prepared.json"
-          if [ -f "$PREP_JSON" ]; then
-            EXPECTED=$(python3 -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["shardCount"]))' "$PREP_JSON")
-            shopt -s nullglob
-            SHARDS=("${RUNNER_TEMP}/shards/${FOUNDRY_SHARD_PREFIX}"paired-shard-*-attempt-*)
-            if [ "${#SHARDS[@]}" -ge "$EXPECTED" ] && [ "$EXPECTED" -gt 0 ]; then
-              foundry continuous publish-pr                 --prepared "${RUNNER_TEMP}/prepared"                 --shards "${RUNNER_TEMP}/shards"                 --out "${RUNNER_TEMP}/published-report"                 --pr "$PR_NUMBER"                 --sha "$HEAD_SHA"                 --publish
-              exit 0
-            fi
-          fi
-          if [ "$BENCH_RES" = "success" ]; then
-            foundry continuous publish-pr               --no-baseline               --project leanker               --out "${RUNNER_TEMP}/published-report"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
-          else
-            foundry continuous publish-pr               --inconclusive               --project leanker               --out "${RUNNER_TEMP}/published-report"               --pr "$PR_NUMBER"               --sha "$HEAD_SHA"               --publish
-            exit 1
-          fi
+          python3 - << 'PY'
+          import json, os, re, subprocess, sys
+          from pathlib import Path
+
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          slug = os.environ["LANE_SLUG"]
+          run_id = os.environ["RUN_ID"]
+          pr_num = os.environ["PR_NUMBER"]
+          head_sha = os.environ["HEAD_SHA"]
+          bench_res = os.environ["BENCH_RES"]
+          out_dir = str(tmp / "published-report")
+
+          def latest_by_attempt(root: Path, prefix: str):
+              if not root.is_dir():
+                  return None
+              pat = re.compile(rf"^{re.escape(prefix)}(\d+)$")
+              best = None
+              for child in root.iterdir():
+                  m = pat.match(child.name)
+                  if m and child.is_dir():
+                      att = int(m.group(1))
+                      if best is None or att > best[0]:
+                          best = (att, child)
+              return best
+
+          prep = latest_by_attempt(tmp / "prepared-all", f"{slug}-prepared-revisions-{run_id}-")
+          shards_root = tmp / "shards"
+          if prep is not None and (prep[1] / "prepared.json").is_file():
+              prep_att, prep_dir = prep
+              shard_prefix = f"{slug}-prep-{run_id}-{prep_att}-"
+              expected = int(json.loads((prep_dir / "prepared.json").read_text())["shardCount"])
+              found = (
+                  [p for p in shards_root.iterdir() if p.is_dir() and p.name.startswith(f"{shard_prefix}paired-shard-")]
+                  if shards_root.is_dir()
+                  else []
+              )
+              if expected > 0 and len(found) >= expected:
+                  env = dict(os.environ, FOUNDRY_SHARD_PREFIX=shard_prefix)
+                  rc = subprocess.run(
+                      [
+                          "foundry", "continuous", "publish-pr",
+                          "--prepared", str(prep_dir),
+                          "--shards", str(shards_root),
+                          "--out", out_dir,
+                          "--pr", pr_num,
+                          "--sha", head_sha,
+                          "--publish",
+                      ],
+                      env=env,
+                  ).returncode
+                  sys.exit(rc)
+
+          rep = latest_by_attempt(tmp / "reports", f"{slug}-pr-benchmark-report-{run_id}-")
+          verdict = None
+          if rep is not None and (rep[1] / "verdict.json").is_file():
+              verdict = json.loads((rep[1] / "verdict.json").read_text()).get("verdict")
+
+          if bench_res == "success" and verdict == "no-baseline":
+              rc = subprocess.run(
+                  [
+                      "foundry", "continuous", "publish-pr",
+                      "--no-baseline",
+                      "--project", "leanker",
+                      "--out", out_dir,
+                      "--pr", pr_num,
+                      "--sha", head_sha,
+                      "--publish",
+                  ]
+              ).returncode
+              sys.exit(rc)
+
+          subprocess.run(
+              [
+                  "foundry", "continuous", "publish-pr",
+                  "--inconclusive",
+                  "--project", "leanker",
+                  "--out", out_dir,
+                  "--pr", pr_num,
+                  "--sha", head_sha,
+                  "--publish",
+              ]
+          )
+          sys.exit(1)
+          PY
 
   main-benchmarks:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

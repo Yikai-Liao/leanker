@@ -118,7 +118,7 @@ jobs:
           FOUNDRY_BENCH_LANE: ${{ steps.lane.outputs.label }}
         run: |
           python3 - << 'PY'
-          import json, os, re, subprocess, sys
+          import json, os, re, shutil, subprocess, sys
           from pathlib import Path
 
           tmp = Path(os.environ["RUNNER_TEMP"])
@@ -142,33 +142,6 @@ jobs:
                           best = (att, child)
               return best
 
-          prep = latest_by_attempt(tmp / "prepared-all", f"{slug}-prepared-revisions-{run_id}-")
-          shards_root = tmp / "shards"
-          if prep is not None and (prep[1] / "prepared.json").is_file():
-              prep_att, prep_dir = prep
-              shard_prefix = f"{slug}-prep-{run_id}-{prep_att}-"
-              expected = int(json.loads((prep_dir / "prepared.json").read_text())["shardCount"])
-              found = (
-                  [p for p in shards_root.iterdir() if p.is_dir() and p.name.startswith(f"{shard_prefix}paired-shard-")]
-                  if shards_root.is_dir()
-                  else []
-              )
-              if expected > 0 and len(found) >= expected:
-                  env = dict(os.environ, FOUNDRY_SHARD_PREFIX=shard_prefix)
-                  rc = subprocess.run(
-                      [
-                          "foundry", "continuous", "publish-pr",
-                          "--prepared", str(prep_dir),
-                          "--shards", str(shards_root),
-                          "--out", out_dir,
-                          "--pr", pr_num,
-                          "--sha", head_sha,
-                          "--publish",
-                      ],
-                      env=env,
-                  ).returncode
-                  sys.exit(rc)
-
           rep = latest_by_attempt(tmp / "reports", f"{slug}-pr-benchmark-report-{run_id}-")
           verdict = None
           if rep is not None and (rep[1] / "verdict.json").is_file():
@@ -187,6 +160,43 @@ jobs:
                   ]
               ).returncode
               sys.exit(rc)
+
+          can_publish_measured = (
+              (bench_res == "success" and verdict == "pass")
+              or (bench_res != "success" and verdict == "regression")
+          )
+          prep = latest_by_attempt(tmp / "prepared-all", f"{slug}-prepared-revisions-{run_id}-")
+          shards_root = tmp / "shards"
+          if can_publish_measured and prep is not None and (prep[1] / "prepared.json").is_file():
+              prep_att, prep_dir = prep
+              shard_prefix = f"{slug}-prep-{run_id}-{prep_att}-"
+              expected = int(json.loads((prep_dir / "prepared.json").read_text())["shardCount"])
+              slot_pat = re.compile(rf"^{re.escape(shard_prefix)}paired-shard-(\d+)-attempt-(\d+)$")
+              selected_dir = tmp / "selected-shards"
+              shutil.rmtree(selected_dir, ignore_errors=True)
+              selected_dir.mkdir(parents=True, exist_ok=True)
+              slots = set()
+              if shards_root.is_dir():
+                  for child in shards_root.iterdir():
+                      m = slot_pat.match(child.name)
+                      if m and child.is_dir():
+                          slots.add(m.group(1))
+                          shutil.move(str(child), str(selected_dir / child.name))
+              if expected > 0 and len(slots) >= expected:
+                  env = dict(os.environ, FOUNDRY_SHARD_PREFIX=shard_prefix)
+                  rc = subprocess.run(
+                      [
+                          "foundry", "continuous", "publish-pr",
+                          "--prepared", str(prep_dir),
+                          "--shards", str(selected_dir),
+                          "--out", out_dir,
+                          "--pr", pr_num,
+                          "--sha", head_sha,
+                          "--publish",
+                      ],
+                      env=env,
+                  ).returncode
+                  sys.exit(rc)
 
           subprocess.run(
               [

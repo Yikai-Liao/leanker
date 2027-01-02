@@ -93,6 +93,52 @@ fn default_imports_expose_public_providers_only() {
     check_olean_paths(&[out], &[root], &policy(&[], &[])).unwrap();
 }
 
+fn cli(cmd: &str, root: &Path, require: &str, paths: &[&Path], missing: Option<&str>) {
+    let output = Command::new(env!("CARGO_BIN_EXE_lk"))
+        .args([cmd, "--require", require, "--olean-root"])
+        .arg(root)
+        .args(paths)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    if let Some(name) = missing {
+        assert_eq!(output.status.code(), Some(1), "{stdout}");
+        assert!(
+            stdout.contains(&format!("missing required {name}")),
+            "{stdout}"
+        );
+    } else {
+        assert!(output.status.success(), "{stdout}");
+    }
+}
+
+fn alias_and_own_id(target: &str) -> String {
+    format!(
+        r#"{}
+{{"in":3,"str":{{"pre":0,"str":"OwnId"}}}}
+{{"thm":{{"name":3,"type":4,"value":6}}}}"#,
+        alias("Alias", target)
+    )
+}
+
+#[test]
+fn replay_expands_imports_for_every_checked_root_proof() {
+    let scratch = Scratch::new();
+    let base = scratch.write("Base.ndjson", theorem("BaseId"));
+    success(&export(&base, &scratch.path("Base.olean"), ""));
+    let source = scratch.write("Alias.ndjson", alias_and_own_id("BaseId"));
+    let out = scratch.path("Alias.olean");
+    success(&export(
+        &source,
+        &out,
+        r#","imports":["Base"],"require":["OwnId"]"#,
+    ));
+    let report =
+        check_olean_paths(std::slice::from_ref(&out), &[], &policy(&["OwnId"], &[])).unwrap();
+    assert_eq!(report.declarations, 3);
+    cli("check", &scratch.0, "OwnId", &[&out], None);
+}
+
 #[test]
 fn public_proof_must_resolve_its_own_private_dependencies() {
     let scratch = Scratch::new();
@@ -106,15 +152,7 @@ fn public_proof_must_resolve_its_own_private_dependencies() {
     assert_eq!(&middle[flags..flags + 3], &[1, 0, 0]);
     middle[flags..flags + 3].copy_from_slice(&[0, 1, 0]);
     scratch.write("ConeMiddle.olean", middle);
-    let source = scratch.write(
-        "Alias.ndjson",
-        format!(
-            r#"{}
-{{"in":3,"str":{{"pre":0,"str":"OwnId"}}}}
-{{"thm":{{"name":3,"type":4,"value":6}}}}"#,
-            alias("Alias", "PublicId")
-        ),
-    );
+    let source = scratch.write("Alias.ndjson", alias_and_own_id("PublicId"));
     let out = scratch.write("Alias.olean", "original");
     // Requiring OwnId must not skip replaying the unrelated Alias proof.
     for extra in [
@@ -261,6 +299,85 @@ fn destination_cannot_complete_a_dangling_import_link() {
     assert!(!dest.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn publication_cannot_activate_a_provider_companion() {
+    use std::os::unix::fs::symlink;
+
+    let scratch = Scratch::new();
+    let base = scratch.write("Base.ndjson", theorem("BaseId"));
+    success(&export(&base, &scratch.path("Base.olean"), ""));
+    let middle = scratch.write("Middle.ndjson", alias("MiddleId", "BaseId"));
+    success(&export(
+        &middle,
+        &scratch.path("Middle.olean"),
+        r#","imports":["Base"]"#,
+    ));
+    let dest = scratch.path("Derived.olean");
+    symlink("Derived.olean", scratch.path("target")).unwrap();
+    symlink("target", scratch.path("Base.olean.server")).unwrap();
+    scratch.write("Base.olean.private", "malformed");
+    for (module, id) in [("Base", "BaseId"), ("Middle", "MiddleId")] {
+        let source = scratch.write("Derived.ndjson", alias("DerivedId", id));
+        let imports = format!(r#","imports":["{module}"]"#);
+        let result = run_json_cmd(&export(&source, &dest, &imports));
+        assert!(!dest.exists(), "{result}");
+        assert!(result.contains("Base.olean.server"), "{result}");
+
+        let neighbor = scratch.path("Neighbor.olean");
+        success(&export(&source, &neighbor, &imports));
+        check_olean_paths(&[neighbor], &[], &policy(&["DerivedId"], &[])).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn publication_protects_private_links_to_output_bundle_paths() {
+    let scratch = Scratch::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/olean/cone");
+    for suffix in ["", ".server"] {
+        let name = format!("ConeProvider.olean{suffix}");
+        std::fs::copy(root.join(&name), scratch.path(&name)).unwrap();
+    }
+    let source = scratch.write("Own.ndjson", theorem("OwnId"));
+    let dest = scratch.path("Own.olean");
+    let private = scratch.path("ConeProvider.olean.private");
+    for suffix in ["", ".server", ".private"] {
+        std::os::unix::fs::symlink(scratch.path(&format!("Own.olean{suffix}")), &private).unwrap();
+        let result = run_json_cmd(&export(&source, &dest, r#","imports":["ConeProvider"]"#));
+        assert!(!dest.exists(), "{result}");
+        assert!(result.contains("ConeProvider.olean.private"), "{result}");
+        std::fs::remove_file(&private).unwrap();
+    }
+}
+
+#[test]
+fn full_graph_checks_do_not_expose_private_proofs_as_requirements() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/olean/cone");
+    let empty = root.join("ConeRoot.olean");
+    cli("check", &root, "PublicId", &[&empty], None);
+    cli("check", &root, "HiddenId", &[&empty], Some("HiddenId"));
+    let private = root.join("ConeProvider.olean.private");
+    cli("verify", &root, "HiddenId", &[&private], Some("HiddenId"));
+
+    let opened = success(r#"{"cmd":"session_open"}"#);
+    let id = opened
+        .split_once("\"session_id\":")
+        .unwrap()
+        .1
+        .trim_end_matches('}');
+    let middle = root.join("ConeMiddle.olean");
+    let verify = |name: &str| {
+        format!(
+            r#"{{"cmd":"verify","session_id":{id},"sources":[{middle:?}],"require":["{name}"]}}"#
+        )
+    };
+    success(&verify("PublicId"));
+    let result = run_json_cmd(&verify("HiddenId"));
+    success(&format!(r#"{{"cmd":"session_close","session_id":{id}}}"#));
+    assert!(result.contains("missing required HiddenId"), "{result}");
+}
+
 #[test]
 fn replay_rejects_a_private_required_theorem() {
     let scratch = Scratch::new();
@@ -312,5 +429,27 @@ fn replay_rejects_a_private_required_theorem() {
             r#","imports":["ConeMiddle"],"olean_roots":[{root:?}],"require":["PublicId","OwnId"]"#
         ),
     ));
-    check_olean_paths(&[out], &[root], &policy(&["PublicId", "OwnId"], &[])).unwrap();
+    check_olean_paths(
+        std::slice::from_ref(&out),
+        std::slice::from_ref(&root),
+        &policy(&["PublicId", "OwnId"], &[]),
+    )
+    .unwrap();
+    let other = scratch.write("Other.ndjson", theorem("OtherId"));
+    let second = scratch.path("Other.olean");
+    success(&export(&other, &second, ""));
+    for cmd in ["check", "verify"] {
+        cli(cmd, &root, "PublicId,OwnId", &[&out], None);
+        cli(cmd, &root, "PublicId,OtherId", &[&out, &second], None);
+        cli(cmd, &root, "OtherId,PublicId", &[&other, &out], None);
+        for name in ["MissingId", "HiddenId"] {
+            cli(
+                cmd,
+                &root,
+                &format!("PublicId,{name}"),
+                &[&out, &second],
+                Some(name),
+            );
+        }
+    }
 }

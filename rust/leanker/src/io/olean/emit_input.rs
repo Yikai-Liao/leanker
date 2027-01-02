@@ -3,10 +3,10 @@
 //! Retain the exact bodies admitted by the existing importers, only on the export path.
 
 use super::{
-    CheckedModule, DeferredValue, LoadedModule, ModBackend, ModuleDecodeCaches, bundle_parts,
-    dfs_load_module, discover_olean_roots, discover_olean_roots_at, import_candidates,
-    import_relative_path, infer_module_name_from_roots, kerr, normalize_base_olean, public_summary,
-    ser_err, validate_olean_path, verify_modules,
+    CheckedModule, DeferredValue, LoadedModule, ModBackend, ModuleDecodeCaches, bundle_companions,
+    bundle_parts, dfs_load_module, discover_olean_roots, discover_olean_roots_at,
+    import_candidates, import_relative_path, infer_module_name_from_roots, kerr,
+    normalize_base_olean, public_providers, ser_err, validate_olean_path, verify_modules,
 };
 use crate::io::import::{CheckOptions, DeferredTask, ImporterSession, export_records};
 use crate::syntax::theory::{DeclKind, WfCache};
@@ -47,8 +47,6 @@ pub(super) struct Imports {
 }
 
 impl Imports {
-    // Full bundles supply checked bodies and policy facts. Default import edges
-    // expose only the declarations reachable through public ModuleData records.
     fn new(
         env: &mut Environment,
         direct: Vec<NameId>,
@@ -58,21 +56,8 @@ impl Imports {
         roots: ImportRoots,
         opts: &CheckOptions,
     ) -> Result<Self, KernelError> {
-        let mut pending: Vec<_> = direct.iter().map(|&n| format_name(&env.names, n)).collect();
-        let by_name: HashMap<_, _> = modules.iter().map(|m| (m.label.as_str(), m)).collect();
-        let mut seen = HashSet::new();
-        let mut public = HashSet::new();
-        while let Some(label) = pending.pop() {
-            if !seen.insert(label.clone()) {
-                continue;
-            }
-            let m = by_name
-                .get(label.as_str())
-                .ok_or_else(|| kerr(format!("missing_import: {label}")))?;
-            let summary = public_summary(&label, &m.parts[0])?;
-            public.extend(summary.providers(&mut env.names));
-            pending.extend(summary.imports.into_iter().map(|(name, _)| name));
-        }
+        let labels = direct.iter().map(|&n| format_name(&env.names, n)).collect();
+        let public = public_providers(env, modules, labels)?;
         Ok(Self {
             direct,
             providers,
@@ -90,6 +75,8 @@ impl Imports {
         }
         let roots = discover_olean_roots_at([dest.to_path_buf()], &self.roots.extra);
         let output_label = infer_module_name_from_roots(dest, &roots);
+        let [server, private] = bundle_companions(dest);
+        let output = [dest, &server, &private];
         for (name, checked) in &self.providers {
             let shadow = || {
                 kerr(format!(
@@ -101,34 +88,17 @@ impl Imports {
                 return Err(shadow());
             }
             let rel = import_relative_path(name)?;
-            let is_output = |candidate: &Path| {
-                candidate.file_name() == dest.file_name()
-                    && candidate
-                        .parent()
-                        .and_then(|p| fs::canonicalize(p).ok())
-                        .as_deref()
-                        == dest.parent()
-            };
             let mut resolved = None;
             for candidate in import_candidates(&roots, &rel) {
-                if is_output(&candidate) {
+                if same_entry(&candidate, dest) {
                     return Err(shadow());
                 }
+                check_import_link(&candidate, &output)?;
                 if candidate.is_file() {
                     resolved = Some(fs::canonicalize(&candidate).map_err(|e| {
                         kerr(format!("missing_import: {}: {e}", candidate.display()))
                     })?);
                     break;
-                }
-                // A dangling link ahead of the checked provider could become
-                // resolvable as soon as the output is written.
-                if fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_symlink())
-                    && fs::canonicalize(&candidate).is_err()
-                {
-                    return Err(kerr(format!(
-                        "unsupported_format: unresolved import link for {name}: {}",
-                        candidate.display()
-                    )));
                 }
             }
             let actual = resolved.ok_or_else(|| {
@@ -147,9 +117,57 @@ impl Imports {
                     actual.display()
                 )));
             }
+            // bundle_parts omits a dangling server and any private part behind
+            // it. Publication must not change which parts the reader opens.
+            for part in bundle_companions(&normalize_base_olean(checked)) {
+                check_import_link(&part, &output)?;
+            }
         }
         Ok(roots)
     }
+}
+
+// The destination has a canonical parent, but the file may not exist yet.
+fn same_entry(candidate: &Path, dest: &Path) -> bool {
+    candidate.file_name() == dest.file_name()
+        && candidate
+            .parent()
+            .and_then(|p| fs::canonicalize(p).ok())
+            .as_deref()
+            == dest.parent()
+}
+
+// Follow the final symlinks one at a time: canonicalize cannot resolve a
+// missing target and would skip an existing link about to be replaced.
+fn check_import_link(path: &Path, output: &[&Path]) -> Result<(), KernelError> {
+    let inspect = |e| {
+        kerr(format!(
+            "engine_internal: inspecting {}: {e}",
+            path.display()
+        ))
+    };
+    let mut current = path.to_path_buf();
+    for _ in 0..64 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => {}
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(inspect(e)),
+        }
+        let link = fs::read_link(&current).map_err(inspect)?;
+        current = current.with_file_name(link);
+        if let Some(target) = output.iter().find(|dest| same_entry(&current, dest)) {
+            return Err(kerr(format!(
+                "unsupported_format: unresolved import link {} points into output bundle {}",
+                path.display(),
+                target.display()
+            )));
+        }
+    }
+    Err(kerr(format!(
+        "unsupported_format: too many import links at {}",
+        path.display()
+    )))
 }
 
 fn replay_options(opts: &CheckOptions) -> CheckOptions {

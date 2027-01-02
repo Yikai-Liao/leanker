@@ -17,16 +17,22 @@ fn requested_bundle(path: &Path) -> (PathBuf, usize) {
     (path.to_path_buf(), 1)
 }
 
-pub(crate) fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
+fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
     let mut os = base_olean.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
+pub(super) fn bundle_companions(base: &Path) -> [PathBuf; 2] {
+    [
+        sibling_part(base, ".server"),
+        sibling_part(base, ".private"),
+    ]
+}
+
 pub(super) fn bundle_parts(path: &Path) -> Vec<PathBuf> {
     let (base, required) = requested_bundle(path);
-    let server = sibling_part(&base, ".server");
-    let private = sibling_part(&base, ".private");
+    let [server, private] = bundle_companions(&base);
     let mut parts = vec![base];
     if required >= 2 || server.is_file() {
         parts.push(server);
@@ -59,8 +65,7 @@ pub(crate) fn validate_olean_path(path: &Path) -> Result<(), KernelError> {
             .map_err(|e| kerr(format!("missing_import: {}: {e}", base.display())))?;
         // Import resolution follows the canonical public file. Do not accept an
         // explicit sibling that normalization would replace with another file.
-        for (part, suffix) in parts[1..required].iter().zip([".server", ".private"]) {
-            let sibling = sibling_part(&canonical, suffix);
+        for (part, sibling) in parts[1..required].iter().zip(bundle_companions(&canonical)) {
             let requested = fs::canonicalize(part);
             if !sibling.is_file()
                 || requested.is_err()

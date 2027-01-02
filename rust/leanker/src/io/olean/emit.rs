@@ -562,7 +562,7 @@ fn emit_with_roots(
                 ));
             }
         }
-        super::verify_olean_cone([super::ConeSource::Emitted(&bytes)], roots, replay)?;
+        super::verify_olean_cone([super::ConeSource::Emitted(&bytes)], roots, replay, &[])?;
     } else if module.start_order != 0 || !replay.required_constants.is_empty() {
         // The in-memory prelude is not a Lean import. Replay without it.
         super::load_olean_bytes(&bytes, replay, None)
@@ -662,8 +662,7 @@ pub fn write_olean_path(
 }
 
 fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelError> {
-    for suffix in [".server", ".private"] {
-        let part = super::sibling_part(path, suffix);
+    for part in super::bundle_companions(path) {
         match fs::symlink_metadata(&part) {
             Ok(_) => {
                 return Err(kerr(format!(

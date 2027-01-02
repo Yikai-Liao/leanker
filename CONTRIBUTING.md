@@ -2,11 +2,11 @@
 
 ## Validation
 
-Keep tests focused on public contracts, safety/ownership invariants, and boundary conditions. Run `bun run --silent tools check` alongside the affected language test suite before committing.
+Keep tests focused on public contracts, safety/ownership invariants, and boundary conditions. Run `bun run --silent tools check` before committing. For Rust changes, also run `cargo test --workspace --all-targets` and `cargo test --workspace --doc`.
 
 ## Performance changes
 
-Pull-request performance acceptance is governed by paired A/B benchmarks (`time_ratio = T_current / T_baseline`) outside the 99% exact binomial ±5% deadzone, paired with per-language Core Engine Production SLOC accounting.
+Use the [paired benchmark and production SLOC gates](docs/development/benchmarking.md#pull-request-gates) to evaluate performance changes.
 
 ## Commit messages
 

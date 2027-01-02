@@ -6,6 +6,7 @@ Build a small, reliable Rust proof engine with thin public adapters and mechanic
 
 | Task | Read |
 |---|---|
+| Project direction or source verification | [Rust surface and LkIR design](docs/design/rust-surface-and-lkir.md), [roadmap](ROADMAP.md) |
 | Behavior, safety, or memory guarantees | [Semantics](conformance/semantics.md), [engine reference](docs/design/engine.md), [validation](CONTRIBUTING.md#validation) |
 | Performance-sensitive engine changes | [Engine reference](docs/design/engine.md) and [benchmarking](docs/development/benchmarking.md) |
 | Mechanical boundaries or Core SLOC | [`policy.toml`](policy.toml), [review rules](.agentic-review.md) |

@@ -18,10 +18,29 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+// Source ancestors help locate inputs but must not outrank the output's
+// ancestors when simulating replay with the caller's search path.
+#[derive(Default)]
+pub(super) struct ImportRoots {
+    pub(super) extra: Vec<PathBuf>,
+    pub(super) resolved: Vec<PathBuf>,
+}
+
+impl ImportRoots {
+    pub(super) fn new(sources: &[PathBuf], extra: &[PathBuf]) -> Self {
+        Self {
+            extra: extra.to_vec(),
+            resolved: discover_olean_roots(sources, extra),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Imports {
     pub(super) direct: Vec<NameId>,
     pub(super) dependencies: HashSet<String>,
+    pub(super) roots: ImportRoots,
+    pub(super) replay: CheckOptions,
     pub(super) inputs: HashSet<PathBuf>,
     pub(super) public: HashSet<NameId>,
 }
@@ -34,6 +53,8 @@ impl Imports {
         direct: Vec<NameId>,
         modules: &[LoadedModule],
         paths: HashSet<PathBuf>,
+        roots: ImportRoots,
+        opts: &CheckOptions,
     ) -> Result<Self, KernelError> {
         let mut pending: Vec<_> = direct.iter().map(|&n| format_name(&env.names, n)).collect();
         let by_name: HashMap<_, _> = modules.iter().map(|m| (m.label.as_str(), m)).collect();
@@ -53,6 +74,13 @@ impl Imports {
         Ok(Self {
             direct,
             dependencies: modules.iter().map(|m| m.label.clone()).collect(),
+            roots,
+            // Seed every emitted declaration, not just the user's requested subset.
+            replay: CheckOptions {
+                jobs: opts.jobs,
+                allowed_axioms: opts.allowed_axioms.clone(),
+                ..Default::default()
+            },
             inputs: input_paths(paths)?,
             public,
         })
@@ -62,7 +90,7 @@ impl Imports {
 // Bind the emitted import list to the environment it actually supplied.
 pub(super) fn verified_base(
     imports: &[String],
-    roots: &[PathBuf],
+    roots: ImportRoots,
     opts: &CheckOptions,
 ) -> Result<CheckedModule, KernelError> {
     let mut direct = HashSet::new();
@@ -75,6 +103,7 @@ pub(super) fn verified_base(
         }
         let rel = import_relative_path(name)?;
         let path = roots
+            .resolved
             .iter()
             .map(|root| root.join(&rel))
             .find(|p| p.is_file())
@@ -86,7 +115,7 @@ pub(super) fn verified_base(
         dfs_load_module(
             &path,
             Some(name.clone()),
-            roots,
+            &roots.resolved,
             &mut HashSet::new(),
             &mut visited,
             &mut names,
@@ -100,7 +129,7 @@ pub(super) fn verified_base(
         .iter()
         .map(|s| intern_dotted_name(&mut verified.env.names, s))
         .collect();
-    let imports = Imports::new(&mut verified.env, direct, &modules, visited)?;
+    let imports = Imports::new(&mut verified.env, direct, &modules, visited, roots, opts)?;
     CheckedModule::from_checked(
         verified.env,
         None,
@@ -238,12 +267,12 @@ pub(super) fn load(
     let base = if imports.is_empty() {
         None
     } else {
-        let roots = discover_olean_roots(&[path.to_path_buf()], roots);
+        let roots = ImportRoots::new(&[path.to_path_buf()], roots);
         let base_opts = CheckOptions {
             required_constants: Vec::new(),
             ..opts.clone()
         };
-        Some(verified_base(imports, &roots, &base_opts)?)
+        Some(verified_base(imports, roots, &base_opts)?)
     };
     let mut module = ndjson(&bytes, opts, base, syntax)?;
     module.record_source(path)?;
@@ -258,13 +287,13 @@ fn binary(
 ) -> Result<CheckedModule, KernelError> {
     validate_olean_path(path)?;
     let path = normalize_base_olean(path);
-    let roots = discover_olean_roots(std::slice::from_ref(&path), roots);
+    let roots = ImportRoots::new(std::slice::from_ref(&path), roots);
     let mut modules = Vec::new();
     let mut visited = HashSet::new();
     dfs_load_module(
         &path,
         None,
-        &roots,
+        &roots.resolved,
         &mut HashSet::new(),
         &mut visited,
         &mut HashSet::new(),
@@ -341,7 +370,7 @@ fn binary(
             bodies.insert(d.name, decoder.expr(value_ptr)?);
         }
     }
-    let imports = Imports::new(&mut env, direct, &modules[..root_idx], visited)?;
+    let imports = Imports::new(&mut env, direct, &modules[..root_idx], visited, roots, opts)?;
     CheckedModule::from_checked(
         env,
         Some(start_order),

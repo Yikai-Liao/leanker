@@ -15,13 +15,31 @@ pub(crate) struct PublicModSummary {
     pub(crate) const_locals: Vec<u32>,
 }
 
-pub(crate) fn extract_public_summary(
-    label: &str,
-    canon: &Path,
-) -> Result<PublicModSummary, KernelError> {
-    let b0 =
-        fs::read(canon).map_err(|e| kerr(format!("failed reading `{}`: {e}", canon.display())))?;
-    public_summary(label, &b0)
+// A pending export has no public file yet. Index and activate its bytes
+// through the same cone as on-disk roots, including importAll companions.
+pub(super) enum ConeSource<'a> {
+    File(PathBuf),
+    Emitted(&'a [u8]),
+}
+
+impl ConeSource<'_> {
+    fn summary(&self, label: &str) -> Result<PublicModSummary, KernelError> {
+        match self {
+            Self::File(path) => {
+                let bytes = fs::read(path)
+                    .map_err(|e| kerr(format!("failed reading `{}`: {e}", path.display())))?;
+                public_summary(label, &bytes)
+            }
+            Self::Emitted(bytes) => public_summary(label, bytes),
+        }
+    }
+
+    fn bundle(&self) -> Result<Vec<Vec<u8>>, KernelError> {
+        match self {
+            Self::File(path) => read_olean_bundle(path),
+            Self::Emitted(bytes) => Ok(vec![bytes.to_vec()]),
+        }
+    }
 }
 
 pub(super) fn public_summary(label: &str, bytes: &[u8]) -> Result<PublicModSummary, KernelError> {
@@ -130,8 +148,8 @@ pub(crate) struct ActiveConeModule {
     pub(crate) group_expanded: Vec<bool>,
 }
 
-pub(crate) struct ConeModuleSlot {
-    pub(crate) canon: PathBuf,
+pub(crate) struct ConeModuleSlot<'a> {
+    source: ConeSource<'a>,
     pub(crate) label: String,
     pub(crate) imports: Vec<usize>,
     pub(crate) public_indexed: bool,
@@ -139,10 +157,10 @@ pub(crate) struct ConeModuleSlot {
     pub(crate) active: Option<ActiveConeModule>,
 }
 
-pub(crate) struct ConeBuilder {
+pub(crate) struct ConeBuilder<'a> {
     pub(crate) env: Environment,
     pub(crate) roots: Vec<PathBuf>,
-    pub(crate) slots: Vec<ConeModuleSlot>,
+    pub(crate) slots: Vec<ConeModuleSlot<'a>>,
     pub(crate) path_to_mid: HashMap<PathBuf, usize>,
     pub(crate) name_to_mid: HashMap<String, usize>,
     pub(crate) first_provider: FlatMap<NameId, u32>,
@@ -150,24 +168,22 @@ pub(crate) struct ConeBuilder {
     pub(crate) ancestors_cache: HashMap<usize, HashSet<usize>>,
 }
 
-impl ConeBuilder {
-    pub(crate) fn register_slot(&mut self, canon: PathBuf, opt_name: Option<String>) -> usize {
-        if let Some(&mid) = self.path_to_mid.get(&canon) {
-            return mid;
-        }
-        if let Some(ref mn) = opt_name
-            && let Some(&mid) = self.name_to_mid.get(mn)
-        {
-            return mid;
-        }
-        let label = opt_name
-            .or_else(|| infer_module_name_from_roots(&canon, &self.roots))
-            .unwrap_or_else(|| canon.display().to_string());
+impl<'a> ConeBuilder<'a> {
+    pub(super) fn register_slot(&mut self, source: ConeSource<'a>, label: String) -> usize {
         let mid = self.slots.len();
-        self.path_to_mid.insert(canon.clone(), mid);
+        if let ConeSource::File(path) = &source {
+            if let Some(&existing) = self
+                .path_to_mid
+                .get(path)
+                .or_else(|| self.name_to_mid.get(&label))
+            {
+                return existing;
+            }
+            self.path_to_mid.insert(path.clone(), mid);
+        }
         self.name_to_mid.insert(label.clone(), mid);
         self.slots.push(ConeModuleSlot {
-            canon,
+            source,
             label,
             imports: Vec::new(),
             public_indexed: false,
@@ -198,7 +214,7 @@ impl ConeBuilder {
             )));
         };
         let canon = fs::canonicalize(&found).unwrap_or(found);
-        Ok(self.register_slot(canon, Some(imp_name)))
+        Ok(self.register_slot(ConeSource::File(canon), imp_name))
     }
     pub(crate) fn record_provider(&mut self, nid: NameId, mid: u32) {
         if let Some(&first) = self.first_provider.get(&nid) {
@@ -227,26 +243,26 @@ impl ConeBuilder {
             }
         }
         while !wave.is_empty() {
-            let tasks: Vec<(usize, String, PathBuf)> = wave
+            let tasks: Vec<_> = wave
                 .iter()
-                .map(|&m| (m, self.slots[m].label.clone(), self.slots[m].canon.clone()))
+                .map(|&m| (m, &self.slots[m].label, &self.slots[m].source))
                 .collect();
             let mut results: Vec<(usize, PublicModSummary)> = Vec::with_capacity(tasks.len());
             if workers <= 1 || tasks.len() < 4 {
-                for (m, lbl, can) in &tasks {
-                    results.push((*m, extract_public_summary(lbl, can)?));
+                for (m, label, source) in &tasks {
+                    results.push((*m, source.summary(label)?));
                 }
             } else {
                 let out_mu: Mutex<Vec<(usize, PublicModSummary)>> =
                     Mutex::new(Vec::with_capacity(tasks.len()));
                 let err_mu: Mutex<Option<KernelError>> = Mutex::new(None);
                 let chunk_sz = (tasks.len() / (workers * 4)).clamp(1, 32);
-                let chunks: Vec<&[(usize, String, PathBuf)]> = tasks.chunks(chunk_sz).collect();
+                let chunks: Vec<_> = tasks.chunks(chunk_sz).collect();
                 let _ = rt.install(|| {
                     chunks.par_iter().try_for_each(|chunk| {
                         let mut local = Vec::with_capacity(chunk.len());
-                        for (m, lbl, can) in *chunk {
-                            match extract_public_summary(lbl, can) {
+                        for (m, label, source) in *chunk {
+                            match source.summary(label) {
                                 Ok(sum) => local.push((*m, sum)),
                                 Err(ke) => {
                                     let mut g = err_mu.lock().expect("err");
@@ -335,9 +351,8 @@ impl ConeBuilder {
             }
             return Ok(());
         }
-        let canon = self.slots[mid].canon.clone();
         let label = self.slots[mid].label.clone();
-        let parts = read_olean_bundle(&canon)?;
+        let parts = self.slots[mid].source.bundle()?;
         let raw_imports: Vec<(String, PathBuf, bool)> = {
             let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
             let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
@@ -377,7 +392,7 @@ impl ConeBuilder {
         }
         for ia_mid in import_alls {
             if !self.slots[ia_mid].private_indexed {
-                let p = read_olean_bundle(&self.slots[ia_mid].canon.clone())?;
+                let p = self.slots[ia_mid].source.bundle()?;
                 self.index_private_bundle(ia_mid, &p)?;
             }
         }

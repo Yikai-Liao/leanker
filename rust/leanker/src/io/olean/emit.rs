@@ -196,7 +196,7 @@ impl CheckedModule {
         roots: &[PathBuf],
         opts: &CheckOptions,
     ) -> Result<Self, KernelError> {
-        emit_input::verified_base(imports, &super::discover_olean_roots(&[], roots), opts)
+        emit_input::verified_base(imports, emit_input::ImportRoots::new(&[], roots), opts)
     }
 
     pub(super) fn from_checked(
@@ -528,6 +528,7 @@ impl Default for OleanEmitOptions {
 }
 
 /// Emits a single proof-only Lean 4 v2 region, or fails without returning any bytes.
+/// Imported modules must remain available for proof replay during emission.
 /// Lean compiler IR and environment extensions are not part of this format boundary.
 pub fn emit_olean_module(
     module: &CheckedModule,
@@ -536,6 +537,15 @@ pub fn emit_olean_module(
     let bytes = emit_wire::encode(module, opts)?;
     flexser::validate(&bytes, flexser::Format::Olean)
         .map_err(|e| super::ser_err("emitted .olean", e))?;
+    // Full-graph admission sees private bodies even when a reachable proof
+    // cannot resolve them on replay. Check the actual encoded references.
+    if !module.imports().is_empty() {
+        super::verify_olean_cone(
+            [super::ConeSource::Emitted(&bytes)],
+            &module.imports.roots.resolved,
+            &module.imports.replay,
+        )?;
+    }
     // The in-memory prelude is not a Lean import. Never publish a fragment
     // whose omitted prelude dependencies make standalone replay impossible.
     if module.start_order != 0 && module.imports().is_empty() {
@@ -568,8 +578,6 @@ pub fn write_olean_path(
     opts: &OleanEmitOptions,
 ) -> Result<(), KernelError> {
     validate_olean_output(path)?;
-    check_destination(path, module)?;
-    let bytes = emit_olean_module(module, opts)?;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -586,6 +594,11 @@ pub fn write_olean_path(
             path.display()
         ))
     })?;
+    let dest = fs::canonicalize(parent)
+        .map_err(|e| kerr(format!("engine_internal: resolving output directory: {e}")))?
+        .join(file_name);
+    check_destination(&dest, module)?;
+    let bytes = emit_olean_module(module, opts)?;
     let mut temp = None;
     for _ in 0..32 {
         let candidate = parent.join(format!(
@@ -630,20 +643,46 @@ pub fn write_olean_path(
     Ok(())
 }
 
-fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelError> {
-    // Discovery includes the destination parent, so the shortest inferred
-    // module name is always the file stem, even before the file exists.
-    if let Some(name) = path.file_stem()
-        && module
-            .imports
-            .dependencies
-            .contains(name.to_string_lossy().as_ref())
-    {
-        return Err(kerr(format!(
-            "unsupported_format: output would shadow imported module {}",
-            name.to_string_lossy()
-        )));
+fn check_import_paths(dest: &Path, imports: &emit_input::Imports) -> Result<(), KernelError> {
+    if imports.dependencies.is_empty() {
+        return Ok(());
     }
+    let roots = super::discover_olean_roots(&[dest.to_path_buf()], &imports.roots.extra);
+    for name in &imports.dependencies {
+        // Replay registers the inferred root label before searching the filesystem.
+        let shadow = || {
+            kerr(format!(
+                "unsupported_format: output would shadow imported module {name}"
+            ))
+        };
+        if dest.file_stem().is_some_and(|stem| stem == name.as_str()) {
+            return Err(shadow());
+        }
+        let rel = super::import_relative_path(name)?;
+        if rel.file_name() != dest.file_name() {
+            continue;
+        }
+        for root in &roots {
+            let candidate = root.join(&rel);
+            // The output need not exist yet, and a root may contain symlinks.
+            if candidate
+                .parent()
+                .and_then(|p| fs::canonicalize(p).ok())
+                .as_deref()
+                == dest.parent()
+            {
+                return Err(shadow());
+            }
+            if candidate.is_file() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_destination(path: &Path, module: &CheckedModule) -> Result<(), KernelError> {
+    check_import_paths(path, &module.imports)?;
     for suffix in [".server", ".private"] {
         let part = super::sibling_part(path, suffix);
         match fs::symlink_metadata(&part) {

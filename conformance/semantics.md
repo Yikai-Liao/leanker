@@ -41,15 +41,7 @@ All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.r
 
 The JSON driver reports `proof_rejected`, `policy_violation`, `unsupported_format`, `missing_import`, or `engine_internal`. Empty work, unknown commands and fields, and retired source formats fail closed. The trusted computing boundary is S0..S2; drivers, decoders and term producers do not extend it.
 
-## 6. Binary Module Export
-
-The S3 exporter writes a proof-only Lean 4 v2 compacted region. It emits only declarations admitted after the base environment, retains checked theorem and opaque bodies separately from reduction, and rejects missing bodies and open terms. Artifact conversion checks every emitted body even when `require` names only one result. An NDJSON or packed fragment may name checked binary imports; binary conversion retains its original root and import list. Kernel and format failures leave the destination untouched. Imported code, compiler IR, and environment extension data are not generated.
-
-Export verifies the entire transitive import graph against the axiom policy. Direct imports must be distinct, valid module names. Session syntax and well-formedness summaries never substitute for an imported environment. The built-in core prelude is not a binary import: exports built against it must also check standalone. The writer rejects non-default import flags, mutual partial or unsafe definitions, multipart destinations and overwriting any input or dependency.
-
-Quotient primitives require the canonical safe Eq family and its sole constructor Eq.refl. Admit Quot before Quot.mk, then Quot.lift and Quot.ind. Partial and unsafe definitions retain their checked bodies only for export; they do not unfold during conversion. Lean axioms cannot encode partial safety.
-
-## 7. Rust Surface
+## 6. Rust Surface
 
 `leanker` with no default features can be used in `no_std` crates. The crate-root `lk::specs!` invocation selects where contract attributes run: detached test-only modes ignore dependency feature unification, detached runtime mode uses the defining crate's test configuration or its own `runtime-contracts` feature, and inline mode uses the test configuration or `leanker/runtime-contracts` unless explicitly set to test only. A `Proof<P>` witness represents checked concrete operands, not static program verification or a CIC theorem. Source correspondence and external checker replay are not supplied by these interfaces.
 
@@ -58,3 +50,13 @@ Quotient primitives require the canonical safe Eq family and its sole constructo
 - **Coverage and ownership.** Reject empty modules, unsupported, missing, repeated or unreachable sites and exits, and fallthrough paths. A capability parameter owns the slot with its variable ID. Moves consume the old slot; branches agree at joins and loops preserve ownership on back edges. Each return transfers exactly the live slots in left-to-right result-tag order. Remove capability leaves and collapse one-sided pairs for the pure result. With no payload, only the literal natural zero is valid and `Result` is unavailable.
 - **Computation.** `BitVec(w)` uses unsigned naturals modulo `2^w` for widths 1–128, including parameter entry. Shifts by at least the width yield zero. `Beq`, `Blt` and `Ble` compute Boolean comparisons; `Eq`, `Lt` and `Le` form propositions. Branches require Booleans. Explicit type trees support at most 128 nested products. The verifier rejects lowered CIC terms taller than 768 nodes on any path with `TypeError`; standalone model digests have no depth limit. `BoundedFold` uses `Nat.rec` with zero-based indices. Unbounded loops require `partial`. Every partial function is structural only, even without a loop: it cannot carry contracts or proofs, be called or refined, or emit declarations.
 - **Claims.** Boolean contracts assert equality to true. `Old` reads a pure entry parameter in a postcondition, independently of the result shape. Refinements require matching signatures and pointwise equality under the refining function's preconditions. A proof step can use only the enclosing goal's telescope and its declared earlier dependencies. Every declared dependency must occur as a local reference in the synthesized proof term, and every step must be reachable from the conclusion. [Model verification](../docs/design/checked-claims.md#lkir-models) checks the supplied model, not a host build, external replay or the completeness of a frontend.
+
+## 8. Binary Module Export
+
+The S3 exporter writes a proof-only Lean 4 v2 compacted region. It emits only declarations admitted after the base environment, retains checked theorem and opaque bodies separately from reduction, and rejects missing bodies and open terms. Artifact conversion checks every emitted body even when `require` names only one result. An NDJSON or packed fragment may name checked binary imports; binary conversion retains its original root and import list. Kernel and format failures leave the destination untouched. Imported code, compiler IR, and environment extension data are not generated.
+
+Export verifies the entire transitive import graph against the axiom policy. Direct imports must be distinct, valid module names. Session syntax and well-formedness summaries never substitute for an imported environment. The built-in core prelude is not a binary import: exports built against it must also check standalone. The writer rejects non-default import flags, mutual partial or unsafe definitions, multipart destinations and overwriting any input or dependency.
+
+Quotient primitives require the canonical safe Eq family and its sole constructor Eq.refl. Admit Quot before Quot.mk, then Quot.lift and Quot.ind. Partial and unsafe definitions retain their checked bodies only for export; they do not unfold during conversion. Lean axioms cannot encode partial safety.
+
+Before publishing a module with imports, the exporter replays the emitted declarations using the reader’s proof cone. A reachable imported proof must resolve its dependencies under the actual `importAll` flags. The output must not shadow a direct or transitive import under the replay search roots.

@@ -31,8 +31,8 @@ pub(crate) fn topo_collect_active(
     Ok(())
 }
 
-pub(crate) fn verify_olean_cone(
-    norm_paths: &[PathBuf],
+pub(super) fn verify_olean_cone<'a>(
+    sources: impl IntoIterator<Item = ConeSource<'a>>,
     roots: &[PathBuf],
     opts: &CheckOptions,
 ) -> Result<VerifiedExport, KernelError> {
@@ -65,12 +65,19 @@ pub(crate) fn verify_olean_cone(
         intern_dotted_name(&mut cb.env.names, "Eq"),
     ];
 
-    let mut root_mids = Vec::with_capacity(norm_paths.len());
-    for p in norm_paths {
-        let canon = fs::canonicalize(p)
-            .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
-        let inferred = infer_module_name_from_roots(&canon, roots);
-        root_mids.push(cb.register_slot(canon, inferred));
+    let mut root_mids = Vec::new();
+    for source in sources {
+        let mid = match source {
+            ConeSource::File(p) => {
+                let canon = fs::canonicalize(&p)
+                    .map_err(|e| kerr(format!("failed opening `{}`: {e}", p.display())))?;
+                let label = infer_module_name_from_roots(&canon, roots)
+                    .unwrap_or_else(|| canon.display().to_string());
+                cb.register_slot(ConeSource::File(canon), label)
+            }
+            ConeSource::Emitted(_) => cb.register_slot(source, "<emitted/olean>".into()),
+        };
+        root_mids.push(mid);
     }
 
     cb.ensure_public_indexed(root_mids.clone(), workers, &rt)?;
@@ -305,7 +312,7 @@ pub(crate) fn load_olean_paths(
     }
     drop(standalone_loaded);
     if any_root_consts && syntax.is_none() {
-        return verify_olean_cone(&norm_paths, &roots, opts);
+        return verify_olean_cone(norm_paths.into_iter().map(ConeSource::File), &roots, opts);
     }
 
     let (mut in_stack, mut visited_paths, mut visited_names, mut modules) =

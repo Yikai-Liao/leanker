@@ -40,9 +40,19 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             if sum != lhs {
                 continue;
             }
+            // Classification forgets the order dictionary. Only a proof of
+            // the canonical relation can serve as the last link of this chain.
+            let le = mk_const_open(self.tc, "Nat.le", &[]).ok()?;
+            let bound = self.tc.tc.exprs.mk_app_many(le, &[input.lhs, rhs]);
+            if self
+                .tc
+                .tc
+                .check_decl_body(bound, input.proof, true)
+                .is_err()
+            {
+                continue;
+            }
             let mut proof = input.proof;
-            // Infer only the final certificate. Quoting the intermediate
-            // theorem types would expand both copies of every shared summand.
             let zero = self.tc.tc.mk_const(self.tc.tc.env.wk.nat_zero, &[]);
             let refl = mk_const_open(self.tc, "Nat.le_refl", &[]).ok()?;
             let zero_le = mk_const_open(self.tc, "Nat.zero_le", &[]).ok()?;

@@ -7,6 +7,7 @@ use leanker::{BinderInfo, Environment, add_theorem_checked};
 
 mod support {
     pub(crate) mod comm_ring;
+    pub(crate) mod linarith;
     pub(crate) mod omega;
 }
 
@@ -552,6 +553,61 @@ fn cat5_nested_dirty_checkpoint_traps_deterministically() {
     let _base = env.checkpoint();
     admit(&mut env, "Dirty", truth, intro, &[]);
     let _dirty = env.checkpoint();
+}
+
+#[test]
+fn linarith_prefix_checks_the_order_instance_and_certifies_shared_sums() {
+    use leanker::syntax::LEVEL_ZERO;
+    let mut env = leanker::io::prelude::build_core_prelude().unwrap();
+    let nat = constant(&mut env, "Nat", &[]);
+    let add = constant(&mut env, "Nat.add", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let one = env.exprs.intern_nat(NatLit::Small(1));
+    let inst_ty = support::linarith::declare_local_order_type(&mut env, nat);
+    let projection = constant(&mut env, "LE.le", &[]);
+    let inst = env.exprs.mk_bvar(0);
+    let local = app(&mut env, projection, nat, inst);
+    let x = env.exprs.mk_bvar(1);
+    let mut sum = x;
+    for depth in 1..=30 {
+        sum = app(&mut env, add, sum, sum);
+        if depth != 1 && depth != 30 {
+            continue;
+        }
+        for (hyp_le, goal_le) in [(local, le), (le, local), (le, le)] {
+            let hyp = app(&mut env, hyp_le, sum, one);
+            let goal = app(&mut env, goal_le, x, one);
+            let goal = env.exprs.lift_loose_bvars(goal, 0, 1);
+            let h = HypEntry {
+                name: None,
+                expr: env.exprs.mk_bvar(0),
+                ty: env.exprs.lift_loose_bvars(hyp, 0, 1),
+            };
+            let domains = [nat, inst_ty, hyp];
+            let result = env.with_scoped_tc(|tc| {
+                tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+                for domain in domains {
+                    let ty = tc.open_bvars(domain);
+                    tc.ensure_sort_open(ty).unwrap();
+                    tc.push_binder_open(ty, None);
+                }
+                let target = tc.open_bvars(goal);
+                assert_eq!(tc.ensure_sort_open(target).unwrap(), LEVEL_ZERO);
+                prove_linarith(tc, goal, &[h])
+            });
+            if hyp_le == local || goal_le == local {
+                assert!(result.is_err(), "unexpected certificate: {result:?}");
+            } else {
+                admit(
+                    &mut env,
+                    &format!("Prefix{depth}"),
+                    goal,
+                    result.unwrap(),
+                    &domains,
+                );
+            }
+        }
+    }
 }
 
 #[test]

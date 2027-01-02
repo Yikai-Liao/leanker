@@ -7,5 +7,7 @@
 mod cert;
 mod engine;
 mod simplex;
+#[cfg(test)]
+mod tests;
 
 pub use engine::prove_linarith;

@@ -296,6 +296,40 @@ fn nested_branch_continuation_and_inventory() {
 }
 
 #[test]
+fn nested_branches_restore_shadowed_bindings() {
+    let x = VarId(0);
+    let bind = |site, ty, value| Let {
+        site: SiteId(site),
+        dst: x,
+        ty,
+        value,
+    };
+    let mut f = function("shadow", Var(x));
+    f.expected_sites = (0..7).map(SiteId).collect();
+    f.body.0 = vec![
+        bind(0, Nat, NatLit(7)),
+        If {
+            site: SiteId(1),
+            cond: LkExpr::BoolLit(true),
+            then_br: LkBody(vec![
+                bind(2, Bool, LkExpr::BoolLit(true)),
+                If {
+                    site: SiteId(3),
+                    cond: Var(x),
+                    then_br: LkBody(vec![bind(4, Nat, NatLit(3))]),
+                    else_br: LkBody(vec![bind(5, Bool, Var(x))]),
+                },
+                bind(6, Bool, Var(x)),
+            ]),
+            else_br: LkBody(vec![]),
+        },
+        returns(Var(x)),
+    ];
+    f.ensures.push(eq(LkExpr::Result, NatLit(7)));
+    verify(f).unwrap();
+}
+
+#[test]
 fn branch_ownership_must_join() {
     let mut f = function("ownership", NatLit(0));
     f.expected_sites = [SiteId(0), SiteId(1)].into();
@@ -321,6 +355,56 @@ fn branch_ownership_must_join() {
     }
     f.expected_sites.insert(SiteId(2));
     verify(f).unwrap();
+}
+
+#[test]
+fn loop_back_edge_and_branch_deltas_must_agree() {
+    let mut f = function("edges", NatLit(0));
+    f.partial = true;
+    f.expected_sites = (0..3).map(SiteId).collect();
+    let acquire = |site, tag: &str| AcquireCap {
+        site: SiteId(site),
+        dst: CapId(0),
+        cap_tag: tag.into(),
+    };
+    let release = ReleaseCap {
+        site: SiteId(2),
+        src: CapId(0),
+    };
+    f.body.0 = vec![
+        UnboundedLoop {
+            site: SiteId(0),
+            cond: LkExpr::BoolLit(true),
+            body: LkBody(vec![acquire(1, "a")]),
+        },
+        returns(NatLit(0)),
+    ];
+    assert_eq!(analyze(&f), Err(LkReject::CapMismatch));
+    if let UnboundedLoop { body, .. } = &mut f.body.0[0] {
+        body.0.push(release.clone());
+    }
+    analyze(&f).unwrap();
+    f.expected_sites.insert(SiteId(3));
+    f.body.0 = vec![
+        If {
+            site: SiteId(0),
+            cond: LkExpr::BoolLit(true),
+            then_br: LkBody(vec![acquire(1, "a")]),
+            else_br: LkBody(vec![acquire(3, "b")]),
+        },
+        release,
+        returns(NatLit(0)),
+    ];
+    assert_eq!(analyze(&f), Err(LkReject::CapMismatch));
+    if let If { then_br, .. } = &mut f.body.0[0] {
+        then_br.0 = vec![returns(NatLit(0))];
+    }
+    f.expected_sites.remove(&SiteId(1));
+    f.expected_exits.insert(ExitId(1));
+    if let Return { exit, .. } = &mut f.body.0[2] {
+        *exit = ExitId(1);
+    }
+    analyze(&f).unwrap();
 }
 
 #[test]

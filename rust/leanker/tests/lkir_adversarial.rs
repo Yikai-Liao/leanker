@@ -79,6 +79,47 @@ fn deep_models_on_a_small_stack() {
 }
 
 #[test]
+fn growing_branch_scopes_and_owners() {
+    use LkStmt::*;
+    const DEPTH: u32 = 10_000;
+    let mut f = function("growing", NatLit(0));
+    // Partial models still check every statement, but need not admit a
+    // 10,000-deep conditional as one kernel term.
+    f.partial = true;
+    f.expected_sites = (0..4 * DEPTH).map(SiteId).collect();
+    let mut body = LkBody(vec![]);
+    for i in 0..DEPTH {
+        body = LkBody(vec![
+            Let {
+                site: SiteId(4 * i),
+                dst: VarId(i),
+                ty: Nat,
+                value: NatLit(i.into()),
+            },
+            AcquireCap {
+                site: SiteId(4 * i + 1),
+                cap_tag: "file".into(),
+                dst: CapId(i),
+            },
+            If {
+                site: SiteId(4 * i + 2),
+                cond: bin(Beq, Var(VarId(i)), NatLit(0)),
+                then_br: body,
+                else_br: LkBody(vec![]),
+            },
+            ReleaseCap {
+                site: SiteId(4 * i + 3),
+                src: CapId(i),
+            },
+        ]);
+    }
+    body.0.append(&mut f.body.0);
+    f.body = body;
+    let report = verify(f).unwrap();
+    assert_eq!(report.receipts["growing"].covered.len(), 4 * DEPTH as usize);
+}
+
+#[test]
 fn shared_pair_lets_do_not_expand_inferred_types() {
     let mut e = Var(VarId(30));
     for _ in 0..30 {

@@ -32,6 +32,29 @@ struct TyBank {
 pub(super) type Value = (Ty, ExprId);
 pub(super) type Locals = HashMap<VarId, Value>;
 
+// A scope is a log offset, not a snapshot of all enclosing locals. Reverse
+// order restores even repeated shadowing in O(changes) expected time.
+struct Bindings {
+    vars: Locals,
+    undo: Vec<(VarId, Option<Value>)>,
+}
+
+impl Bindings {
+    fn bind(&mut self, id: VarId, value: Value) {
+        self.undo.push((id, self.vars.insert(id, value)));
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        for (id, old) in self.undo.drain(mark..).rev() {
+            if let Some(value) = old {
+                self.vars.insert(id, value);
+            } else {
+                self.vars.remove(&id);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Definition<'a> {
     pub decl: &'a LkFnDecl,
@@ -378,7 +401,7 @@ impl<'a> Model<'a> {
     fn block(
         &mut self,
         body: &LkBody,
-        mut vars: Locals,
+        vars: Locals,
         ret: Option<Ty>,
         fallback: ExprId,
     ) -> Check<ExprId> {
@@ -389,25 +412,28 @@ impl<'a> Model<'a> {
             EndIf,
         }
         let mut ops = Vec::new();
+        let mut bindings = Bindings {
+            vars,
+            undo: Vec::new(),
+        };
         let mut scopes = Vec::new();
         let mut loops = Vec::new();
         for event in body.walk() {
             let stmt = match event {
                 Flow::Body(_) => continue,
                 Flow::Else => {
-                    vars.clone_from(scopes.last().unwrap());
+                    bindings.rewind(*scopes.last().unwrap());
                     ops.push(Op::Else);
                     continue;
                 }
-                Flow::EndIf => {
-                    vars = scopes.pop().unwrap();
-                    ops.push(Op::EndIf);
-                    continue;
-                }
-                Flow::EndLoop => {
-                    vars = scopes.pop().unwrap();
-                    // Partial loop bodies are checked but never emitted.
-                    ops.truncate(loops.pop().unwrap());
+                Flow::EndIf | Flow::EndLoop => {
+                    bindings.rewind(scopes.pop().unwrap());
+                    if matches!(event, Flow::EndIf) {
+                        ops.push(Op::EndIf);
+                    } else {
+                        // Partial loop bodies are checked but never emitted.
+                        ops.truncate(loops.pop().unwrap());
+                    }
                     continue;
                 }
                 Flow::Stmt(stmt) => stmt,
@@ -415,20 +441,20 @@ impl<'a> Model<'a> {
             match stmt {
                 LkStmt::Let { dst, ty, value, .. } => {
                     let ty = self.pure(ty)?;
-                    let v = self.expect(&mut vars, value, ty)?;
-                    vars.insert(*dst, (ty, v));
+                    let v = self.expect(&mut bindings.vars, value, ty)?;
+                    bindings.bind(*dst, (ty, v));
                 }
                 LkStmt::Return { value, .. } => {
                     let result = match ret {
-                        Some(t) => self.expect(&mut vars, value, t)?,
+                        Some(t) => self.expect(&mut bindings.vars, value, t)?,
                         None if matches!(value, LkExpr::NatLit(0)) => self.nat(0),
                         None => return Err(TypeError),
                     };
                     ops.push(Op::Return(result));
                 }
                 LkStmt::If { cond, .. } => {
-                    let c = self.expect(&mut vars, cond, Ty::Bool)?;
-                    scopes.push(vars.clone());
+                    let c = self.expect(&mut bindings.vars, cond, Ty::Bool)?;
+                    scopes.push(bindings.undo.len());
                     ops.push(Op::If(c));
                 }
                 LkStmt::BoundedFold {
@@ -446,21 +472,22 @@ impl<'a> Model<'a> {
                     }
                     let state_ty = self.pure(state_ty)?;
                     let ty = self.ty(state_ty);
-                    let start = self.expect(&mut vars, init, state_ty)?;
-                    let count = self.expect(&mut vars, steps, Ty::Nat)?;
-                    let mut scope = vars.clone();
+                    let start = self.expect(&mut bindings.vars, init, state_ty)?;
+                    let count = self.expect(&mut bindings.vars, steps, Ty::Nat)?;
+                    let mark = bindings.undo.len();
                     let first = self.next;
-                    scope.insert(*idx_var, (Ty::Nat, self.fresh()));
-                    scope.insert(*acc_var, (state_ty, self.fresh()));
-                    let step = self.expect(&mut scope, step_body, state_ty)?;
+                    bindings.bind(*idx_var, (Ty::Nat, self.fresh()));
+                    bindings.bind(*acc_var, (state_ty, self.fresh()));
+                    let step = self.expect(&mut bindings.vars, step_body, state_ty)?;
+                    bindings.rewind(mark);
                     let step = self.env.exprs.abstract_fvars(step, &[first, first + 1]);
                     let v = self.rec(ty, start, count, step);
-                    vars.insert(*dst, (state_ty, v));
+                    bindings.bind(*dst, (state_ty, v));
                 }
                 LkStmt::UnboundedLoop { cond, .. } => {
                     self.has_loop = true;
-                    self.expect(&mut vars, cond, Ty::Bool)?;
-                    scopes.push(vars.clone());
+                    self.expect(&mut bindings.vars, cond, Ty::Bool)?;
+                    scopes.push(bindings.undo.len());
                     loops.push(ops.len());
                 }
                 LkStmt::Unsupported { .. } => return Err(LkReject::Gap),

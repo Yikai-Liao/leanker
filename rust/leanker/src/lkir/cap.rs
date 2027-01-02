@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::ir::{CapId, ExitId, LkBody, LkFnDecl, LkStmt, LkTy, SiteId};
+use super::ir::{CapId, ExitId, LkFnDecl, LkStmt, LkTy, SiteId};
 use super::walk::Flow;
 
 /// Coverage and capability state observed at each exit.
@@ -56,7 +56,69 @@ impl LkTy {
     }
 }
 
-type Caps = BTreeMap<CapId, String>;
+// Deltas contain only slots whose final owner differs from branch entry.
+// None is an absent slot; an absent delta means the path returned.
+// Live owners, pending deltas and undo records use O(owners + changes)
+// space across all active scopes. No branch copies unchanged owners.
+type Delta<'a> = BTreeMap<CapId, Option<&'a str>>;
+
+#[derive(Default)]
+struct Owners<'a> {
+    live: BTreeMap<CapId, &'a str>,
+    undo: Vec<(CapId, Option<&'a str>)>,
+}
+
+impl<'a> Owners<'a> {
+    fn replace(&mut self, id: CapId, tag: Option<&'a str>) -> Option<&'a str> {
+        match tag {
+            Some(tag) => self.live.insert(id, tag),
+            None => self.live.remove(&id),
+        }
+    }
+
+    fn acquire(&mut self, id: CapId, tag: &'a str) -> Result<(), LkReject> {
+        if self.live.insert(id, tag).is_some() {
+            return Err(LkReject::CapMismatch);
+        }
+        self.undo.push((id, None));
+        Ok(())
+    }
+
+    fn take(&mut self, id: CapId) -> Result<&'a str, LkReject> {
+        let tag = self.live.remove(&id).ok_or(LkReject::CapUseAfterMove)?;
+        self.undo.push((id, Some(tag)));
+        Ok(tag)
+    }
+
+    // Rewind both arms to the same entry. The first pop for each slot
+    // observes its final value. Drop net-zero changes before the outer join
+    // so nested acquire/release pairs don't accumulate at every level.
+    fn finish(&mut self, mark: usize, reachable: bool) -> Option<Delta<'a>> {
+        let mut delta = Delta::new();
+        while self.undo.len() > mark {
+            let (id, old) = self.undo.pop().unwrap();
+            let end = self.replace(id, old);
+            if reachable {
+                delta.entry(id).or_insert(end);
+            }
+        }
+        delta.retain(|id, end| self.live.get(id).copied() != *end);
+        reachable.then_some(delta)
+    }
+
+    fn join(&mut self, a: Option<Delta<'a>>, b: Option<Delta<'a>>) -> Result<bool, LkReject> {
+        let changes = match (a, b) {
+            (None, None) => return Ok(false),
+            (Some(a), Some(b)) if a != b => return Err(LkReject::CapMismatch),
+            (Some(delta), _) | (_, Some(delta)) => delta,
+        };
+        for (id, end) in changes {
+            let old = self.replace(id, end);
+            self.undo.push((id, old));
+        }
+        Ok(true)
+    }
+}
 
 fn site(receipt: &mut GapReceipt, id: SiteId) -> Result<(), LkReject> {
     if !receipt.covered.insert(id) {
@@ -65,13 +127,13 @@ fn site(receipt: &mut GapReceipt, id: SiteId) -> Result<(), LkReject> {
     Ok(())
 }
 
-fn walk(
-    body: &LkBody,
-    mut live: Option<Caps>,
-    decl: &LkFnDecl,
+fn walk<'a>(
+    mut caps: Owners<'a>,
+    decl: &'a LkFnDecl,
     receipt: &mut GapReceipt,
-) -> Result<Option<Caps>, LkReject> {
+) -> Result<(), LkReject> {
     use Flow::*;
+    let mut reachable = true;
     let mut saved = Vec::new();
     let expected: Vec<_> = decl
         .ret_ty
@@ -81,25 +143,25 @@ fn walk(
             _ => None,
         })
         .collect();
-    for event in body.walk() {
+    for event in decl.body.walk() {
         let stmt = match event {
             Body(_) => continue,
             Else => {
-                std::mem::swap(&mut live, saved.last_mut().unwrap());
+                let (mark, then_exit) = saved.last_mut().unwrap();
+                *then_exit = caps.finish(*mark, reachable);
+                reachable = true;
                 continue;
             }
             EndIf | EndLoop => {
-                // A loop joins its back edge with its unchanged entry state.
-                live = match (saved.pop().unwrap(), live) {
-                    (None, other) | (other, None) => other,
-                    (Some(a), Some(b)) if a == b => Some(a),
-                    _ => return Err(LkReject::CapMismatch),
-                };
+                // The zero-iteration path of a loop is an empty delta.
+                let (mark, other) = saved.pop().unwrap();
+                let exit = caps.finish(mark, reachable);
+                reachable = caps.join(other, exit)?;
                 continue;
             }
-            Stmt(stmt) => stmt,
+            Stmt(stmt) if reachable => stmt,
+            Stmt(_) => return Err(LkReject::Gap),
         };
-        let mut caps = live.take().ok_or(LkReject::Gap)?;
         match stmt {
             LkStmt::Let { site: id, .. } => site(receipt, *id)?,
             LkStmt::AcquireCap {
@@ -108,23 +170,19 @@ fn walk(
                 dst,
             } => {
                 site(receipt, *id)?;
-                if caps.insert(*dst, cap_tag.clone()).is_some() {
-                    return Err(LkReject::CapMismatch);
-                }
+                caps.acquire(*dst, cap_tag)?;
             }
             LkStmt::TransferCap { site: id, src, dst } => {
                 site(receipt, *id)?;
                 if src == dst {
                     return Err(LkReject::CapMismatch);
                 }
-                let tag = caps.remove(src).ok_or(LkReject::CapUseAfterMove)?;
-                if caps.insert(*dst, tag).is_some() {
-                    return Err(LkReject::CapMismatch);
-                }
+                let tag = caps.take(*src)?;
+                caps.acquire(*dst, tag)?;
             }
             LkStmt::ReleaseCap { site: id, src } => {
                 site(receipt, *id)?;
-                caps.remove(src).ok_or(LkReject::CapUseAfterMove)?;
+                caps.take(*src)?;
             }
             LkStmt::Unsupported { site: id, .. } => {
                 site(receipt, *id)?;
@@ -138,26 +196,26 @@ fn walk(
             } => {
                 if receipt
                     .live_on_exit
-                    .insert(*exit, caps.keys().copied().collect())
+                    .insert(*exit, caps.live.keys().copied().collect())
                     .is_some()
                 {
                     return Err(LkReject::Gap);
                 }
                 let mut actual = Vec::new();
                 for id in returned {
-                    actual.push(caps.remove(id).ok_or(LkReject::CapUseAfterMove)?);
+                    actual.push(caps.take(*id)?);
                 }
-                if !caps.is_empty() {
+                if !caps.live.is_empty() {
                     return Err(LkReject::CapLeak);
                 }
                 if actual != expected {
                     return Err(LkReject::CapMismatch);
                 }
-                continue;
+                reachable = false;
             }
             LkStmt::If { site: id, .. } => {
                 site(receipt, *id)?;
-                saved.push(Some(caps.clone()));
+                saved.push((caps.undo.len(), None));
             }
             LkStmt::BoundedFold { site: id, .. } => site(receipt, *id)?,
             LkStmt::UnboundedLoop { site: id, .. } => {
@@ -165,12 +223,14 @@ fn walk(
                 if !decl.partial {
                     return Err(LkReject::NonTotal);
                 }
-                saved.push(Some(caps.clone()));
+                saved.push((caps.undo.len(), Some(Delta::new())));
             }
         }
-        live = Some(caps);
     }
-    Ok(live)
+    if reachable {
+        return Err(LkReject::Gap);
+    }
+    Ok(())
 }
 
 /// Check capability ownership and exact coverage of a function's control flow.
@@ -180,21 +240,17 @@ pub fn analyze(decl: &LkFnDecl) -> Result<GapReceipt, LkReject> {
     }
     decl.ret_ty.check_shape()?;
     let mut receipt = GapReceipt::default();
-    let mut caps = Caps::new();
+    let mut caps = Owners::default();
     let mut params = BTreeSet::new();
     for (var, ty) in &decl.params {
         if !params.insert(var) || (ty.check_shape()? && !matches!(ty, LkTy::Cap(_))) {
             return Err(LkReject::TypeError);
         }
-        if let LkTy::Cap(tag) = ty
-            && caps.insert(CapId(var.0), tag.clone()).is_some()
-        {
-            return Err(LkReject::CapMismatch);
+        if let LkTy::Cap(tag) = ty {
+            caps.acquire(CapId(var.0), tag)?;
         }
     }
-    if walk(&decl.body, Some(caps), decl, &mut receipt)?.is_some() {
-        return Err(LkReject::Gap);
-    }
+    walk(caps, decl, &mut receipt)?;
     let exits: BTreeSet<_> = receipt.live_on_exit.keys().copied().collect();
     if receipt.covered != decl.expected_sites || exits != decl.expected_exits {
         return Err(LkReject::Gap);

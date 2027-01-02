@@ -52,7 +52,7 @@ pub fn prove_linarith(
             &["le_antisymm", "Nat.le_antisymm", "Int.le_antisymm"],
             &[lhs, rhs, h_lr, h_rl],
         )?;
-        return Ok(eng.tc.close_to_bvars(pf_open));
+        return checked_bound(eng.tc, goal_open, pf_open);
     }
 
     // 2. Inequality goal `lhs <= rhs` or `lhs < rhs`.
@@ -66,7 +66,7 @@ pub fn prove_linarith(
             IneqKind::Le => eng.prove_le_target(lhs, rhs)?,
             IneqKind::Lt => eng.prove_lt_target(lhs, rhs)?,
         };
-        return Ok(eng.tc.close_to_bvars(pf_open));
+        return checked_bound(eng.tc, goal_open, pf_open);
     }
 
     // 3. Arbitrary goal (`False` or any `P`) discharged by refuting contradictory linear hypotheses.
@@ -82,6 +82,56 @@ pub fn prove_linarith(
     ))
 }
 
+// Search works on operands, but the certificate must prove the original
+// proposition, including its order instance. Check directly against the goal
+// so quoting a type cannot expand a shared sum into a tree.
+fn checked_bound(
+    tc: &mut ScopedTcSession<'_>,
+    goal: ExprId,
+    proof: ExprId,
+) -> Result<ExprId, SolveError> {
+    tc.tc
+        .check_decl_body(goal, proof, true)
+        .map_err(|e| SolveError::new(format!("invalid linarith certificate: {e}")))?;
+    Ok(tc.close_to_bvars(proof))
+}
+
+// Only completed differences become dense Fourier-Motzkin rows.
+#[derive(Clone, Default)]
+struct Form {
+    terms: HashMap<usize, i128>,
+    constant: i128,
+}
+
+impl Form {
+    fn combine(
+        mut self,
+        rhs: Self,
+        op: fn(i128, i128) -> Option<i128>,
+    ) -> Result<Self, SolveError> {
+        self.constant = op(self.constant, rhs.constant).ok_or_else(overflow)?;
+        for (idx, value) in rhs.terms {
+            let slot = self.terms.entry(idx).or_default();
+            *slot = op(*slot, value).ok_or_else(overflow)?;
+            if *slot == 0 {
+                self.terms.remove(&idx);
+            }
+        }
+        Ok(self)
+    }
+
+    fn scaled(mut self, scale: i128) -> Result<Self, SolveError> {
+        if scale == 0 {
+            return Ok(Self::default());
+        }
+        for v in self.terms.values_mut() {
+            *v = v.checked_mul(scale).ok_or_else(overflow)?;
+        }
+        self.constant = self.constant.checked_mul(scale).ok_or_else(overflow)?;
+        Ok(self)
+    }
+}
+
 pub(super) struct LinEngine<'a, 'env> {
     pub(super) tc: &'a mut ScopedTcSession<'env>,
     pub(super) ctx: AlgebraicCtx,
@@ -89,9 +139,11 @@ pub(super) struct LinEngine<'a, 'env> {
     pub(super) le_pred: Option<ExprId>,
     pub(super) lt_pred: Option<ExprId>,
     pub(super) vars: Vec<ExprId>,
-    // Variable indices are append-only. Omitted trailing coefficients are zero.
-    forms: HashMap<ExprId, (Vec<i128>, i128)>,
     pub(super) inputs: Vec<InputIneq>,
+    #[cfg(test)]
+    pub(super) peak_slots: usize,
+    #[cfg(test)]
+    pub(super) evaluated_nodes: usize,
 }
 
 impl<'a, 'env> LinEngine<'a, 'env> {
@@ -111,8 +163,11 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             le_pred: None,
             lt_pred: None,
             vars: Vec::new(),
-            forms: HashMap::new(),
             inputs: Vec::new(),
+            #[cfg(test)]
+            peak_slots: 0,
+            #[cfg(test)]
+            evaluated_nodes: 0,
         };
         eng.harvest_hyps(hyps_open)?;
         Ok(eng)
@@ -199,82 +254,92 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         lhs: ExprId,
         rhs: ExprId,
     ) -> Result<(Vec<i128>, i128), SolveError> {
-        let (mut lc, left) = self.linearize(lhs)?;
-        let (rc, right) = self.linearize(rhs)?;
-        lc.resize(self.vars.len(), 0);
-        for (slot, v) in lc.iter_mut().zip(rc) {
-            *slot = slot.checked_sub(v).ok_or_else(overflow)?;
+        let diff = self
+            .linearize(lhs)?
+            .combine(self.linearize(rhs)?, i128::checked_sub)?;
+        let mut row = vec![0; self.vars.len()];
+        for (idx, coeff) in diff.terms {
+            row[idx] = coeff;
         }
-        Ok((lc, left.checked_sub(right).ok_or_else(overflow)?))
+        Ok((row, diff.constant))
     }
 
-    fn form(&self, id: ExprId) -> (Vec<i128>, i128) {
-        let (mut coeffs, k) = self.forms[&id].clone();
-        coeffs.resize(self.vars.len(), 0);
-        (coeffs, k)
-    }
-
-    // Postorder over distinct expressions, not paths through the DAG. With V
-    // atoms each cached form costs O(V); a repeated doubling costs one addition.
-    fn linearize(&mut self, root: ExprId) -> Result<(Vec<i128>, i128), SolveError> {
+    // Count incoming edges and schedule each node once in O(nodes + edges).
+    // Move sparse forms into their last consumer: single-use intermediates
+    // live only on the evaluation frontier, and n shared doublings cost O(n).
+    fn linearize(&mut self, root: ExprId) -> Result<Form, SolveError> {
         use AlgNode::*;
+        let mut uses = HashMap::new();
+        let mut order = Vec::new();
         let mut work = vec![(root, None)];
         while let Some((e, ready)) = work.pop() {
-            if self.forms.contains_key(&e) {
+            if let Some(node) = ready {
+                order.push((e, node));
                 continue;
             }
-            let Some(node) = ready else {
-                let node = self.ctx.classify(self.tc, e);
-                match node {
-                    Let(a) | Neg(a) => work.extend([(e, Some(node)), (a, None)]),
-                    Add(a, b) | Sub(a, b) | Mul(a, b) => {
-                        work.extend([(e, Some(node)), (b, None), (a, None)]);
-                    }
-                    _ => work.push((e, Some(node))),
-                }
+            let count = uses.entry(e).or_insert(0usize);
+            *count += 1;
+            if *count > 1 {
                 continue;
+            }
+            let node = self.ctx.classify(self.tc, e);
+            match node {
+                Let(a) | Neg(a) => work.extend([(e, Some(node)), (a, None)]),
+                Add(a, b) | Sub(a, b) | Mul(a, b) => {
+                    work.extend([(e, Some(node)), (b, None), (a, None)]);
+                }
+                _ => order.push((e, node)),
+            }
+        }
+
+        let mut live = HashMap::<ExprId, Form>::new();
+        for (e, node) in order {
+            let mut take = |id| {
+                let left = uses.get_mut(&id).unwrap();
+                *left -= 1;
+                if *left == 0 {
+                    live.remove(&id).unwrap()
+                } else {
+                    live[&id].clone()
+                }
             };
             let form = match node {
-                Let(a) => self.form(a),
-                Const(k) => (vec![], k),
-                Add(a, b) | Sub(a, b) => {
-                    let combine = if matches!(node, Add(..)) {
-                        i128::checked_add
+                Let(a) => take(a),
+                Const(constant) => Form {
+                    constant,
+                    ..Form::default()
+                },
+                Add(a, b) => take(a).combine(take(b), i128::checked_add)?,
+                Sub(a, b) => take(a).combine(take(b), i128::checked_sub)?,
+                Neg(a) => take(a).scaled(-1)?,
+                Mul(a, b) => {
+                    let (a, b) = (take(a), take(b));
+                    if a.terms.is_empty() {
+                        b.scaled(a.constant)?
+                    } else if b.terms.is_empty() {
+                        a.scaled(b.constant)?
                     } else {
-                        i128::checked_sub
-                    };
-                    let (mut ca, ka) = self.form(a);
-                    let (cb, kb) = &self.forms[&b];
-                    for (slot, &v) in ca.iter_mut().zip(cb) {
-                        *slot = combine(*slot, v).ok_or_else(overflow)?;
+                        self.atom(e)
                     }
-                    (ca, combine(ka, *kb).ok_or_else(overflow)?)
                 }
-                Neg(a) => self.scaled(a, -1)?,
-                Mul(a, b) if self.forms[&a].0.iter().all(|&v| v == 0) => {
-                    self.scaled(b, self.forms[&a].1)?
-                }
-                Mul(a, b) if self.forms[&b].0.iter().all(|&v| v == 0) => {
-                    self.scaled(a, self.forms[&b].1)?
-                }
-                Mul(..) | PowConst(..) | Atom(_) => {
-                    let idx = self.intern_var(e);
-                    let mut coeffs = vec![0; self.vars.len()];
-                    coeffs[idx] = 1;
-                    (coeffs, 0)
-                }
+                PowConst(..) | Atom(_) => self.atom(e),
             };
-            self.forms.insert(e, form);
+            live.insert(e, form);
+            #[cfg(test)]
+            {
+                self.evaluated_nodes += 1;
+                let slots = live.values().map(|f| f.terms.capacity()).sum();
+                self.peak_slots = self.peak_slots.max(slots);
+            }
         }
-        Ok(self.form(root))
+        Ok(live.remove(&root).unwrap())
     }
 
-    fn scaled(&self, id: ExprId, scale: i128) -> Result<(Vec<i128>, i128), SolveError> {
-        let (mut coeffs, k) = self.form(id);
-        for v in &mut coeffs {
-            *v = v.checked_mul(scale).ok_or_else(overflow)?;
+    fn atom(&mut self, e: ExprId) -> Form {
+        Form {
+            terms: HashMap::from([(self.intern_var(e), 1)]),
+            constant: 0,
         }
-        Ok((coeffs, k.checked_mul(scale).ok_or_else(overflow)?))
     }
 
     /// Eliminates all variables NOT in `keep_vars` using min-`|pos|*|neg|` pivot + Chernikov pruning.

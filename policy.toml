@@ -210,6 +210,7 @@ files = [
   "rust/leanker-macros/src/**/*.rs",
   "bench/rust/src/**/*.rs",
   "rust/**/build.rs",
+  "bench/**/build.rs",
 ]
 forbid_patterns = [
   '#!?\[path\b',
@@ -221,11 +222,24 @@ forbid_patterns = [
 reason = "Blocks relative multi-hop super::super, crate aliasing, and filesystem include/#[path] boundary evasion."
 
 [[boundaries]]
+name = "no-crate-aliasing-in-tests-and-examples"
+files = [
+  "rust/leanker/tests/**/*.rs",
+  "rust/leanker/examples/**/*.rs",
+]
+forbid_patterns = [
+  '\bextern\s+crate\b',
+  '\buse\s+(?:crate|self)\s+as\b',
+  '\bsuper::super\b',
+]
+reason = "Blocks crate aliasing and multi-hop super::super traversal in integration tests and examples while permitting test fixture includes and #[path] test submodules."
+
+[[boundaries]]
 name = "leanker-macros-no-compile-time-io"
 files = ["rust/leanker-macros/src/**/*.rs"]
 forbid_imports = [
   '^(?:::)?std::(?:fs|process|net|env|ffi)\b',
-  '^(?:::)?std::\{.*[\{,](?:fs|process|net|env|ffi)(?=::|as|[,}])',
+  '^(?:::)?std::\{(?:.*[,{]\s*)?(?:fs|process|net|env|ffi)(?=::|(?:\s+)?as\b|\s*[,}])',
 ]
 forbid_patterns = ['\bstd\s*::\s*(?:fs|process|net|env|ffi)\b']
 reason = "Contract macros transform tokens without filesystem, process, network, environment, or FFI access."

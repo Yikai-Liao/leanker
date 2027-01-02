@@ -217,37 +217,38 @@ fn same_name_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
             .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
-// Match canon against an ancestor of dest by path prefix or, on Unix,
-// by directory identity (dev, ino) so Linux bind mounts and firmlinks align.
-fn strip_same_dir<'a>(dest: &'a Path, canon: &Path) -> Option<Vec<&'a std::ffi::OsStr>> {
-    if let Ok(rel) = dest.strip_prefix(canon) {
-        return Some(rel.components().map(|c| c.as_os_str()).collect());
+// Compare two existing directories by path or, on Unix, by (dev, ino) so
+// separate and nested bind mounts resolve to the same directory identity.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let target = fs::metadata(canon).ok()?;
-        let (dev, ino) = (target.dev(), target.ino());
-        let mut tail = Vec::new();
-        let mut cur = dest;
-        while let Some(name) = cur.file_name() {
-            tail.push(name);
-            let Some(parent) = cur.parent() else {
-                break;
-            };
-            if fs::metadata(parent).is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino) {
-                tail.reverse();
-                return Some(tail);
-            }
-            cur = parent;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
         }
     }
-    None
+    false
+}
+
+// Peel exactly depth trailing components from dest, returning its ancestor
+// at that depth and the components in root-to-leaf order.
+fn split_suffix(dest: &Path, depth: usize) -> Option<(&Path, Vec<&std::ffi::OsStr>)> {
+    let mut parts = Vec::with_capacity(depth);
+    let mut cur = dest;
+    for _ in 0..depth {
+        parts.push(cur.file_name()?);
+        cur = cur.parent()?;
+    }
+    parts.reverse();
+    Some((cur, parts))
 }
 
 // The destination has a canonical parent, but the file may not exist yet.
-// Combine portable case-insensitive matching with an OS-exact directory probe
-// so case-only, Unicode-normalization, and bind-mount aliases reject before write.
+// Check the exact ancestor at matching suffix depth by path or Unix (dev, ino)
+// and combine portable case-folding with an OS-exact directory alias probe.
 fn same_entry(
     probe: &mut DirAliasProbe,
     candidate: &Path,
@@ -260,10 +261,10 @@ fn same_entry(
     let mut cur = candidate.parent();
     while let Some(dir) = cur {
         if let Ok(canon) = fs::canonicalize(dir) {
-            let Some(dest_parts) = strip_same_dir(dest, &canon) else {
+            let Some((dest_anc, dest_parts)) = split_suffix(dest, tail.len()) else {
                 return Ok(false);
             };
-            if dest_parts.len() != tail.len() {
+            if !same_dir(dest_anc, &canon) {
                 return Ok(false);
             }
             if dest_parts

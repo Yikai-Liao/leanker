@@ -213,9 +213,10 @@ fn unicode_equivalent_filename_collision_matches_volume_semantics() {
 fn bind_mount_preserves_dependency_and_blocks_shadowing() {
     let scratch = Scratch::new();
     let imports_pkg = scratch.path("imports/Pkg");
+    let nested_out = imports_pkg.join("out");
     let later_pkg = scratch.path("later/Pkg");
     let out = scratch.path("out");
-    std::fs::create_dir_all(&imports_pkg).unwrap();
+    std::fs::create_dir_all(&nested_out).unwrap();
     std::fs::create_dir_all(&later_pkg).unwrap();
     std::fs::create_dir_all(&out).unwrap();
 
@@ -240,36 +241,46 @@ fn bind_mount_preserves_dependency_and_blocks_shadowing() {
         return;
     }
 
-    let run_in_bind = |script: &str| {
+    let run_in_bind = |mount_dst: &Path, script: &str| {
         Command::new("unshare")
             .args(["-rm", "sh", "-eu", "-c", script, "bind-test"])
             .arg(lk)
             .arg(&imports)
             .arg(&imports_pkg)
             .arg(&later)
-            .arg(&out)
+            .arg(mount_dst)
             .arg(&derived_src)
             .output()
             .unwrap()
     };
 
-    // 1) Existing single-link Base.olean exposed via bind mount must reject and stay intact.
+    // 1) Existing single-link Base.olean exposed via bind mount must exit 1 with a
+    // classified collision error and leave Base.olean byte-for-byte intact.
     let r1 = run_in_bind(
+        &out,
         r#"mount --bind "$3" "$5"
-if "$1" export-olean --olean-root "$2" --import Pkg.Base -o "$5/Base.olean" "$6"; then
-  exit 99
-fi"#,
+rc=0
+resp=$("$1" export-olean --olean-root "$2" --import Pkg.Base -o "$5/Base.olean" "$6") || rc=$?
+printf '%s' "$resp"
+test "$rc" -eq 1"#,
     );
+    let r1_out = String::from_utf8_lossy(&r1.stdout);
     assert!(
         r1.status.success(),
-        "bind overwrite check failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&r1.stdout),
+        "bind overwrite check failed: stdout={r1_out} stderr={}",
         String::from_utf8_lossy(&r1.stderr)
+    );
+    assert!(
+        r1_out.contains(r#""error_kind":"unsupported_format""#)
+            && (r1_out.contains("shadow imported module Pkg.Base")
+                || r1_out.contains("aliases source or imported module")),
+        "unexpected overwrite refusal: {r1_out}"
     );
     assert_eq!(std::fs::read(&base_in_imports).unwrap(), orig_bytes);
 
     // 2) Neighboring Derived.olean in the bind mount exports and replays cleanly.
     let r2 = run_in_bind(
+        &out,
         r#"mount --bind "$3" "$5"
 "$1" export-olean --olean-root "$2" --import Pkg.Base -o "$5/Derived.olean" "$6"
 "$1" check --olean-root "$2" --require DerivedId "$5/Derived.olean""#,
@@ -281,21 +292,49 @@ fi"#,
         String::from_utf8_lossy(&r2.stderr)
     );
 
-    // 3) With Base.olean absent in the bind-mounted earlier root and provided by a later root,
-    // writing /out/Base.olean must reject before creating the shadowing file.
+    // 3) With Base.olean absent in the earlier root and provided by a later root,
+    // both separate (/out) and nested (/imports/Pkg/out) bind mounts must exit 1
+    // with a classified shadow error before creating Base.olean, while Derived.olean works.
     std::fs::remove_file(&base_in_imports).unwrap();
-    let r3 = run_in_bind(
-        r#"mount --bind "$3" "$5"
-if "$1" export-olean --olean-root "$2" --olean-root "$4" --import Pkg.Base -o "$5/Base.olean" "$6"; then
-  exit 99
-fi
+    let _ = std::fs::remove_file(imports_pkg.join("Derived.olean"));
+    for mount_dst in [&out, &nested_out] {
+        let r3 = run_in_bind(
+            mount_dst,
+            r#"mount --bind "$3" "$5"
+rc=0
+resp=$("$1" export-olean --olean-root "$2" --olean-root "$4" --import Pkg.Base -o "$5/Base.olean" "$6") || rc=$?
+printf '%s' "$resp"
+test "$rc" -eq 1
 test ! -e "$5/Base.olean""#,
-    );
-    assert!(
-        r3.status.success(),
-        "bind shadow check failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&r3.stdout),
-        String::from_utf8_lossy(&r3.stderr)
-    );
-    assert!(!base_in_imports.exists());
+        );
+        let r3_out = String::from_utf8_lossy(&r3.stdout);
+        assert!(
+            r3.status.success(),
+            "bind shadow check ({}) failed: stdout={r3_out} stderr={}",
+            mount_dst.display(),
+            String::from_utf8_lossy(&r3.stderr)
+        );
+        assert!(
+            r3_out.contains(r#""error_kind":"unsupported_format""#)
+                && r3_out.contains("shadow imported module Pkg.Base"),
+            "unexpected shadow refusal ({}): {r3_out}",
+            mount_dst.display()
+        );
+        assert!(!base_in_imports.exists());
+
+        let r4 = run_in_bind(
+            mount_dst,
+            r#"mount --bind "$3" "$5"
+"$1" export-olean --olean-root "$2" --olean-root "$4" --import Pkg.Base -o "$5/Derived.olean" "$6"
+"$1" check --olean-root "$2" --olean-root "$4" --require DerivedId "$5/Derived.olean""#,
+        );
+        assert!(
+            r4.status.success(),
+            "bind nested neighbor ({}) failed: stdout={} stderr={}",
+            mount_dst.display(),
+            String::from_utf8_lossy(&r4.stdout),
+            String::from_utf8_lossy(&r4.stderr)
+        );
+        let _ = std::fs::remove_file(imports_pkg.join("Derived.olean"));
+    }
 }

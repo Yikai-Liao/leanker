@@ -57,7 +57,7 @@ impl Imports {
         opts: &CheckOptions,
     ) -> Result<Self, KernelError> {
         let labels = direct.iter().map(|&n| format_name(&env.names, n)).collect();
-        let public = public_providers(env, modules, labels)?;
+        let public = public_providers(env, modules, &providers, labels)?;
         Ok(Self {
             direct,
             providers,
@@ -127,14 +127,41 @@ impl Imports {
     }
 }
 
+fn same_name_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a == b
+        || a.to_str()
+            .zip(b.to_str())
+            .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
+}
+
 // The destination has a canonical parent, but the file may not exist yet.
+// Compare uncreated trailing components case-insensitively to prevent
+// self-import aliasing on case-insensitive filesystems such as macOS APFS.
 fn same_entry(candidate: &Path, dest: &Path) -> bool {
-    candidate.file_name() == dest.file_name()
-        && candidate
-            .parent()
-            .and_then(|p| fs::canonicalize(p).ok())
-            .as_deref()
-            == dest.parent()
+    let Some(file_name) = candidate.file_name() else {
+        return false;
+    };
+    let mut tail = vec![file_name];
+    let mut cur = candidate.parent();
+    while let Some(dir) = cur {
+        if let Ok(canon) = fs::canonicalize(dir) {
+            let Ok(dest_tail) = dest.strip_prefix(&canon) else {
+                return false;
+            };
+            let dest_parts: Vec<_> = dest_tail.components().map(|c| c.as_os_str()).collect();
+            return dest_parts.len() == tail.len()
+                && dest_parts
+                    .iter()
+                    .zip(tail.iter().rev())
+                    .all(|(a, b)| same_name_ci(a, b));
+        }
+        let Some(name) = dir.file_name() else {
+            return false;
+        };
+        tail.push(name);
+        cur = dir.parent();
+    }
+    false
 }
 
 // Follow the final symlinks one at a time: canonicalize cannot resolve a
@@ -151,7 +178,14 @@ fn check_import_link(path: &Path, output: &[&Path]) -> Result<(), KernelError> {
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.is_symlink() => {}
             Ok(_) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(());
+            }
             Err(e) => return Err(inspect(e)),
         }
         let link = fs::read_link(&current).map_err(inspect)?;

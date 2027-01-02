@@ -562,7 +562,13 @@ fn emit_with_roots(
                 ));
             }
         }
-        super::verify_olean_cone([super::ConeSource::Emitted(&bytes)], roots, replay, &[])?;
+        super::verify_olean_cone(
+            [super::ConeSource::Emitted(&bytes)],
+            roots,
+            replay,
+            &[],
+            false,
+        )?;
     } else if module.start_order != 0 || !replay.required_constants.is_empty() {
         // The in-memory prelude is not a Lean import. Replay without it.
         super::load_olean_bytes(&bytes, replay, None)

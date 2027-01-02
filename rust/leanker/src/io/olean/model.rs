@@ -6,6 +6,7 @@ use crate::io::olean::*;
 
 pub(crate) struct LoadedModule {
     pub(crate) label: String,
+    pub(crate) canon: Option<PathBuf>,
     pub(crate) parts: Vec<Vec<u8>>,
     pub(crate) keep: Option<HashSet<NameId>>,
 }

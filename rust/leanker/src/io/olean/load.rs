@@ -36,6 +36,7 @@ pub(super) fn verify_olean_cone<'a>(
     roots: &[PathBuf],
     opts: &CheckOptions,
     requested: &[String],
+    seed_private: bool,
 ) -> Result<(VerifiedExport, HashSet<NameId>), KernelError> {
     let workers = if opts.jobs > 0 {
         opts.jobs
@@ -108,6 +109,9 @@ pub(super) fn verify_olean_cone<'a>(
         cb.request_const(id, anchor_mid, &mut worklist, workers, &rt)?;
     }
     let mut pending: Vec<_> = opts.required_constants.iter().collect();
+    if seed_private {
+        pending.extend(requested.iter());
+    }
     loop {
         // Activating modules can index import-all companions. Even an interned name
         // must wait until its provider is visible; final policy validation rejects misses.
@@ -171,6 +175,7 @@ pub(super) fn verify_olean_cone<'a>(
         };
         loaded.push(LoadedModule {
             label: slot.label.clone(),
+            canon: None,
             parts: act.parts,
             keep,
         });
@@ -267,6 +272,7 @@ pub(crate) fn load_olean_bytes(
     verify_loaded_modules(
         &[LoadedModule {
             label: "<memory.olean>".to_owned(),
+            canon: None,
             parts: vec![bytes.to_vec()],
             keep: None,
         }],
@@ -285,22 +291,38 @@ pub fn check_olean_bytes(bytes: &[u8], opts: &CheckOptions) -> Result<CheckRepor
 pub(super) fn public_providers(
     env: &mut Environment,
     modules: &[LoadedModule],
+    providers: &HashMap<String, PathBuf>,
     mut pending: Vec<String>,
 ) -> Result<HashSet<NameId>, KernelError> {
     if pending.is_empty() {
         return Ok(HashSet::new());
     }
-    let by_name: HashMap<_, _> = modules.iter().map(|m| (m.label.as_str(), m)).collect();
+    let mut by_name: HashMap<&str, usize> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.label.as_str(), i))
+        .collect();
+    let by_path: HashMap<&Path, usize> = modules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.canon.as_deref().map(|p| (p, i)))
+        .collect();
+    for (alias, canon) in providers {
+        if let Some(&idx) = by_path.get(canon.as_path()) {
+            by_name.entry(alias.as_str()).or_insert(idx);
+        }
+    }
     let mut seen = HashSet::new();
     let mut public = HashSet::new();
     while let Some(label) = pending.pop() {
-        if !seen.insert(label.clone()) {
-            continue;
-        }
-        let m = by_name
+        let &idx = by_name
             .get(label.as_str())
             .ok_or_else(|| kerr(format!("missing_import: {label}")))?;
-        let summary = public_summary(&label, &m.parts[0])?;
+        if !seen.insert(idx) {
+            continue;
+        }
+        let m = &modules[idx];
+        let summary = public_summary(&m.label, &m.parts[0])?;
         public.extend(summary.providers(&mut env.names));
         pending.extend(summary.imports.into_iter().map(|(name, _)| name));
     }
@@ -344,17 +366,22 @@ pub(crate) fn load_olean_paths(
         }
         standalone_loaded.push(LoadedModule {
             label,
+            canon: Some(canon),
             parts,
             keep: None,
         });
     }
     if any_imports && any_root_consts && syntax.is_none() {
         drop(standalone_loaded);
+        let seed_private = paths
+            .iter()
+            .any(|p| p.to_string_lossy().ends_with(".olean.private"));
         return verify_olean_cone(
             norm_paths.into_iter().map(ConeSource::File),
             &roots,
             opts,
             requested,
+            seed_private,
         );
     }
 
@@ -363,7 +390,7 @@ pub(crate) fn load_olean_paths(
     } else {
         standalone_loaded.iter().map(|m| m.label.clone()).collect()
     };
-    let modules = if any_imports {
+    let (modules, providers) = if any_imports {
         drop(standalone_loaded);
         let (mut in_stack, mut visited_paths, mut providers, mut modules) =
             (HashSet::new(), HashSet::new(), HashMap::new(), Vec::new());
@@ -381,12 +408,12 @@ pub(crate) fn load_olean_paths(
                 &mut modules,
             )?;
         }
-        modules
+        (modules, providers)
     } else {
-        standalone_loaded
+        (standalone_loaded, HashMap::new())
     };
     let mut env = Environment::for_import(syntax, 1024);
-    let public = public_providers(&mut env, &modules, labels)?;
+    let public = public_providers(&mut env, &modules, &providers, labels)?;
     let verified = verify_loaded_modules_with_env(env, &modules, opts)?;
     Ok((verified, public))
 }

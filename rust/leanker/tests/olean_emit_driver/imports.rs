@@ -358,7 +358,8 @@ fn full_graph_checks_do_not_expose_private_proofs_as_requirements() {
     cli("check", &root, "PublicId", &[&empty], None);
     cli("check", &root, "HiddenId", &[&empty], Some("HiddenId"));
     let private = root.join("ConeProvider.olean.private");
-    cli("verify", &root, "HiddenId", &[&private], Some("HiddenId"));
+    cli("verify", &root, "HiddenId", &[&private], None);
+    cli("check", &root, "HiddenId", &[&private], None);
 
     let opened = success(r#"{"cmd":"session_open"}"#);
     let id = opened

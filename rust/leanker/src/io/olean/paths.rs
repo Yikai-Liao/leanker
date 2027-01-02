@@ -339,9 +339,10 @@ pub(crate) fn dfs_load_module(
     if let Some(name) = opt_mod_name {
         providers.insert(name, canon.clone());
     }
-    visited_paths.insert(canon);
+    visited_paths.insert(canon.clone());
     out.push(LoadedModule {
         label,
+        canon: Some(canon),
         parts,
         keep: None,
     });

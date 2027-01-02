@@ -12,6 +12,8 @@ use leanker::io::olean::{CheckedModule, OleanEmitOptions, emit_olean_module, wri
 use leanker::syntax::{ANON_NAME, LEVEL_ZERO, lookup_dotted_name};
 use leanker::{CheckOptions, ClaimSet, check_olean_bytes, pack_ndjson_to_leanker};
 
+#[path = "olean_emit_driver/edges.rs"]
+mod edges;
 #[path = "olean_emit_driver/imports.rs"]
 mod imports;
 

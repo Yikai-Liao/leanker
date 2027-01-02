@@ -23,7 +23,7 @@ pub(crate) fn sibling_part(base_olean: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn bundle_parts(path: &Path) -> Vec<PathBuf> {
+pub(super) fn bundle_parts(path: &Path) -> Vec<PathBuf> {
     let (base, required) = requested_bundle(path);
     let server = sibling_part(&base, ".server");
     let private = sibling_part(&base, ".private");
@@ -162,6 +162,30 @@ pub(crate) fn discover_olean_roots(paths: &[PathBuf], extra_roots: &[PathBuf]) -
     roots
 }
 
+fn validate_segment(segment: &str) -> Result<(), KernelError> {
+    if segment.trim().is_empty()
+        || segment.contains(['.', '/', '\\', ':'])
+        || segment.chars().any(char::is_control)
+    {
+        return Err(kerr(format!(
+            "unsupported_format: invalid import module segment {segment:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn import_relative_path(name: &str) -> Result<PathBuf, KernelError> {
+    let mut rel = PathBuf::new();
+    for (i, segment) in name.split('.').enumerate() {
+        if i >= 511 {
+            return Err(kerr("unsupported_format: import module name too deep"));
+        }
+        validate_segment(segment)?;
+        rel.push(segment);
+    }
+    Ok(rel.with_extension("olean"))
+}
+
 pub(crate) fn module_rel_path(
     label: &str,
     arch: &OleanArchive<'_>,
@@ -176,17 +200,11 @@ pub(crate) fn module_rel_path(
                     return Err(kerr("anonymous import module name"));
                 }
                 let mod_name = segs.join(".");
-                let mut rel = PathBuf::new();
-                for (i, seg) in segs.iter().enumerate() {
-                    if i + 1 == segs.len() {
-                        rel.push(format!("{seg}.olean"));
-                    } else {
-                        rel.push(seg);
-                    }
-                }
+                let rel = import_relative_path(&mod_name)?;
                 return Ok((mod_name, rel));
             }
             OleanNameStep::Str(pre, s) => {
+                validate_segment(s)?;
                 segs.push(s.to_owned());
                 raw = pre;
             }
@@ -257,10 +275,15 @@ pub(crate) fn dfs_load_module(
         let arch = OleanArchive::open_parts(&refs).map_err(|e| ser_err(&label, e))?;
         let n_imp = arch.imports_len().map_err(|e| ser_err(&label, e))?;
         let mut list = Vec::with_capacity(n_imp);
+        let mut direct = HashSet::new();
         for i in 0..n_imp {
             let imp = arch.import_at(i).map_err(|e| ser_err(&label, e))?;
             if !imp.runtime_only {
-                list.push(module_rel_path(&label, &arch, imp.module_name_ptr)?);
+                let (name, path) = module_rel_path(&label, &arch, imp.module_name_ptr)?;
+                if !direct.insert(name.clone()) {
+                    return Err(kerr(format!("unsupported_format: duplicate import {name}")));
+                }
+                list.push((name, path));
             }
         }
         list

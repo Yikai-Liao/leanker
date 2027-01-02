@@ -25,7 +25,7 @@ pub mod induct {
 pub mod import {
     pub use crate::io::import::*;
 }
-/// Compatibility exports for Lean object file import.
+/// Compatibility exports for Lean object file import and checked export.
 pub mod olean {
     pub use crate::io::olean::*;
 }
@@ -49,5 +49,8 @@ pub use import::{
     CheckOptions, CheckReport, ImporterSession, LEANKER_MAGIC, check_bytes_auto,
     check_leanker_frame, check_ndjson, check_ndjson_reader, pack_ndjson_to_leanker,
 };
-pub use olean::{check_olean_bytes, check_olean_paths, check_path_auto};
+pub use olean::{
+    CheckedModule, OleanEmitOptions, check_olean_bytes, check_olean_paths, check_path_auto,
+    emit_olean_module, write_olean_path,
+};
 pub use tc::{ScopedTcSession, TypeChecker, WorkerTcSession};

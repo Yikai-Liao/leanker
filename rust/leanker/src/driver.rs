@@ -30,7 +30,7 @@ impl Drop for SessionLease {
     }
 }
 
-/// Executes `check`, `verify`, `audit_claims`, `session_open` or `session_close`.
+/// Executes `check`, `verify`, `audit_claims`, `export_olean`, `session_open` or `session_close`.
 /// Artifacts are checked as standalone exports. Sessions share checked syntax
 /// and constrain the axiom policy, but never lend declarations to a candidate.
 /// Handles are valid only inside the process that opened them.
@@ -91,9 +91,9 @@ fn run_inner(json: &str) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         syntax = Some(&mut session.env);
     }
-    if req.cmd == "audit_claims" {
-        exports::audit_claims(&req, opts, syntax)
-    } else {
-        exports::check(&req, &opts, syntax.as_deref())
+    match req.cmd.as_str() {
+        "audit_claims" => exports::audit_claims(&req, opts, syntax),
+        "export_olean" => exports::export_olean(&req, opts, syntax.as_deref()),
+        _ => exports::check(&req, &opts, syntax.as_deref()),
     }
 }

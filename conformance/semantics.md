@@ -41,7 +41,15 @@ All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.r
 
 The JSON driver reports `proof_rejected`, `policy_violation`, `unsupported_format`, `missing_import`, or `engine_internal`. Empty work, unknown commands and fields, and retired source formats fail closed. The trusted computing boundary is S0..S2; drivers, decoders and term producers do not extend it.
 
-## 6. Rust Surface
+## 6. Binary Module Export
+
+The S3 exporter writes a proof-only Lean 4 v2 compacted region. It emits only declarations admitted after the base environment, retains checked theorem and opaque bodies separately from reduction, and rejects missing bodies and open terms. Artifact conversion checks every emitted body even when `require` names only one result. An NDJSON or packed fragment may name checked binary imports; binary conversion retains its original root and import list. Kernel and format failures leave the destination untouched. Imported code, compiler IR, and environment extension data are not generated.
+
+Export verifies the entire transitive import graph against the axiom policy. Direct imports must be distinct, valid module names. Session syntax and well-formedness summaries never substitute for an imported environment. The built-in core prelude is not a binary import: exports built against it must also check standalone. The writer rejects non-default import flags, mutual partial or unsafe definitions, multipart destinations and overwriting any input or dependency.
+
+Quotient primitives require the canonical safe Eq family and its sole constructor Eq.refl. Admit Quot before Quot.mk, then Quot.lift and Quot.ind. Partial and unsafe definitions retain their checked bodies only for export; they do not unfold during conversion. Lean axioms cannot encode partial safety.
+
+## 7. Rust Surface
 
 `leanker` with no default features can be used in `no_std` crates. The crate-root `lk::specs!` invocation selects where contract attributes run: detached test-only modes ignore dependency feature unification, detached runtime mode uses the defining crate's test configuration or its own `runtime-contracts` feature, and inline mode uses the test configuration or `leanker/runtime-contracts` unless explicitly set to test only. A `Proof<P>` witness represents checked concrete operands, not static program verification or a CIC theorem. Source correspondence and external checker replay are not supplied by these interfaces.
 

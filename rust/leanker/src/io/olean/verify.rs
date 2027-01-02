@@ -70,10 +70,20 @@ pub(crate) fn verify_loaded_modules(
 }
 
 pub(crate) fn verify_loaded_modules_with_env(
-    mut env: Environment,
+    env: Environment,
     modules: &[LoadedModule],
     opts: &CheckOptions,
 ) -> Result<VerifiedExport, KernelError> {
+    verify_modules(env, modules, opts).map(|(verified, _, _)| verified)
+}
+
+// Export needs the last module's admission boundary and the exact tasks that passed.
+// Normal checking drops the tasks immediately without materializing proof bodies.
+pub(super) fn verify_modules(
+    mut env: Environment,
+    modules: &[LoadedModule],
+    opts: &CheckOptions,
+) -> Result<(VerifiedExport, u32, Vec<OleanDeferred>), KernelError> {
     let t_total = Instant::now();
     let slice_vecs: Vec<Vec<&[u8]>> = modules
         .iter()
@@ -87,7 +97,9 @@ pub(crate) fn verify_loaded_modules_with_env(
     let mut wf_cache = WfCache::new();
     let mut decl_count = 0usize;
     let mut deferred: Vec<OleanDeferred> = Vec::new();
+    let mut start_order = 0;
     for (idx, (m, arch)) in modules.iter().zip(&archives).enumerate() {
+        start_order = env.len() as u32;
         ingest_olean_module(
             &m.label,
             idx as u32,
@@ -133,7 +145,7 @@ pub(crate) fn verify_loaded_modules_with_env(
             .num_threads(workers.max(1))
             .stack_size(16 * 1024 * 1024)
             .build()
-            .map_err(|e| kerr(format!("rayon pool failed: {e}")))?;
+            .map_err(|e| kerr(format!("engine_internal: rayon pool failed: {e}")))?;
         let order = tessera_order::argsort_by_key(&deferred, |d| {
             (
                 d.mod_idx,
@@ -244,5 +256,5 @@ pub(crate) fn verify_loaded_modules_with_env(
         axioms,
         profile,
     };
-    Ok(VerifiedExport { env, report })
+    Ok((VerifiedExport { env, report }, start_order, deferred))
 }

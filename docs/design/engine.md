@@ -11,7 +11,7 @@ All six flat root monoliths (`import.rs`, `olean.rs`, `env.rs`, `tc.rs`, `expr.r
 | S0 `syntax/` | Names, universe levels, natural literals, hash-consed expression DAG (`ExprBank`), declaration metadata, environment storage and well-formedness | `theory_wf.rs`, `expr_build.rs`, and `expr_subst.rs` are `b8`/`b9` pure; `expr.rs` (`Arc` fork base) and `theory.rs`, `theory_plans.rs`, and `theory_storage.rs` (checker cache) remain in `[code.legacy]` while expressions stay upward-blind (`b1b`). |
 | S1 `nbe/` | Dual-tier NbE values (`ValBank`/`Val`/`Clo` in `val.rs`), memoization, evaluation, application, reduction and recursors | `val.rs` and `memo.rs` are `b8`/`b9` pure; operational reduction modules retain `TypeChecker` state coupling. |
 | S2 `check/` | Admission (including quotient primitives), inductive/nested-inductive/recursor verification (`induct.rs`, `induct_nested.rs`, `recursor.rs`), typing, conversion, contexts, checker state and value operations | `neutral.rs`, `state_cache.rs`, `state_reset.rs`, `value_env.rs`, and `values.rs` are `b8`/`b9` pure; remaining stateful compatibility modules stay in `[code.legacy]`. |
-| S3 `io/` | NDJSON and `.olean` import and prelude construction | Readers and producers must pass checked kernel admission; `ClaimSet` audits candidate exports against pinned references. |
+| S3 `io/` | NDJSON and `.olean` import, checked module export and prelude construction | Readers and producers must pass checked kernel admission; `ClaimSet` audits candidate exports against pinned references. |
 | S3 `lkir/` | Host-neutral models, capability and coverage checks, CIC elaboration, proof replay, and model digests | Untrusted producer. Only checked declarations enter the environment. |
 | S3 peers | `solve/`, the language-neutral driver, and telemetry | Untrusted term producers and adapters. |
 | Rust facade | `surface.rs` and the dependency-free `leanker-macros` crate | Runtime Rust checks only; no authority to admit CIC declarations. |
@@ -27,6 +27,8 @@ The b8 and b9 boundaries currently cover selected foundational modules within sy
 `add_decl_checked` validates signatures and definitions. `add_theorem_checked` validates propositions and their proof terms. See [checked claims](checked-claims.md) for the independent reference and candidate policy. The default `engine` feature includes the readers and tactics; without it the facade exposes only the `no_std`-capable contract surface.
 
 The core prelude proves natural order laws by induction and equality transport, with no axioms. Symbolic upper bounds stay in order form: the solver can lift a bound through addition, decide closed endpoints, and compose kernel proof terms. It declines expensive open subtraction instead of using reduction fuel as a search budget.
+
+`CheckedModule` owns the post-base declaration boundary and checked bodies for binary export. Artifact export consumes the existing readers' verified body tasks, without changing the zero-retention checking path. The writer owns compacted-region layout and caches, and does not participate in admission or reduction.
 
 ## LkIR transactions
 

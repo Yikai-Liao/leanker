@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::audit::ClaimSet;
 use crate::io::import::{CheckOptions, LEANKER_MAGIC, VerifiedExport};
-use crate::io::olean::{decode_olean_path_decls, load_path, validate_olean_path};
+use crate::io::olean::{
+    CheckedModule, OleanEmitOptions, decode_olean_path_decls, load_path, validate_olean_output,
+    validate_olean_path, write_olean_path,
+};
 use crate::syntax::theory::{DeclKind, Environment, Safety};
 use crate::syntax::{format_name, lookup_policy_name};
 
@@ -172,6 +175,34 @@ pub(super) fn check(
     Ok(format!(
         "{{\"ok\":true,\"sessionHit\":{hit},\"constants\":{constants},\"declarations\":{declarations},\"axioms\":{axioms}}}"
     ))
+}
+
+pub(super) fn export_olean(
+    req: &DriverReq,
+    mut opts: CheckOptions,
+    syntax: Option<&Environment>,
+) -> Result<String, String> {
+    let [source] = req.sources.as_slice() else {
+        return Err("unsupported_format: export_olean requires exactly one source artifact".into());
+    };
+    let output = Path::new(
+        req.output
+            .as_deref()
+            .ok_or("unsupported_format: export_olean requires output")?,
+    );
+    validate_olean_output(output).map_err(|e| e.to_string())?;
+    validate_format(source)?;
+    opts.required_constants.clone_from(&req.require);
+    let module = CheckedModule::load_artifact(
+        Path::new(source),
+        &req.olean_roots,
+        &opts,
+        req.imports.as_deref(),
+        syntax,
+    )
+    .map_err(|e| e.to_string())?;
+    write_olean_path(output, &module, &OleanEmitOptions::default()).map_err(|e| e.to_string())?;
+    Ok("{\"ok\":true}".into())
 }
 
 pub(super) fn audit_claims(

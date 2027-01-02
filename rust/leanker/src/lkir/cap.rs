@@ -2,10 +2,9 @@
 
 //! Capability flow and control-flow inventory checks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::ir::{CapId, ExitId, LkFnDecl, LkStmt, LkTy, SiteId};
-use super::walk::Flow;
+use super::ir::{CapId, ExitId, LkBody, LkFnDecl, LkStmt, LkTy, SiteId};
 
 /// Coverage and capability state observed at each exit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,17 +105,40 @@ impl<'a> Owners<'a> {
         reachable.then_some(delta)
     }
 
-    fn join(&mut self, a: Option<Delta<'a>>, b: Option<Delta<'a>>) -> Result<bool, LkReject> {
-        let changes = match (a, b) {
-            (None, None) => return Ok(false),
-            (Some(a), Some(b)) if a != b => return Err(LkReject::CapMismatch),
-            (Some(delta), _) | (_, Some(delta)) => delta,
-        };
+    fn apply(&mut self, changes: Delta<'a>) {
         for (id, end) in changes {
             let old = self.replace(id, end);
             self.undo.push((id, old));
         }
-        Ok(true)
+    }
+
+    fn join_live(
+        &mut self,
+        mark: usize,
+        other: Option<Delta<'a>>,
+        reachable: bool,
+    ) -> Result<bool, LkReject> {
+        match (other, reachable) {
+            // First arm returned; leave the surviving arm live on the parent undo stack in O(1).
+            (None, true) => Ok(true),
+            (None, false) => {
+                let _ = self.finish(mark, false);
+                Ok(false)
+            }
+            (Some(delta), false) => {
+                let _ = self.finish(mark, false);
+                self.apply(delta);
+                Ok(true)
+            }
+            (Some(a), true) => {
+                let b = self.finish(mark, true).unwrap();
+                if a != b {
+                    return Err(LkReject::CapMismatch);
+                }
+                self.apply(a);
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -127,14 +149,71 @@ fn site(receipt: &mut GapReceipt, id: SiteId) -> Result<(), LkReject> {
     Ok(())
 }
 
+// Iterative subtree statement counts so If analyzes the lighter arm first.
+// Combined with O(1) pass-through when the lighter arm returns, surviving
+// ownership changes avoid quadratic D*K rewinds on else-, then-, or zigzag chains.
+fn body_weights(root: &LkBody) -> HashMap<usize, usize> {
+    let mut weights: HashMap<usize, usize> = HashMap::new();
+    let mut work: Vec<(&LkBody, bool)> = vec![(root, false)];
+    while let Some((body, ready)) = work.pop() {
+        let key = std::ptr::from_ref(body) as usize;
+        if weights.contains_key(&key) {
+            continue;
+        }
+        if !ready {
+            work.push((body, true));
+            for stmt in &body.0 {
+                match stmt {
+                    LkStmt::If {
+                        then_br, else_br, ..
+                    } => {
+                        work.push((else_br, false));
+                        work.push((then_br, false));
+                    }
+                    LkStmt::UnboundedLoop { body: inner, .. } => work.push((inner, false)),
+                    _ => {}
+                }
+            }
+        } else {
+            let mut total = body.0.len();
+            for stmt in &body.0 {
+                match stmt {
+                    LkStmt::If {
+                        then_br, else_br, ..
+                    } => {
+                        total += weights[&(std::ptr::from_ref(then_br) as usize)];
+                        total += weights[&(std::ptr::from_ref(else_br) as usize)];
+                    }
+                    LkStmt::UnboundedLoop { body: inner, .. } => {
+                        total += weights[&(std::ptr::from_ref(inner) as usize)];
+                    }
+                    _ => {}
+                }
+            }
+            weights.insert(key, total);
+        }
+    }
+    weights
+}
+
+enum Step<'a> {
+    Body(&'a LkBody),
+    Stmt(&'a LkStmt),
+    Else,
+    EndIf,
+    EndLoop,
+}
+
 fn walk<'a>(
     mut caps: Owners<'a>,
     decl: &'a LkFnDecl,
     receipt: &mut GapReceipt,
 ) -> Result<(), LkReject> {
-    use Flow::*;
+    use Step::*;
+    let weights = body_weights(&decl.body);
+    let mut work = vec![Body(&decl.body)];
     let mut reachable = true;
-    let mut saved = Vec::new();
+    let mut saved: Vec<(usize, Option<Delta<'a>>)> = Vec::new();
     let expected: Vec<_> = decl
         .ret_ty
         .preorder()
@@ -143,20 +222,32 @@ fn walk<'a>(
             _ => None,
         })
         .collect();
-    for event in decl.body.walk() {
+    while let Some(event) = work.pop() {
         let stmt = match event {
-            Body(_) => continue,
+            Body(body) => {
+                work.extend(body.0.iter().rev().map(Stmt));
+                continue;
+            }
             Else => {
-                let (mark, then_exit) = saved.last_mut().unwrap();
-                *then_exit = caps.finish(*mark, reachable);
+                let (mark, first_exit) = saved.last_mut().unwrap();
+                *first_exit = caps.finish(*mark, reachable);
                 reachable = true;
                 continue;
             }
-            EndIf | EndLoop => {
-                // The zero-iteration path of a loop is an empty delta.
+            EndIf => {
                 let (mark, other) = saved.pop().unwrap();
-                let exit = caps.finish(mark, reachable);
-                reachable = caps.join(other, exit)?;
+                reachable = caps.join_live(mark, other, reachable)?;
+                continue;
+            }
+            EndLoop => {
+                // The zero-iteration path of a loop preserves entry ownership.
+                let (mark, _) = saved.pop().unwrap();
+                if let Some(delta) = caps.finish(mark, reachable)
+                    && !delta.is_empty()
+                {
+                    return Err(LkReject::CapMismatch);
+                }
+                reachable = true;
                 continue;
             }
             Stmt(stmt) if reachable => stmt,
@@ -213,17 +304,31 @@ fn walk<'a>(
                 }
                 reachable = false;
             }
-            LkStmt::If { site: id, .. } => {
+            LkStmt::If {
+                site: id,
+                then_br,
+                else_br,
+                ..
+            } => {
                 site(receipt, *id)?;
                 saved.push((caps.undo.len(), None));
+                let wt = weights[&(std::ptr::from_ref(then_br) as usize)];
+                let we = weights[&(std::ptr::from_ref(else_br) as usize)];
+                let (first, second) = if wt <= we {
+                    (then_br, else_br)
+                } else {
+                    (else_br, then_br)
+                };
+                work.extend([EndIf, Body(second), Else, Body(first)]);
             }
             LkStmt::BoundedFold { site: id, .. } => site(receipt, *id)?,
-            LkStmt::UnboundedLoop { site: id, .. } => {
+            LkStmt::UnboundedLoop { site: id, body, .. } => {
                 site(receipt, *id)?;
                 if !decl.partial {
                     return Err(LkReject::NonTotal);
                 }
-                saved.push((caps.undo.len(), Some(Delta::new())));
+                saved.push((caps.undo.len(), None));
+                work.extend([EndLoop, Body(body)]);
             }
         }
     }

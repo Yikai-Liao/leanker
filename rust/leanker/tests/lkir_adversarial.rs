@@ -120,6 +120,74 @@ fn growing_branch_scopes_and_owners() {
 }
 
 #[test]
+fn nested_early_returns_keep_the_surviving_owners() {
+    use LkStmt::*;
+    for size in [500, 2_000] {
+        for order in 0..3 {
+            let mut f = function("earlyReturns", NatLit(0));
+            f.expected_sites = (0..3 * size).map(SiteId).collect();
+            f.expected_exits = (0..=size).map(ExitId).collect();
+            let mut body = LkBody(
+                (0..size)
+                    .map(|i| AcquireCap {
+                        site: SiteId(size + i),
+                        cap_tag: "file".into(),
+                        dst: CapId(i),
+                    })
+                    .collect(),
+            );
+            for i in 0..size {
+                let returning = LkBody(vec![Return {
+                    exit: ExitId(i + 1),
+                    value: NatLit(0),
+                    caps: vec![],
+                }]);
+                let (then_br, else_br) = if order == 1 || (order == 2 && i % 2 == 0) {
+                    (body, returning)
+                } else {
+                    (returning, body)
+                };
+                body = LkBody(vec![If {
+                    site: SiteId(i),
+                    cond: LkExpr::BoolLit(true),
+                    then_br,
+                    else_br,
+                }]);
+            }
+            body.0.extend((0..size).map(|i| ReleaseCap {
+                site: SiteId(2 * size + i),
+                src: CapId(i),
+            }));
+            body.0.append(&mut f.body.0);
+            f.body = body;
+
+            let receipt = analyze(&f).unwrap();
+            assert_eq!(receipt.covered, f.expected_sites);
+            assert!(receipt.unsupported.is_empty());
+            assert!(receipt.live_on_exit.keys().copied().eq(f.expected_exits));
+            assert!(receipt.live_on_exit.values().all(|live| live.is_empty()));
+        }
+    }
+    // Continuing arms with differing deltas and loops altering ownership still fail.
+    let mut mismatch = function("armMismatch", NatLit(0));
+    mismatch.expected_sites = [SiteId(0), SiteId(1)].into();
+    mismatch.body = LkBody(vec![
+        If {
+            site: SiteId(0),
+            cond: LkExpr::BoolLit(true),
+            then_br: LkBody(vec![AcquireCap {
+                site: SiteId(1),
+                cap_tag: "file".into(),
+                dst: CapId(0),
+            }]),
+            else_br: LkBody(vec![]),
+        },
+        returns(NatLit(0)),
+    ]);
+    assert_eq!(analyze(&mismatch).unwrap_err(), LkReject::CapMismatch);
+}
+
+#[test]
 fn shared_pair_lets_do_not_expand_inferred_types() {
     let mut e = Var(VarId(30));
     for _ in 0..30 {

@@ -157,7 +157,19 @@ fn partial_loops_do_not_mint_theorems() {
 }
 #[test]
 fn reject_bad_types() {
-    for ty in [Cap("r".into()), BitVec(0), BitVec(129), Bool] {
+    for width in [0, 1, 128, 129] {
+        let ty = BitVec(width);
+        let mut f = function("word", Var(VarId(0)));
+        f.ret_ty = ty.clone();
+        f.params.push((VarId(0), ty));
+        match width {
+            1 | 128 => {
+                verify(f).unwrap();
+            }
+            _ => assert_eq!(verify(f).unwrap_err(), LkReject::TypeError),
+        }
+    }
+    for ty in [Cap("r".into()), Bool] {
         let mut f = function("bad", Var(VarId(0)));
         f.params.push((VarId(0), ty));
         if matches!(f.params[0].1, Cap(_)) {
@@ -267,6 +279,15 @@ fn nested_branch_continuation_and_inventory() {
     assert_eq!(verify(f.clone()).unwrap_err(), LkReject::ProofFailed);
     f.expected_sites.remove(&SiteId(1));
     assert_eq!(analyze(&f), Err(LkReject::Gap));
+    f.ensures.clear();
+    f.expected_exits = [ExitId(0)].into();
+    f.body.0[0] = Let {
+        site: SiteId(0),
+        dst: VarId(0),
+        ty: Nat,
+        value: NatLit(0),
+    };
+    verify(f.clone()).unwrap();
     f.body.0[0] = Unsupported {
         site: SiteId(0),
         reason: "opaque".into(),

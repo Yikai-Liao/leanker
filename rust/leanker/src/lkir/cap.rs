@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::ir::{CapId, ExitId, LkBody, LkFnDecl, LkStmt, LkTy, SiteId};
+use super::walk::Flow;
 
 /// Coverage and capability state observed at each exit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,40 +44,19 @@ pub enum LkReject {
 }
 
 impl LkTy {
-    // Explicit types are trees. Bound their depth before any recursive
-    // traversal (payload erasure, parameter masking or signature comparison).
     pub(super) fn check_shape(&self) -> Result<bool, LkReject> {
-        let mut work = vec![(self, 0)];
         let mut linear = false;
-        while let Some((ty, depth)) = work.pop() {
-            match ty {
-                Self::Pair(a, b) => {
-                    if depth >= 128 {
-                        return Err(LkReject::TypeError);
-                    }
-                    work.push((a, depth + 1));
-                    work.push((b, depth + 1));
-                }
-                Self::Cap(_) => linear = true,
-                _ => {}
+        for (ty, depth) in self.preorder() {
+            if depth > 128 {
+                return Err(LkReject::TypeError);
             }
+            linear |= matches!(ty, Self::Cap(_));
         }
         Ok(linear)
     }
 }
 
 type Caps = BTreeMap<CapId, String>;
-
-fn result_caps(ty: &LkTy, tags: &mut Vec<String>) {
-    match ty {
-        LkTy::Cap(tag) => tags.push(tag.clone()),
-        LkTy::Pair(a, b) => {
-            result_caps(a, tags);
-            result_caps(b, tags);
-        }
-        _ => {}
-    }
-}
 
 fn site(receipt: &mut GapReceipt, id: SiteId) -> Result<(), LkReject> {
     if !receipt.covered.insert(id) {
@@ -91,7 +71,34 @@ fn walk(
     decl: &LkFnDecl,
     receipt: &mut GapReceipt,
 ) -> Result<Option<Caps>, LkReject> {
-    for stmt in &body.0 {
+    use Flow::*;
+    let mut saved = Vec::new();
+    let expected: Vec<_> = decl
+        .ret_ty
+        .preorder()
+        .filter_map(|(ty, _)| match ty {
+            LkTy::Cap(tag) => Some(tag.as_str()),
+            _ => None,
+        })
+        .collect();
+    for event in body.walk() {
+        let stmt = match event {
+            Body(_) => continue,
+            Else => {
+                std::mem::swap(&mut live, saved.last_mut().unwrap());
+                continue;
+            }
+            EndIf | EndLoop => {
+                // A loop joins its back edge with its unchanged entry state.
+                live = match (saved.pop().unwrap(), live) {
+                    (None, other) | (other, None) => other,
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => return Err(LkReject::CapMismatch),
+                };
+                continue;
+            }
+            Stmt(stmt) => stmt,
+        };
         let mut caps = live.take().ok_or(LkReject::Gap)?;
         match stmt {
             LkStmt::Let { site: id, .. } => site(receipt, *id)?,
@@ -143,40 +150,22 @@ fn walk(
                 if !caps.is_empty() {
                     return Err(LkReject::CapLeak);
                 }
-                let mut expected = Vec::new();
-                result_caps(&decl.ret_ty, &mut expected);
                 if actual != expected {
                     return Err(LkReject::CapMismatch);
                 }
                 continue;
             }
-            LkStmt::If {
-                site: id,
-                then_br,
-                else_br,
-                ..
-            } => {
+            LkStmt::If { site: id, .. } => {
                 site(receipt, *id)?;
-                let left = walk(then_br, Some(caps.clone()), decl, receipt)?;
-                let right = walk(else_br, Some(caps), decl, receipt)?;
-                live = match (left, right) {
-                    (None, None) => None,
-                    (Some(caps), None) | (None, Some(caps)) => Some(caps),
-                    (Some(a), Some(b)) if a == b => Some(a),
-                    _ => return Err(LkReject::CapMismatch),
-                };
-                continue;
+                saved.push(Some(caps.clone()));
             }
             LkStmt::BoundedFold { site: id, .. } => site(receipt, *id)?,
-            LkStmt::UnboundedLoop { site: id, body, .. } => {
+            LkStmt::UnboundedLoop { site: id, .. } => {
                 site(receipt, *id)?;
                 if !decl.partial {
                     return Err(LkReject::NonTotal);
                 }
-                let after = walk(body, Some(caps.clone()), decl, receipt)?;
-                if after.as_ref().is_some_and(|after| *after != caps) {
-                    return Err(LkReject::CapMismatch);
-                }
+                saved.push(Some(caps.clone()));
             }
         }
         live = Some(caps);

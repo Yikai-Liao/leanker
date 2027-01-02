@@ -258,6 +258,95 @@ pub enum LkStmt {
     },
 }
 
+// Dismantle owned trees before Rust drops their fields. The replacements
+// are leaves, so dropping a detached node never follows the original depth.
+impl Drop for LkExpr {
+    fn drop(&mut self) {
+        fn detach(e: &mut LkExpr, work: &mut Vec<LkExpr>) {
+            use LkExpr::*;
+            let mut take = |child: &mut LkExpr| {
+                if matches!(
+                    child,
+                    Unary { .. }
+                        | BinOp { .. }
+                        | Let { .. }
+                        | If { .. }
+                        | Pair(..)
+                        | Proj { .. }
+                        | Call { .. }
+                ) {
+                    work.push(std::mem::replace(child, Result));
+                }
+            };
+            match e {
+                Unary { arg, .. } | Proj { pair: arg, .. } => take(arg),
+                BinOp { left, right, .. }
+                | Let {
+                    value: left,
+                    body: right,
+                    ..
+                }
+                | Pair(left, right) => {
+                    take(left);
+                    take(right);
+                }
+                If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } => {
+                    take(cond);
+                    take(then_expr);
+                    take(else_expr);
+                }
+                Call { args, .. } => work.append(args),
+                _ => {}
+            }
+        }
+        let mut work = Vec::new();
+        detach(self, &mut work);
+        while let Some(mut e) = work.pop() {
+            detach(&mut e, &mut work);
+        }
+    }
+}
+
+impl Drop for LkTy {
+    fn drop(&mut self) {
+        fn detach(t: &mut LkTy, work: &mut Vec<LkTy>) {
+            if let LkTy::Pair(a, b) = t {
+                for child in [a, b] {
+                    if matches!(**child, LkTy::Pair(..)) {
+                        work.push(std::mem::replace(&mut **child, LkTy::Nat));
+                    }
+                }
+            }
+        }
+        let mut work = Vec::new();
+        detach(self, &mut work);
+        while let Some(mut ty) = work.pop() {
+            detach(&mut ty, &mut work);
+        }
+    }
+}
+
+impl Drop for LkBody {
+    fn drop(&mut self) {
+        while let Some(mut stmt) = self.0.pop() {
+            match &mut stmt {
+                LkStmt::If {
+                    then_br, else_br, ..
+                } => {
+                    self.0.append(&mut then_br.0);
+                    self.0.append(&mut else_br.0);
+                }
+                LkStmt::UnboundedLoop { body, .. } => self.0.append(&mut body.0),
+                _ => {}
+            }
+        }
+    }
+}
+
 /// A certifying proof procedure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tactic {
@@ -277,7 +366,7 @@ pub enum Tactic {
     Assumption,
 }
 
-/// A proof step and the preceding steps on which it depends.
+/// A proof step and the preceding steps its certificate must reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofStep {
     /// Prove an intermediate proposition.
@@ -286,14 +375,14 @@ pub enum ProofStep {
         proposition: LkExpr,
         /// Certifying procedure.
         tactic: Tactic,
-        /// Indices of earlier facts available to the procedure.
+        /// Indices of earlier facts used by the procedure.
         dependencies: Vec<usize>,
     },
     /// Discharge the enclosing goal.
     Tactic {
         /// Certifying procedure.
         tactic: Tactic,
-        /// Indices of earlier facts available to the procedure.
+        /// Indices of earlier facts used by the procedure.
         dependencies: Vec<usize>,
     },
 }

@@ -6,6 +6,7 @@ use super::cap::LkReject::{self, TypeError};
 use super::ir::*;
 use super::lower::{Check, Context, Definition, Model, Ty};
 use super::prelude::admit;
+use super::walk::check_term;
 use crate::audit::add_theorem_checked;
 use crate::solve::{self, HypEntry};
 use crate::syntax::intern_name_str;
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 use stria::FlatSet;
 
 impl Derivation {
-    /// Check that every step is reachable from the conclusion and uses earlier steps.
+    /// Check declared reachability and order. Replay checks actual proof references.
     pub fn check_connected(&self) -> bool {
         if self.conclusion >= self.steps.len() {
             return false;
@@ -44,6 +45,7 @@ pub(super) fn reference(env: &mut Environment, module: &LkModule) -> Check<FlatS
     env.exprs.seal_shared();
     let mut goals = FlatSet::new();
     for g in &claims {
+        check_term(&env.exprs, g.statement, &[])?;
         admit(env, g.name, g.statement, None)?;
         goals.insert(g.name);
     }
@@ -57,7 +59,12 @@ pub(super) fn candidate(env: &mut Environment, module: &LkModule) -> Check<Vec<N
     env.seal_shared();
     let mut theorems = vec![];
     for goal in obligations {
+        check_term(&env.exprs, goal.target, &[])?;
+        for &(ty, _, _) in &goal.steps {
+            check_term(&env.exprs, ty, &[])?;
+        }
         let proof = goal.prove(env)?;
+        check_term(&env.exprs, proof, &[])?;
         super::prelude::pin_large_overlay(env);
         add_theorem_checked(env, goal.name, vec![], goal.statement, proof)
             .map_err(|_| LkReject::ProofFailed)?;
@@ -259,25 +266,48 @@ impl Goal {
                 .find_map(|t| apply(tc, self.target, hyps, t))
                 .ok_or(LkReject::ProofFailed);
         }
-        let mut results: Vec<HypEntry> = vec![];
+        // Give each Have its own opaque local, even when two proofs intern to
+        // the same expression. Keep these out of the goal telescope: only the
+        // explicitly supplied hypotheses should be visible to the procedure.
+        struct Fact {
+            id: crate::syntax::FVarId,
+            local: HypEntry,
+            proof: ExprId,
+        }
+        let mut facts: Vec<Fact> = vec![];
         let base = hyps.len();
         for (ty, tactic, deps) in &self.steps {
             hyps.truncate(base);
-            hyps.extend(deps.iter().map(|&i| results[i]));
+            hyps.extend(deps.iter().map(|&i| facts[i].local));
             let expr = apply(tc, *ty, hyps, *tactic).ok_or(LkReject::ProofFailed)?;
             let open = tc.open_bvars(expr);
+            // Every declared edge must occur in the term. Together with
+            // check_connected this gives a real path from each Have to the root.
+            let (locals, values): (Vec<_>, Vec<_>) =
+                deps.iter().map(|&i| (facts[i].id, facts[i].proof)).unzip();
+            check_term(&tc.tc.exprs, open, &locals)?;
             let inferred = tc.infer_open(open).map_err(|_| LkReject::ProofFailed)?;
             let expected = tc.open_bvars(*ty);
             if !tc.is_def_eq_open(inferred, expected).unwrap_or(false) {
                 return Err(LkReject::ProofFailed);
             }
-            results.push(HypEntry {
-                name: None,
-                expr,
-                ty: *ty,
+            let body = tc.tc.exprs.abstract_fvars(open, &locals);
+            let proof = tc.tc.exprs.instantiate_rev(body, &values);
+            if facts.len() + 1 == self.steps.len() {
+                return Ok(tc.close_to_bvars(proof));
+            }
+            let (id, expr) = tc.tc.push_local_with_id(expected, None);
+            facts.push(Fact {
+                id,
+                local: HypEntry {
+                    name: None,
+                    expr,
+                    ty: *ty,
+                },
+                proof,
             });
         }
-        results.last().map(|h| h.expr).ok_or(LkReject::ProofFailed)
+        Err(LkReject::ProofFailed)
     }
 }
 
@@ -289,7 +319,8 @@ fn apply(tc: &mut ScopedTcSession<'_>, g: ExprId, h: &[HypEntry], t: Tactic) -> 
         Tactic::Simp => solve::prove_simp(tc, g, h, &[]).ok(),
         Tactic::Ring => solve::prove_ring(tc, g, h).ok(),
         Tactic::Linarith => solve::prove_linarith(tc, g, h).ok(),
-        Tactic::Assumption => h.iter().find_map(|hyp| {
+        // Prefer an explicitly requested fact over a convertible entry hypothesis.
+        Tactic::Assumption => h.iter().rev().find_map(|hyp| {
             let a = tc.open_bvars(hyp.ty);
             let b = tc.open_bvars(g);
             tc.is_def_eq_open(a, b).ok()?.then_some(hyp.expr)

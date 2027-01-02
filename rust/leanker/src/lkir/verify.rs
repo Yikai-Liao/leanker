@@ -6,6 +6,7 @@ use super::cap::{GapReceipt, LkReject, analyze};
 use super::ir::*;
 use super::lower::{Check, Model};
 use super::obligation;
+use super::walk::{ExprEvent, Flow};
 use crate::audit::ClaimSet;
 use crate::syntax::lookup_policy_name;
 use crate::{CheckOptions, DeclKind, Environment, NameId, Safety};
@@ -40,6 +41,17 @@ pub fn verify_lkir_module(module: &LkModule) -> Check<LkReport> {
 /// The caller supplies a trusted, previously checked prelude. The whitelist
 /// authorizes its assumptions, never arbitrary axioms introduced by the model.
 pub fn verify_lkir_module_with_base(
+    base_env: Environment,
+    allowed_axioms: &[String],
+    module: &LkModule,
+) -> Check<LkReport> {
+    // Model walks use heap stacks. Give the downstream checker and certifying
+    // procedures their normal worker stack even on small-stack callers.
+    crate::check::session::run_on_extended_stack(move |_| verify(base_env, allowed_axioms, module))
+        .map_err(|_| LkReject::AuditFailed)?
+}
+
+fn verify(
     mut base_env: Environment,
     allowed_axioms: &[String],
     module: &LkModule,
@@ -203,22 +215,20 @@ impl Encoder {
         }
     }
     fn ty(&mut self, t: &LkTy) {
-        match t {
-            LkTy::Prop => self.tag(0),
-            LkTy::Bool => self.tag(1),
-            LkTy::Nat => self.tag(2),
-            LkTy::BitVec(w) => {
-                self.tag(3);
-                self.word((*w).into());
-            }
-            LkTy::Pair(a, b) => {
-                self.tag(4);
-                self.ty(a);
-                self.ty(b);
-            }
-            LkTy::Cap(s) => {
-                self.tag(5);
-                self.string(s);
+        for (t, _) in t.preorder() {
+            match t {
+                LkTy::Prop => self.tag(0),
+                LkTy::Bool => self.tag(1),
+                LkTy::Nat => self.tag(2),
+                LkTy::BitVec(w) => {
+                    self.tag(3);
+                    self.word((*w).into());
+                }
+                LkTy::Pair(..) => self.tag(4),
+                LkTy::Cap(s) => {
+                    self.tag(5);
+                    self.string(s);
+                }
             }
         }
     }
@@ -230,73 +240,61 @@ impl Encoder {
     }
     fn expr(&mut self, e: &LkExpr) {
         use LkExpr::*;
-        match e {
-            Var(v) => {
-                self.tag(0);
-                self.word(v.0.into());
-            }
-            Old(v) => {
-                self.tag(1);
-                self.word(v.0.into());
-            }
-            Result => self.tag(2),
-            BoolLit(b) => {
-                self.tag(3);
-                self.tag((*b).into());
-            }
-            NatLit(n) => {
-                self.tag(4);
-                self.0.update(n.to_be_bytes());
-            }
-            BvLit { width, val } => {
-                self.tag(5);
-                self.word((*width).into());
-                self.0.update(val.to_be_bytes());
-            }
-            Unary {
-                op: UnaryOp::Not,
-                arg,
-            } => {
-                self.tag(6);
-                self.tag(0);
-                self.expr(arg);
-            }
-            BinOp { op, left, right } => {
-                self.tag(7);
-                self.tag(binary_tag(*op));
-                self.expr(left);
-                self.expr(right);
-            }
-            Let { var, value, body } => {
-                self.tag(8);
-                self.word(var.0.into());
-                self.expr(value);
-                self.expr(body);
-            }
-            If {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                self.tag(9);
-                self.expr(cond);
-                self.expr(then_expr);
-                self.expr(else_expr);
-            }
-            Pair(a, b) => {
-                self.tag(10);
-                self.expr(a);
-                self.expr(b);
-            }
-            Proj { pair, second } => {
-                self.tag(11);
-                self.expr(pair);
-                self.tag((*second).into());
-            }
-            Call { function, args } => {
-                self.tag(12);
-                self.string(function);
-                self.exprs(args);
+        for event in e.walk() {
+            let e = match event {
+                ExprEvent::Enter(e) => e,
+                // v2 places the projection selector after the operand.
+                ExprEvent::Leave(Proj { second, .. }) => {
+                    self.tag((*second).into());
+                    continue;
+                }
+                _ => continue,
+            };
+            match e {
+                Var(v) => {
+                    self.tag(0);
+                    self.word(v.0.into());
+                }
+                Old(v) => {
+                    self.tag(1);
+                    self.word(v.0.into());
+                }
+                Result => self.tag(2),
+                BoolLit(b) => {
+                    self.tag(3);
+                    self.tag((*b).into());
+                }
+                NatLit(n) => {
+                    self.tag(4);
+                    self.0.update(n.to_be_bytes());
+                }
+                BvLit { width, val } => {
+                    self.tag(5);
+                    self.word((*width).into());
+                    self.0.update(val.to_be_bytes());
+                }
+                Unary {
+                    op: UnaryOp::Not, ..
+                } => {
+                    self.tag(6);
+                    self.tag(0);
+                }
+                BinOp { op, .. } => {
+                    self.tag(7);
+                    self.tag(binary_tag(*op));
+                }
+                Let { var, .. } => {
+                    self.tag(8);
+                    self.word(var.0.into());
+                }
+                If { .. } => self.tag(9),
+                Pair(..) => self.tag(10),
+                Proj { .. } => self.tag(11),
+                Call { function, args } => {
+                    self.tag(12);
+                    self.string(function);
+                    self.word(args.len() as u64);
+                }
             }
         }
     }
@@ -306,8 +304,15 @@ impl Encoder {
     }
     fn body(&mut self, body: &LkBody) {
         use LkStmt::*;
-        self.word(body.0.len() as u64);
-        for stmt in &body.0 {
+        for event in body.walk() {
+            let stmt = match event {
+                Flow::Body(body) => {
+                    self.word(body.0.len() as u64);
+                    continue;
+                }
+                Flow::Stmt(stmt) => stmt,
+                _ => continue,
+            };
             match stmt {
                 Let {
                     site,
@@ -347,16 +352,9 @@ impl Encoder {
                         self.word(cap.0.into());
                     }
                 }
-                If {
-                    site,
-                    cond,
-                    then_br,
-                    else_br,
-                } => {
+                If { site, cond, .. } => {
                     self.site(6, *site);
                     self.expr(cond);
-                    self.body(then_br);
-                    self.body(else_br);
                 }
                 BoundedFold {
                     site,
@@ -377,10 +375,9 @@ impl Encoder {
                     self.word(idx_var.0.into());
                     self.expr(step_body);
                 }
-                UnboundedLoop { site, cond, body } => {
+                UnboundedLoop { site, cond, .. } => {
                     self.site(8, *site);
                     self.expr(cond);
-                    self.body(body);
                 }
             }
         }

@@ -2,7 +2,7 @@
 
 //! Linear arithmetic collection, normalization, and solver entrypoints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::check::checker::ScopedTcSession;
 use crate::solve::{
@@ -89,6 +89,8 @@ pub(super) struct LinEngine<'a, 'env> {
     pub(super) le_pred: Option<ExprId>,
     pub(super) lt_pred: Option<ExprId>,
     pub(super) vars: Vec<ExprId>,
+    // Variable indices are append-only. Omitted trailing coefficients are zero.
+    forms: HashMap<ExprId, (Vec<i128>, i128)>,
     pub(super) inputs: Vec<InputIneq>,
 }
 
@@ -109,6 +111,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             le_pred: None,
             lt_pred: None,
             vars: Vec::new(),
+            forms: HashMap::new(),
             inputs: Vec::new(),
         };
         eng.harvest_hyps(hyps_open)?;
@@ -191,7 +194,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         idx
     }
 
-    fn linear_difference(
+    pub(super) fn linear_difference(
         &mut self,
         lhs: ExprId,
         rhs: ExprId,
@@ -205,52 +208,73 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         Ok((lc, left.checked_sub(right).ok_or_else(overflow)?))
     }
 
-    pub(super) fn linearize(&mut self, e: ExprId) -> Result<(Vec<i128>, i128), SolveError> {
-        match self.ctx.classify(self.tc, e) {
-            AlgNode::Let(unfolded) => self.linearize(unfolded),
-            AlgNode::Const(c) => Ok((vec![0; self.vars.len()], c)),
-            AlgNode::Add(a, b) => {
-                let (mut ca, ka) = self.linearize(a)?;
-                let (cb, kb) = self.linearize(b)?;
-                ca.resize(self.vars.len(), 0);
-                for (slot, v) in ca.iter_mut().zip(cb) {
-                    *slot = slot.checked_add(v).ok_or_else(overflow)?;
-                }
-                Ok((ca, ka.checked_add(kb).ok_or_else(overflow)?))
+    fn form(&self, id: ExprId) -> (Vec<i128>, i128) {
+        let (mut coeffs, k) = self.forms[&id].clone();
+        coeffs.resize(self.vars.len(), 0);
+        (coeffs, k)
+    }
+
+    // Postorder over distinct expressions, not paths through the DAG. With V
+    // atoms each cached form costs O(V); a repeated doubling costs one addition.
+    fn linearize(&mut self, root: ExprId) -> Result<(Vec<i128>, i128), SolveError> {
+        use AlgNode::*;
+        let mut work = vec![(root, None)];
+        while let Some((e, ready)) = work.pop() {
+            if self.forms.contains_key(&e) {
+                continue;
             }
-            AlgNode::Sub(a, b) => self.linear_difference(a, b),
-            AlgNode::Neg(a) => {
-                let (mut ca, ka) = self.linearize(a)?;
-                for v in &mut ca {
-                    *v = v.checked_neg().ok_or_else(overflow)?;
+            let Some(node) = ready else {
+                let node = self.ctx.classify(self.tc, e);
+                match node {
+                    Let(a) | Neg(a) => work.extend([(e, Some(node)), (a, None)]),
+                    Add(a, b) | Sub(a, b) | Mul(a, b) => {
+                        work.extend([(e, Some(node)), (b, None), (a, None)]);
+                    }
+                    _ => work.push((e, Some(node))),
                 }
-                Ok((ca, ka.checked_neg().ok_or_else(overflow)?))
-            }
-            AlgNode::Mul(a, b) => {
-                let (ca, ka) = self.linearize(a)?;
-                let (cb, kb) = self.linearize(b)?;
-                let (mut coeffs, scale) = if ca.iter().all(|&x| x == 0) {
-                    (cb, ka)
-                } else if cb.iter().all(|&x| x == 0) {
-                    (ca, kb)
-                } else {
+                continue;
+            };
+            let form = match node {
+                Let(a) => self.form(a),
+                Const(k) => (vec![], k),
+                Add(a, b) | Sub(a, b) => {
+                    let combine = if matches!(node, Add(..)) {
+                        i128::checked_add
+                    } else {
+                        i128::checked_sub
+                    };
+                    let (mut ca, ka) = self.form(a);
+                    let (cb, kb) = &self.forms[&b];
+                    for (slot, &v) in ca.iter_mut().zip(cb) {
+                        *slot = combine(*slot, v).ok_or_else(overflow)?;
+                    }
+                    (ca, combine(ka, *kb).ok_or_else(overflow)?)
+                }
+                Neg(a) => self.scaled(a, -1)?,
+                Mul(a, b) if self.forms[&a].0.iter().all(|&v| v == 0) => {
+                    self.scaled(b, self.forms[&a].1)?
+                }
+                Mul(a, b) if self.forms[&b].0.iter().all(|&v| v == 0) => {
+                    self.scaled(a, self.forms[&b].1)?
+                }
+                Mul(..) | PowConst(..) | Atom(_) => {
                     let idx = self.intern_var(e);
-                    let mut v = vec![0; self.vars.len()];
-                    v[idx] = 1;
-                    return Ok((v, 0));
-                };
-                for v in &mut coeffs {
-                    *v = v.checked_mul(scale).ok_or_else(overflow)?;
+                    let mut coeffs = vec![0; self.vars.len()];
+                    coeffs[idx] = 1;
+                    (coeffs, 0)
                 }
-                Ok((coeffs, ka.checked_mul(kb).ok_or_else(overflow)?))
-            }
-            AlgNode::PowConst(_, _) | AlgNode::Atom(_) => {
-                let idx = self.intern_var(e);
-                let mut v = vec![0; self.vars.len()];
-                v[idx] = 1;
-                Ok((v, 0))
-            }
+            };
+            self.forms.insert(e, form);
         }
+        Ok(self.form(root))
+    }
+
+    fn scaled(&self, id: ExprId, scale: i128) -> Result<(Vec<i128>, i128), SolveError> {
+        let (mut coeffs, k) = self.form(id);
+        for v in &mut coeffs {
+            *v = v.checked_mul(scale).ok_or_else(overflow)?;
+        }
+        Ok((coeffs, k.checked_mul(scale).ok_or_else(overflow)?))
     }
 
     /// Eliminates all variables NOT in `keep_vars` using min-`|pos|*|neg|` pivot + Chernikov pruning.
@@ -392,6 +416,12 @@ impl<'a, 'env> LinEngine<'a, 'env> {
         }
         let (lc, target_cst) = self.linear_difference(lhs, rhs)?;
         let n = self.vars.len();
+
+        if self.ctx.carrier_name.as_deref() == Some("Nat")
+            && let Some(proof) = self.nat_prefix_bound(lhs, rhs)
+        {
+            return Ok(proof);
+        }
 
         // Trivial constant inequality `lhs - rhs == cst <= 0` (`rhs == lhs + (-cst)`).
         if lc.iter().all(|&c| c == 0) && target_cst <= 0 {

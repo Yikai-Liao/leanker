@@ -14,6 +14,52 @@ use super::engine::LinEngine;
 use super::simplex::{FmRow, IneqKind};
 
 impl<'a, 'env> LinEngine<'a, 'env> {
+    // A nonnegative suffix may be dropped from a natural upper bound. Build
+    // a transitivity chain rather than expanding shared sums into ring terms.
+    pub(super) fn nat_prefix_bound(&mut self, lhs: ExprId, rhs: ExprId) -> Option<ExprId> {
+        let add = self.tc.tc.env.wk.nat_add;
+        for input in &self.inputs {
+            if input.kind != IneqKind::Le || input.rhs != rhs {
+                continue;
+            }
+            let mut sum = input.lhs;
+            let mut path = Vec::new();
+            while sum != lhs {
+                let ExprKind::App(f, b) = self.tc.tc.exprs.kind(sum) else {
+                    break;
+                };
+                let ExprKind::App(head, a) = self.tc.tc.exprs.kind(f) else {
+                    break;
+                };
+                if !matches!(self.tc.tc.exprs.kind(head), ExprKind::Const(n, _) if n == add) {
+                    break;
+                }
+                path.push((sum, a, b));
+                sum = a;
+            }
+            if sum != lhs {
+                continue;
+            }
+            let mut proof = input.proof;
+            // Infer only the final certificate. Quoting the intermediate
+            // theorem types would expand both copies of every shared summand.
+            let zero = self.tc.tc.mk_const(self.tc.tc.env.wk.nat_zero, &[]);
+            let refl = mk_const_open(self.tc, "Nat.le_refl", &[]).ok()?;
+            let zero_le = mk_const_open(self.tc, "Nat.zero_le", &[]).ok()?;
+            let add_le = mk_const_open(self.tc, "Nat.add_le_add", &[]).ok()?;
+            let trans = mk_const_open(self.tc, "Nat.le_trans", &[]).ok()?;
+            let bank = &mut self.tc.tc.exprs;
+            for (sum, a, b) in path {
+                let aa = bank.mk_app(refl, a);
+                let nonneg = bank.mk_app(zero_le, b);
+                let prefix = bank.mk_app_many(add_le, &[a, a, zero, b, aa, nonneg]);
+                proof = bank.mk_app_many(trans, &[a, sum, rhs, prefix, proof]);
+            }
+            return Some(proof);
+        }
+        None
+    }
+
     pub(super) fn build_weighted_sum(
         &mut self,
         weights: &[i128],
@@ -175,14 +221,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             let sh_r = self.ctx.mk_add(self.tc, sum_r, shift)?;
             return self.transport_ineq(IneqKind::Le, sh_l, sh_r, sh_pf, target_l, target_r);
         }
-        let (mut sr_c, sr_k) = self.linearize(sum_r)?;
-        let (tr_c, tr_k) = self.linearize(target_r)?;
-        let n = self.vars.len();
-        sr_c.resize(n, 0);
-        for (i, &v) in tr_c.iter().enumerate() {
-            sr_c[i] -= v;
-        }
-        let rem_k = sr_k - tr_k;
+        let (sr_c, rem_k) = self.linear_difference(sum_r, target_r)?;
         if sr_c.iter().all(|&c| c == 0) && rem_k == 0 {
             return self.transport_ineq(IneqKind::Le, sum_l, sum_r, sum_pf, target_l, target_r);
         }
@@ -222,14 +261,7 @@ impl<'a, 'env> LinEngine<'a, 'env> {
             let sh_r = self.ctx.mk_add(self.tc, sum_r, shift)?;
             return self.transport_ineq(IneqKind::Lt, sh_l, sh_r, sh_pf, target_l, target_r);
         }
-        let (mut sr_c, sr_k) = self.linearize(sum_r)?;
-        let (tr_c, tr_k) = self.linearize(target_r)?;
-        let n = self.vars.len();
-        sr_c.resize(n, 0);
-        for (i, &v) in tr_c.iter().enumerate() {
-            sr_c[i] -= v;
-        }
-        let rem_k = sr_k - tr_k;
+        let (sr_c, rem_k) = self.linear_difference(sum_r, target_r)?;
         if sr_c.iter().all(|&c| c == 0) && rem_k == 0 {
             return self.transport_ineq(IneqKind::Lt, sum_l, sum_r, sum_pf, target_l, target_r);
         }

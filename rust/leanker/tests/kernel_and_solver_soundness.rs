@@ -574,3 +574,40 @@ fn linarith_rejects_overflowing_constants_and_coefficients() {
         });
     }
 }
+
+#[test]
+fn linarith_checks_shared_and_deep_hypotheses_before_search() {
+    let mut env = support::omega::build_algebraic_test_env();
+    let nat = constant(&mut env, "Nat", &[]);
+    let le = constant(&mut env, "Nat.le", &[]);
+    let x = env.exprs.mk_bvar(0);
+    let add = constant(&mut env, "Nat.add", &[]);
+    let mut doubled = x;
+    for _ in 0..127 {
+        doubled = app(&mut env, add, doubled, doubled);
+    }
+    let mut deep = doubled;
+    for _ in 0..10_000 {
+        deep = app(&mut env, add, deep, x);
+    }
+    for product in [doubled, deep] {
+        // Harvest before solving a trivial goal so even the deep case
+        // exercises linearization rather than conversion of the goal.
+        let hypothesis = app(&mut env, le, product, x);
+        let goal = app(&mut env, le, x, x);
+        env.with_scoped_tc(|tc| {
+            tc.tc.prepare_for_decl(tc.tc.env.len() as u32);
+            tc.push_binder_open(nat, None);
+            let ty = tc.open_bvars(hypothesis);
+            let (_, expr) = tc.push_binder_open(ty, None);
+            let goal = tc.tc.exprs.lift_loose_bvars(goal, 0, 1);
+            let h = HypEntry {
+                name: None,
+                expr: tc.close_to_bvars(expr),
+                ty: tc.close_to_bvars(ty),
+            };
+            let err = prove_linarith(tc, goal, &[h]).unwrap_err();
+            assert!(err.message.contains("overflow"), "{err}");
+        });
+    }
+}

@@ -10,6 +10,7 @@ mod lower;
 mod obligation;
 mod prelude;
 mod verify;
+mod walk;
 
 pub use cap::{GapReceipt, LkReject, analyze};
 pub use ir::*;

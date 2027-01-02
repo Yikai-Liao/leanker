@@ -5,6 +5,7 @@
 use super::cap::LkReject::{self, TypeError};
 use super::ir::*;
 use super::prelude::admit;
+use super::walk::{ExprEvent, Flow, check_term};
 use crate::syntax::{LEVEL_ZERO, intern_dotted_name, intern_name_str};
 use crate::{BinderInfo::Default as BI, Environment, ExprId, NameId};
 use std::collections::{BTreeMap, HashMap};
@@ -116,18 +117,24 @@ impl<'a> Model<'a> {
     // Capabilities travel only through Return.caps. Collapse product nodes
     // with a single pure child, retaining both children when both are pure.
     fn payload(&mut self, t: &LkTy) -> Check<Option<Ty>> {
-        Ok(match t {
-            LkTy::Prop => Some(Ty::Prop),
-            LkTy::Nat => Some(Ty::Nat),
-            LkTy::Bool => Some(Ty::Bool),
-            LkTy::BitVec(w @ 1..=128) => Some(Ty::BitVec(*w)),
-            LkTy::BitVec(_) => return Err(TypeError),
-            LkTy::Cap(_) => None,
-            LkTy::Pair(a, b) => match (self.payload(a)?, self.payload(b)?) {
-                (Some(l), Some(r)) => Some(self.pair(l, r)),
-                (l, r) => l.or(r),
-            },
-        })
+        let mut values = Vec::new();
+        // Reverse preorder places both children before their parent, left on top.
+        for (t, _) in t.preorder().collect::<Vec<_>>().into_iter().rev() {
+            let payload = match t {
+                LkTy::Prop => Some(Ty::Prop),
+                LkTy::Nat => Some(Ty::Nat),
+                LkTy::Bool => Some(Ty::Bool),
+                LkTy::BitVec(w @ 1..=128) => Some(Ty::BitVec(*w)),
+                LkTy::BitVec(_) => return Err(TypeError),
+                LkTy::Cap(_) => None,
+                LkTy::Pair(..) => match (values.pop().unwrap(), values.pop().unwrap()) {
+                    (Some(l), Some(r)) => Some(self.pair(l, r)),
+                    (l, r) => l.or(r),
+                },
+            };
+            values.push(payload);
+        }
+        Ok(values.pop().unwrap())
     }
     fn pure(&mut self, t: &LkTy) -> Check<Ty> {
         if t.check_shape()? {
@@ -142,25 +149,32 @@ impl<'a> Model<'a> {
     // Only traverse explicit parameter shapes at entry; inferred product
     // DAGs are never expanded for projection, comparison or type lookup.
     fn normalize(&mut self, t: Ty, v: ExprId) -> ExprId {
-        match t {
-            Ty::BitVec(w) => {
-                let m = self.modulus(w);
-                self.app("Nat.mod", &[], &[v, m])
-            }
-            Ty::Pair(id) => {
-                let (a, b, _) = self.types.pairs[id];
-                let prod = intern_dotted_name(&mut self.env.names, "Prod");
-                let [l, r] = [0, 1].map(|i| self.env.exprs.mk_proj(prod, i, v));
-                let args = [
-                    self.ty(a),
-                    self.ty(b),
-                    self.normalize(a, l),
-                    self.normalize(b, r),
-                ];
-                self.app("Prod.mk", &[0, 0], &args)
-            }
-            _ => v,
+        let mut work = vec![(t, v, false)];
+        let mut values = Vec::new();
+        while let Some((ty, value, ready)) = work.pop() {
+            let normalized = match ty {
+                Ty::BitVec(w) => {
+                    let m = self.modulus(w);
+                    self.app("Nat.mod", &[], &[value, m])
+                }
+                Ty::Pair(id) => {
+                    let (a, b, _) = self.types.pairs[id];
+                    if !ready {
+                        let prod = intern_dotted_name(&mut self.env.names, "Prod");
+                        let [l, r] = [0, 1].map(|i| self.env.exprs.mk_proj(prod, i, value));
+                        work.extend([(ty, value, true), (b, r, false), (a, l, false)]);
+                        continue;
+                    }
+                    let right = values.pop().unwrap();
+                    let left = values.pop().unwrap();
+                    let args = [self.ty(a), self.ty(b), left, right];
+                    self.app("Prod.mk", &[0, 0], &args)
+                }
+                _ => value,
+            };
+            values.push(normalized);
         }
+        values.pop().unwrap()
     }
     fn binary(&mut self, op: BinOp, (t, a): Value, (u, b): Value) -> Check<Value> {
         use BinOp::*;
@@ -250,109 +264,117 @@ impl<'a> Model<'a> {
     }
     pub(super) fn expr(&mut self, vars: &mut Locals, e: &LkExpr, ctx: &Context) -> Check<Value> {
         use LkExpr::*;
-        Ok(match e {
-            Var(id) => vars.get(id).copied().ok_or(TypeError)?,
-            Old(id) if ctx.in_postcondition => self.params.get(id).copied().ok_or(TypeError)?,
-            Old(_) => return Err(TypeError),
-            Result => ctx.result.ok_or(TypeError)?,
-            BoolLit(b) => (
-                Ty::Bool,
-                self.app(if *b { "Bool.true" } else { "Bool.false" }, &[], &[]),
-            ),
-            NatLit(n) => (Ty::Nat, self.nat(*n)),
-            BvLit { width, val } => {
-                let t = self.pure(&LkTy::BitVec(*width))?;
-                let v = self.nat(*val);
-                (t, self.normalize(t, v))
-            }
-            Unary {
-                op: UnaryOp::Not,
-                arg,
-            } => {
-                let (t, v) = self.expr(vars, arg, ctx)?;
-                match t {
-                    Ty::Prop => (t, self.app("Not", &[], &[v])),
-                    Ty::Bool => {
-                        let ty = self.ty(t);
-                        let no = self.app("Bool.false", &[], &[]);
-                        let yes = self.app("Bool.true", &[], &[]);
-                        (t, self.select(ty, v, no, yes))
+        let mut values: Vec<Value> = Vec::new();
+        let mut shadowed = Vec::new();
+        for event in e.walk() {
+            let e = match event {
+                ExprEvent::Enter(_) => continue,
+                ExprEvent::Bind(var) => {
+                    shadowed.push(vars.insert(var, values.pop().unwrap()));
+                    continue;
+                }
+                ExprEvent::Leave(e) => e,
+            };
+            let value = match e {
+                Var(id) => vars.get(id).copied().ok_or(TypeError)?,
+                Old(id) if ctx.in_postcondition => self.params.get(id).copied().ok_or(TypeError)?,
+                Old(_) => return Err(TypeError),
+                Result => ctx.result.ok_or(TypeError)?,
+                BoolLit(b) => (
+                    Ty::Bool,
+                    self.app(if *b { "Bool.true" } else { "Bool.false" }, &[], &[]),
+                ),
+                NatLit(n) => (Ty::Nat, self.nat(*n)),
+                BvLit { width, val } => {
+                    let t = self.pure(&LkTy::BitVec(*width))?;
+                    let v = self.nat(*val);
+                    (t, self.normalize(t, v))
+                }
+                Unary {
+                    op: UnaryOp::Not, ..
+                } => {
+                    let (t, v) = values.pop().unwrap();
+                    match t {
+                        Ty::Prop => (t, self.app("Not", &[], &[v])),
+                        Ty::Bool => {
+                            let ty = self.ty(t);
+                            let no = self.app("Bool.false", &[], &[]);
+                            let yes = self.app("Bool.true", &[], &[]);
+                            (t, self.select(ty, v, no, yes))
+                        }
+                        _ => return Err(TypeError),
                     }
-                    _ => return Err(TypeError),
                 }
-            }
-            BinOp { op, left, right } => {
-                let l = self.expr(vars, left, ctx)?;
-                let r = self.expr(vars, right, ctx)?;
-                self.binary(*op, l, r)?
-            }
-            Let { var, value, body } => {
-                let v = self.expr(vars, value, ctx)?;
-                let old = vars.insert(*var, v);
-                let result = self.expr(vars, body, ctx)?;
-                if let Some(old) = old {
-                    vars.insert(*var, old);
-                } else {
-                    vars.remove(var);
+                BinOp { op, .. } => {
+                    let r = values.pop().unwrap();
+                    let l = values.pop().unwrap();
+                    self.binary(*op, l, r)?
                 }
-                result
-            }
-            If {
-                cond,
-                then_expr,
-                else_expr,
-            } => {
-                let (Ty::Bool, c) = self.expr(vars, cond, ctx)? else {
-                    return Err(TypeError);
-                };
-                let (t, l) = self.expr(vars, then_expr, ctx)?;
-                let (u, r) = self.expr(vars, else_expr, ctx)?;
-                if t != u {
-                    return Err(TypeError);
-                }
-                let ty = self.ty(t);
-                (t, self.select(ty, c, l, r))
-            }
-            Pair(a, b) => {
-                let (t, l) = self.expr(vars, a, ctx)?;
-                let (u, r) = self.expr(vars, b, ctx)?;
-                let args = [self.ty(t), self.ty(u), l, r];
-                (self.pair(t, u), self.app("Prod.mk", &[0, 0], &args))
-            }
-            Proj { pair, second } => {
-                let (Ty::Pair(id), v) = self.expr(vars, pair, ctx)? else {
-                    return Err(TypeError);
-                };
-                let prod = intern_dotted_name(&mut self.env.names, "Prod");
-                (
-                    if *second {
-                        self.types.pairs[id].1
+                Let { var, .. } => {
+                    if let Some(old) = shadowed.pop().unwrap() {
+                        vars.insert(*var, old);
                     } else {
-                        self.types.pairs[id].0
-                    },
-                    self.env.exprs.mk_proj(prod, (*second).into(), v),
-                )
-            }
-            Call { function, args } => {
-                let def = *self.functions.get(function.as_str()).ok_or(TypeError)?;
-                let f = def.decl;
-                if f.ret_ty.check_shape()? || f.params.len() != args.len() {
-                    return Err(TypeError);
+                        vars.remove(var);
+                    }
+                    // The body value is already on top.
+                    continue;
                 }
-                let mut v = self.env.exprs.mk_const(&self.env.levels, def.name, &[]);
-                for ((_, t), arg) in f.params.iter().zip(args) {
-                    let (u, a) = self.expr(vars, arg, ctx)?;
-                    if u != self.pure(t)? {
+                If { .. } => {
+                    let (u, r) = values.pop().unwrap();
+                    let (t, l) = values.pop().unwrap();
+                    let (Ty::Bool, c) = values.pop().unwrap() else {
+                        return Err(TypeError);
+                    };
+                    if t != u {
                         return Err(TypeError);
                     }
-                    v = self.env.exprs.mk_app(v, a);
+                    let ty = self.ty(t);
+                    (t, self.select(ty, c, l, r))
                 }
-                (def.payload.ok_or(TypeError)?, v)
-            }
-        })
+                Pair(..) => {
+                    let (u, r) = values.pop().unwrap();
+                    let (t, l) = values.pop().unwrap();
+                    let args = [self.ty(t), self.ty(u), l, r];
+                    (self.pair(t, u), self.app("Prod.mk", &[0, 0], &args))
+                }
+                Proj { second, .. } => {
+                    let (Ty::Pair(id), v) = values.pop().unwrap() else {
+                        return Err(TypeError);
+                    };
+                    let prod = intern_dotted_name(&mut self.env.names, "Prod");
+                    (
+                        if *second {
+                            self.types.pairs[id].1
+                        } else {
+                            self.types.pairs[id].0
+                        },
+                        self.env.exprs.mk_proj(prod, (*second).into(), v),
+                    )
+                }
+                Call { function, args } => {
+                    let def = *self.functions.get(function.as_str()).ok_or(TypeError)?;
+                    let f = def.decl;
+                    if f.ret_ty.check_shape()? || f.params.len() != args.len() {
+                        return Err(TypeError);
+                    }
+                    let mut v = self.env.exprs.mk_const(&self.env.levels, def.name, &[]);
+                    let start = values.len() - args.len();
+                    for ((_, t), (u, a)) in f.params.iter().zip(values.drain(start..)) {
+                        if u != self.pure(t)? {
+                            return Err(TypeError);
+                        }
+                        v = self.env.exprs.mk_app(v, a);
+                    }
+                    (def.payload.ok_or(TypeError)?, v)
+                }
+            };
+            values.push(value);
+        }
+        Ok(values.pop().unwrap())
     }
-    // A branch either returns a value or falls through. Record early returns
-    // and plug in the shared continuation once, without duplicating its tree.
+
+    // Lower statements in lexical order, then assemble the result backwards.
+    // Both arms start with the same continuation ExprId, never a copied tree.
     fn block(
         &mut self,
         body: &LkBody,
@@ -360,9 +382,36 @@ impl<'a> Model<'a> {
         ret: Option<Ty>,
         fallback: ExprId,
     ) -> Check<ExprId> {
-        let mut early = Vec::new();
-        let mut result = fallback;
-        for stmt in &body.0 {
+        enum Op {
+            Return(ExprId),
+            If(ExprId),
+            Else,
+            EndIf,
+        }
+        let mut ops = Vec::new();
+        let mut scopes = Vec::new();
+        let mut loops = Vec::new();
+        for event in body.walk() {
+            let stmt = match event {
+                Flow::Body(_) => continue,
+                Flow::Else => {
+                    vars.clone_from(scopes.last().unwrap());
+                    ops.push(Op::Else);
+                    continue;
+                }
+                Flow::EndIf => {
+                    vars = scopes.pop().unwrap();
+                    ops.push(Op::EndIf);
+                    continue;
+                }
+                Flow::EndLoop => {
+                    vars = scopes.pop().unwrap();
+                    // Partial loop bodies are checked but never emitted.
+                    ops.truncate(loops.pop().unwrap());
+                    continue;
+                }
+                Flow::Stmt(stmt) => stmt,
+            };
             match stmt {
                 LkStmt::Let { dst, ty, value, .. } => {
                     let ty = self.pure(ty)?;
@@ -370,26 +419,17 @@ impl<'a> Model<'a> {
                     vars.insert(*dst, (ty, v));
                 }
                 LkStmt::Return { value, .. } => {
-                    result = match ret {
+                    let result = match ret {
                         Some(t) => self.expect(&mut vars, value, t)?,
                         None if matches!(value, LkExpr::NatLit(0)) => self.nat(0),
                         None => return Err(TypeError),
-                    }
+                    };
+                    ops.push(Op::Return(result));
                 }
-                LkStmt::If {
-                    cond,
-                    then_br,
-                    else_br,
-                    ..
-                } => {
+                LkStmt::If { cond, .. } => {
                     let c = self.expect(&mut vars, cond, Ty::Bool)?;
-                    let key = self.next;
-                    let hole = self.fresh();
-                    let l = self.block(then_br, vars.clone(), ret, hole)?;
-                    let r = self.block(else_br, vars.clone(), ret, hole)?;
-                    let ty = self.ty(ret.unwrap_or(Ty::Nat));
-                    let branch = self.select(ty, c, l, r);
-                    early.push(self.env.exprs.abstract_fvars(branch, &[key]));
+                    scopes.push(vars.clone());
+                    ops.push(Op::If(c));
                 }
                 LkStmt::BoundedFold {
                     dst,
@@ -417,10 +457,11 @@ impl<'a> Model<'a> {
                     let v = self.rec(ty, start, count, step);
                     vars.insert(*dst, (state_ty, v));
                 }
-                LkStmt::UnboundedLoop { cond, body, .. } => {
+                LkStmt::UnboundedLoop { cond, .. } => {
                     self.has_loop = true;
                     self.expect(&mut vars, cond, Ty::Bool)?;
-                    self.block(body, vars.clone(), ret, fallback)?;
+                    scopes.push(vars.clone());
+                    loops.push(ops.len());
                 }
                 LkStmt::Unsupported { .. } => return Err(LkReject::Gap),
                 LkStmt::AcquireCap { .. }
@@ -428,8 +469,16 @@ impl<'a> Model<'a> {
                 | LkStmt::ReleaseCap { .. } => (),
             }
         }
-        for branch in early.into_iter().rev() {
-            result = self.env.exprs.instantiate1(branch, result);
+        let mut saved = Vec::new();
+        let mut result = fallback;
+        let ty = self.ty(ret.unwrap_or(Ty::Nat));
+        for op in ops.into_iter().rev() {
+            match op {
+                Op::Return(v) => result = v,
+                Op::EndIf => saved.push(result),
+                Op::Else => std::mem::swap(&mut result, saved.last_mut().unwrap()),
+                Op::If(c) => result = self.select(ty, c, result, saved.pop().unwrap()),
+            }
         }
         Ok(result)
     }
@@ -466,6 +515,8 @@ impl<'a> Model<'a> {
         let value = self.bind(body, true);
         let ty = self.bind(codomain, false);
         let name = self.name(&f.name);
+        check_term(&self.env.exprs, ty, &[])?;
+        check_term(&self.env.exprs, value, &[])?;
         admit(self.env, name, ty, Some(value))?;
         let mut application = self.env.exprs.mk_const(&self.env.levels, name, &[]);
         for i in 0..self.domains.len() {

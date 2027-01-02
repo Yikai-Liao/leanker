@@ -18,6 +18,67 @@ use leanker::{
 use lkir_support::*;
 
 #[test]
+fn deep_models_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            const DEPTH: u32 = 10_000;
+            let check = |f: LkFnDecl| {
+                let m = module(f);
+                assert_ne!(claim_digest(&m), iface_digest(&m));
+                match verify_lkir_module(&m) {
+                    Ok(report) => assert_eq!(report.theorems.len(), 1),
+                    Err(reject) => assert_eq!(reject, LkReject::TypeError),
+                }
+            };
+            verify(function("ordinary", NatLit(1))).unwrap();
+            // Source depth alone is not grounds for rejection: these lets
+            // lower to a single literal.
+            let mut value = NatLit(1);
+            for _ in 0..DEPTH {
+                value = LkExpr::Let {
+                    var: VarId(0),
+                    value: Box::new(value),
+                    body: Box::new(Var(VarId(0))),
+                };
+            }
+            verify(function("lets", value)).unwrap();
+            let mut sum = Var(VarId(0));
+            for _ in 0..DEPTH {
+                sum = bin(Add, sum, NatLit(1));
+            }
+            let mut f = function("sum", sum);
+            f.params.push((VarId(0), Nat));
+            check(f);
+
+            let mut f = function("branches", NatLit(0));
+            let mut body = LkBody(vec![]);
+            for i in 0..DEPTH {
+                f.expected_sites.insert(SiteId(i));
+                body = LkBody(vec![LkStmt::If {
+                    site: SiteId(i),
+                    cond: LkExpr::BoolLit(true),
+                    then_br: body,
+                    else_br: LkBody(vec![]),
+                }]);
+            }
+            body.0.append(&mut f.body.0);
+            f.body = body;
+            analyze(&f).unwrap();
+            check(f);
+
+            let mut f = function("types", NatLit(0));
+            for _ in 0..DEPTH {
+                f.ret_ty = Pair(Box::new(Nat), Box::new(f.ret_ty));
+            }
+            check(f);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn shared_pair_lets_do_not_expand_inferred_types() {
     let mut e = Var(VarId(30));
     for _ in 0..30 {
@@ -41,6 +102,32 @@ fn shared_pair_lets_do_not_expand_inferred_types() {
     verify(f).unwrap();
 }
 
+#[test]
+fn linarith_preserves_shared_doublings_and_checks_overflow() {
+    let bound = |depth: u32| {
+        let x = VarId(0);
+        let mut sum = Var(VarId(depth));
+        for i in (1..=depth).rev() {
+            let v = VarId(i - 1);
+            sum = LkExpr::Let {
+                var: VarId(i),
+                value: Box::new(bin(Add, Var(v), Var(v))),
+                body: Box::new(sum),
+            };
+        }
+        let mut f = function("bounded", Var(x));
+        f.params.push((x, Nat));
+        f.requires.push(bin(Le, sum, NatLit(1)));
+        f.ensures.push(bin(Le, Var(x), NatLit(1)));
+        f.proofs.push(derivation(Tactic::Linarith));
+        f
+    };
+    for n in [1, 3, 30] {
+        verify(bound(n)).unwrap();
+    }
+    assert_eq!(verify(bound(127)).unwrap_err(), LkReject::ProofFailed);
+}
+
 fn have(proposition: LkExpr, tactic: Tactic) -> Derivation {
     Derivation {
         steps: vec![
@@ -56,6 +143,82 @@ fn have(proposition: LkExpr, tactic: Tactic) -> Derivation {
         ],
         conclusion: 1,
     }
+}
+
+#[test]
+fn declared_edges_must_be_used_by_the_synthesized_term() {
+    use Tactic::*;
+    let mut f = function("cuts", NatLit(1));
+    let goal = eq(LkExpr::Result, NatLit(1));
+    f.ensures.push(goal.clone());
+    let unrelated = eq(NatLit(2), NatLit(2));
+    for tactic in [Refl, Decide, Omega, Simp, Ring, Linarith] {
+        f.proofs = vec![derivation(tactic)];
+        verify(f.clone()).unwrap();
+        let mut d = have(unrelated.clone(), Refl);
+        d.steps[1] = ProofStep::Tactic {
+            tactic,
+            dependencies: vec![0],
+        };
+        f.proofs = vec![d];
+        assert_eq!(
+            verify(f.clone()).unwrap_err(),
+            LkReject::ProofFailed,
+            "{tactic:?}"
+        );
+    }
+
+    f.proofs = vec![have(goal.clone(), Refl)];
+    verify(f.clone()).unwrap();
+    let d = &mut f.proofs[0];
+    d.steps.insert(
+        1,
+        ProofStep::Have {
+            proposition: unrelated,
+            tactic: Refl,
+            dependencies: vec![],
+        },
+    );
+    d.conclusion = 2;
+    d.steps[2] = ProofStep::Tactic {
+        tactic: Assumption,
+        dependencies: vec![0, 1],
+    };
+    assert_eq!(verify(f.clone()).unwrap_err(), LkReject::ProofFailed);
+    // Identical proofs must not make both locals look used.
+    f.proofs[0].steps[1] = ProofStep::Have {
+        proposition: goal.clone(),
+        tactic: Refl,
+        dependencies: vec![],
+    };
+    assert_eq!(verify(f.clone()).unwrap_err(), LkReject::ProofFailed);
+    f.proofs[0].steps[1] = ProofStep::Have {
+        proposition: goal,
+        tactic: Assumption,
+        dependencies: vec![0],
+    };
+    f.proofs[0].steps[2] = ProofStep::Tactic {
+        tactic: Assumption,
+        dependencies: vec![1],
+    };
+    verify(f).unwrap();
+}
+
+#[test]
+fn linarith_can_use_a_derived_bound_inside_its_certificate() {
+    let x = VarId(0);
+    let mut f = function("prefix", Var(x));
+    f.params.push((x, Nat));
+    f.requires.push(bin(Le, Var(x), NatLit(1)));
+    f.ensures.push(bin(Le, Var(x), NatLit(2)));
+    let stronger = bin(Le, bin(Add, Var(x), NatLit(1)), NatLit(2));
+    let mut d = have(stronger, Tactic::Decide);
+    d.steps[1] = ProofStep::Tactic {
+        tactic: Tactic::Linarith,
+        dependencies: vec![0],
+    };
+    f.proofs.push(d);
+    verify(f).unwrap();
 }
 
 #[test]

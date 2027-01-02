@@ -70,7 +70,7 @@ required-features = ["engine"]
 [features]
 default = ["engine"]
 std = []
-runtime-contracts = ["leanker-macros/runtime-contracts"]
+runtime-contracts = []
 engine = ["std", "dep:stria", "dep:flexser", "dep:fearless_simd", "dep:rayon", "dep:tessera-order"]
 tc-stats = ["engine"]
 

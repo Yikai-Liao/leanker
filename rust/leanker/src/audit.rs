@@ -14,10 +14,10 @@ use crate::{
     Safety, TypeChecker,
 };
 
-/// Admit a signature or definition after kernel validation.
+/// Admit an explicit axiom or a definition with a kernel-checked body.
 pub fn add_decl_checked(env: &mut Environment, info: ConstantInfo) -> Result<(), String> {
     let value = match &info.kind {
-        DeclKind::Axiom | DeclKind::Opaque => None,
+        DeclKind::Axiom => None,
         DeclKind::Def {
             value: Some(value), ..
         } => Some(*value),

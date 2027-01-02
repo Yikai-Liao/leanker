@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-2-Clause
 [package]
 name = "leanker-bench"
 version = "0.1.0"
@@ -10,3 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 leanker = { path = "../../rust/leanker" }
+
+[lints]
+workspace = true

@@ -267,12 +267,18 @@ impl Environment {
         allowed_self: &[NameId],
         cache: &mut WfCache,
     ) -> Result<(), KernelError> {
+        let root_idx = e as usize;
+        if root_idx >= self.exprs.len() {
+            return Err(kerr("expression id out of bounds"));
+        }
+        if self.exprs.has_fvar(e) {
+            return Err(kerr("expression contains free variables"));
+        }
         if self.exprs.loose_bvar_range(e) != 0 {
             return Err(kerr("expression contains loose bound variables"));
         }
         let allowed_mask =
             (allowed_level_param_mask(&self.levels, level_params) as u32) & !(1u32 << 31);
-        let root_idx = e as usize;
         if let Some(rn) = cache.nodes.get(root_idx)
             && rn.order != u32::MAX
             && rn.order <= order_ceiling

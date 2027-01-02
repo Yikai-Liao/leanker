@@ -14,20 +14,20 @@
   "slower": 0,
   "withinNoise": 2,
   "inconclusive": 0,
-  "geomeanTimeRatio": 0.9886,
-  "geomeanSpeedup": 1.0115,
+  "geomeanTimeRatio": 0.9888,
+  "geomeanSpeedup": 1.0113,
   "warnings": [],
   "focus": [
     {
       "id": "kernel_ndjson_verify/scale=decls_32@serial",
-      "timeRatio": 0.9773,
-      "speedup": 1.0232,
+      "timeRatio": 0.9777,
+      "speedup": 1.0228,
       "timeRatioRange": [
-        0.9542,
-        1.0473
+        0.9556,
+        1.0274
       ],
       "verdict": "within noise",
-      "metric": "211.95 K items/s"
+      "metric": "198.33 K items/s"
     },
     {
       "id": "kernel_def_eq_whnf/scale=depth_32@serial",
@@ -38,7 +38,7 @@
         1
       ],
       "verdict": "within noise",
-      "metric": "257.75 K calls/s"
+      "metric": "254.84 K calls/s"
     }
   ],
   "omittedChanges": 0,
@@ -49,14 +49,15 @@
     "added": 0,
     "removed": 0,
     "net": 0,
-    "uncounted_baseline_loc": 15177,
-    "uncounted_current_loc": 15177,
+    "uncounted_baseline_loc": 19846,
+    "uncounted_current_loc": 19846,
     "subsystems": {
       "syntax": 3687,
       "nbe": 2402,
       "check": 6186,
       "io": 0,
       "solve": 0,
+      "lkir": 0,
       "surface": 0,
       "driver": 0
     },
@@ -75,6 +76,7 @@
           "check": 6186,
           "io": 0,
           "solve": 0,
+          "lkir": 0,
           "surface": 0,
           "driver": 0
         }
@@ -88,16 +90,16 @@
       "case_id": "kernel_def_eq_whnf/scale=depth_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 124152.42352941177,
-      "ns_low": 123589.86666666667,
-      "ns_high": 126462.79215686275,
-      "rate": "257.75 K calls/s",
-      "ratio_vs_primary": 0.9984460107740744,
+      "ns_per_call": 125570.26506024097,
+      "ns_low": 125102.18875502008,
+      "ns_high": 127174.0843373494,
+      "rate": "254.84 K calls/s",
+      "ratio_vs_primary": 1.000887717320898,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9913487575989549,
-      "aa_high": 1.0086512424010452,
+      "aa_low": 0.9932700348783978,
+      "aa_high": 1.0067299651216022,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -105,16 +107,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "leanker/serial",
       "implementation": "leanker",
-      "ns_per_call": 150980.74025974027,
-      "ns_low": 145407.9935064935,
-      "ns_high": 162659.84415584416,
-      "rate": "211.95 K items/s",
-      "ratio_vs_primary": 1.000870007920081,
-      "speedup_vs_ref": 1.0231820132290794,
-      "speedup_low": 0.9548461498408836,
-      "speedup_high": 1.0479521515877592,
-      "aa_low": 0.9571655316318399,
-      "aa_high": 1.0428344683681603,
+      "ns_per_call": 161346.50862068965,
+      "ns_low": 159216.08620689655,
+      "ns_high": 168713.19827586206,
+      "rate": "198.33 K items/s",
+      "ratio_vs_primary": 0.999417044407155,
+      "speedup_vs_ref": 1.0227748351734072,
+      "speedup_low": 0.9732931292412597,
+      "speedup_high": 1.0465176388017936,
+      "aa_low": 0.9599894499012265,
+      "aa_high": 1.0400105500987735,
       "verdict_vs_primary": "within noise",
       "aux": {}
     },
@@ -122,16 +124,16 @@
       "case_id": "kernel_ndjson_verify/scale=decls_32@serial",
       "column": "reader/serial",
       "implementation": "reader",
-      "ns_per_call": 154359.3037037037,
-      "ns_low": 149902.5185185185,
-      "ns_high": 158352,
-      "rate": "207.31 K items/s",
-      "ratio_vs_primary": 1.0214317306829495,
+      "ns_per_call": 166302.88429752065,
+      "ns_low": 159886.71900826445,
+      "ns_high": 168506.98347107437,
+      "rate": "192.42 K items/s",
+      "ratio_vs_primary": 1.0149501211978866,
       "speedup_vs_ref": 1,
       "speedup_low": 1,
       "speedup_high": 1,
-      "aa_low": 0.9571655316318399,
-      "aa_high": 1.0428344683681603,
+      "aa_low": 0.9599894499012265,
+      "aa_high": 1.0400105500987735,
       "verdict_vs_primary": "within noise",
       "aux": {}
     }
